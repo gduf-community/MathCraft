@@ -15,6 +15,7 @@
 import json
 import re
 
+from redis.exceptions import RedisError
 from sqlalchemy.orm import Session
 
 import app.services.cache as cache
@@ -354,6 +355,26 @@ def run_data_request(
             "confirm": {"id": confirm_id, "action": action, "entity": entity,
                         "entity_label": ENTITY_LABELS.get(entity, entity), "affected": affected,
                         "samples": samples, "explanation": explanation}}
+
+
+def operation_is_pending(confirm_id: str, session_id: str, user_id: str) -> bool:
+    """读取仍有效的原会话审批快照，保留其消费状态。"""
+    try:
+        raw = cache.get_redis().get(_confirm_key(confirm_id))
+    except RedisError:
+        return False
+    if not isinstance(raw, (str, bytes)):
+        return False
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return (
+        (payload.get("thread_id") or payload.get("session_id")) == session_id
+        and payload.get("user_id") == user_id
+    )
 
 
 def execute_confirmed(

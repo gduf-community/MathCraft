@@ -16,6 +16,7 @@ dependencies = [
     "jieba>=0.42",
     "chromadb>=0.5.20",
     "pymupdf>=1.24.0",
+    "Pillow>=10.0.0",
     "python-docx>=1.1.2",
     "openpyxl>=3.1.5",
     "openai>=1.55.0,<3",

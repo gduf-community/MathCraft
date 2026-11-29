@@ -46,6 +46,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     })
     const preview = page.getByRole('region', {name:'当前修题预览'})
     await preview.getByText('题库原题 · 第 0 版').waitFor()
+    assert.equal(await page.getByRole('button', {name:'添加附件'}).count(), 0)
     await page.evaluate(() => window.mergeApp.setActiveTab('preview'))
     assert.equal(await page.getByRole('button', {name:'一键清空'}).isDisabled(), true)
     assert.match(await page.evaluate(async () => {
@@ -58,7 +59,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await preview.getByText('待保存草稿 · 第 1 版').waitFor()
     assert.deepEqual(await page.evaluate(() => {
       const call = window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').at(-1)
-      return {version:call.args[8], questionContext:call.args[2], questions:window.mergeApp.questions.map(q => q.id),
+      return {version:call.args[8]?.revisionVersion, questionContext:call.args[2], questions:window.mergeApp.questions.map(q => q.id),
         selection:window.mergeApp.selectedIds}
     }), {version:0, questionContext:[], questions:['preview-result'], selection:['preview-result']})
     await page.evaluate(async () => {

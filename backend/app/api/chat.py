@@ -1,42 +1,54 @@
 """对话出题：SQL 保存完整会话与运行状态，取消和最终提交按 run_id 隔离。"""
 import json
+import logging
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ValidationError
 from redis.exceptions import RedisError
 from sqlalchemy import case, or_, select, update
-from sqlalchemy.orm import Query, Session
+from sqlalchemy.orm import Query, Session, aliased
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.db import SessionLocal, get_db
 from app.deps import get_current_user, require_teacher, resolve_bank_access
 from app.errors import AppError
-from app.models import Bank, ChatMessage, ChatRequest, ChatSession, Document, Favorite, OpsRun, User
+from app.models import (
+    Bank, ChatAttachment, ChatMessage, ChatRequest, ChatSession, Document, Favorite, OpsRun, User,
+)
 from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import (
-    ChatConfirmBody, ChatMessageBody, ChatMessageResponse, ChatQuestionRevision,
+    ChatAttachmentResponse, ChatConfirmBody, ChatHistoryMessageResponse, ChatMessageBody,
+    ChatMessageMetadata, ChatMessageResponse, ChatMode, ChatOperationPreview, ChatQuestionRevision,
     ChatQuestionRevisionCreateBody, ChatQuestionRevisionSessionResponse,
-    ChatQuestionRevisionVersionBody, ChatRequestResponse,
+    ChatQuestionRevisionVersionBody, ChatRequestError, ChatRequestResponse, ChatRetryableRequest,
     ChatSavedQuestion, ChatSessionCreateBody, ChatSessionDetailResponse, ChatSessionListResponse,
     GenerationReviewGroup,
 )
 from app.schemas.auth import ErrorResponse
 from app.schemas.question import GenerateParams, OptionItem, Question
-from app.services import auth, cache, chat_question_revision, generation, question_review, rag_settings
+from app.services import auth, cache, chat_attachments, chat_question_revision
+from app.services import generation, question_review, rag_settings
 from app.services.generation import persist_batch
 from app.services.question_dedup import QuestionDeduper
 from app.services.generation_cancellation import run_checked
 from app.services.generation_lifecycle import (
     GenerationRun, conversation_turn, error_code, rollback_business,
 )
-from app.services.model_settings import get_effective_deepseek_key
+from app.services.model_settings import get_effective_deepseek_key, get_effective_mineru_token
 from app.services.ops_runs import RunConflictError
 from app.services.phoenix_tracing import current_run_id, record_question_delivery, trace_run
 from app.services.rag import chat_flow, question_gen, question_revision
+from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled, build_result_reply
-from app.services.rag.data_agent import execute_confirmed
+from app.services.rag.data_agent import execute_confirmed, operation_is_pending
 from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually, build_short_term_history
@@ -45,6 +57,7 @@ from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import TYPE_LABELS
 from app.services.rag.skills import ChatContext, get_skill
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
 
@@ -57,7 +70,19 @@ class _TurnState:
     mode: str
     pending_message: str | None
     pending_images: list[str]
+    pending_user_message_id: str | None
     auth_version: int
+    preserve_session_state: bool = False
+
+
+class _AttachmentTurnInput(BaseModel):
+    """已收录附件的执行参数与受理时的槽位。"""
+
+    body: ChatMessageMetadata
+    slot_state: dict[str, object]
+    session_mode: str | None
+    include_history: bool = True
+    preserve_session_state: bool = False
 
 
 def _normalize_stored_mode(mode: str | None) -> str:
@@ -147,6 +172,7 @@ def _write_progress(session_id: str, run_id: str, percent: int, stage: str) -> N
 def _begin_run(
     db: Session, session_id: str, user_id: str, *, auth_version: int | None = None,
     request_id: str | None = None, revision_version: int | None = None,
+    retry_of: str | None = None,
 ) -> ChatSession | ChatRequest:
     """短事务串行化开始/取消/最终提交；提交后才允许执行模型。"""
     if auth_version is None:
@@ -174,6 +200,8 @@ def _begin_run(
     if s.question_revision_json is not None:
         revision = chat_question_revision.RevisionState.model_validate_json(s.question_revision_json)
         chat_question_revision.require_version(revision, revision_version)
+    retry_source = _retry_source(db, session_id, retry_of) if retry_of else None
+    retry_input = _retry_input(retry_source, s) if retry_source is not None else None
     if request_id is None:
         generation.validate_resources(db, user_id, s.bank_id, s.document_id)
     trace_id = current_run_id()
@@ -190,9 +218,34 @@ def _begin_run(
     if request_id is not None:
         db.add(ChatRequest(
             session_id=session_id, request_id=request_id, run_id=s.run_id, status="running",
+            retry_of=retry_of, user_message_id=retry_source.user_message_id if retry_source else None,
+            input_json=retry_input.model_dump_json() if retry_input else None,
         ))
     db.commit()
     return s
+
+
+def _retry_source(db: Session, session_id: str, request_id: str) -> ChatRequest:
+    source = db.get(ChatRequest, (session_id, request_id))
+    if source is None:
+        raise AppError("CHAT_REQUEST_NOT_FOUND", "对话请求不存在", 404)
+    used = db.scalar(select(ChatRequest.request_id).where(
+        ChatRequest.session_id == session_id, ChatRequest.retry_of == request_id,
+    ).limit(1))
+    if (not source.user_message_id or not source.input_json or used is not None
+            or source.execution_finished_at is None
+            or source.status not in ("failed", "interrupted", "canceled")):
+        raise AppError("CHAT_RETRY_UNAVAILABLE", "此请求当前无法重试", 409)
+    return source
+
+
+def _retry_input(source: ChatRequest, session: ChatSession) -> _AttachmentTurnInput:
+    assert source.input_json is not None and source.execution_finished_at is not None
+    frozen = _AttachmentTurnInput.model_validate_json(source.input_json)
+    if (session.last_message_at is not None
+            and session.last_message_at > source.execution_finished_at):
+        frozen.preserve_session_state = True
+    return frozen
 
 
 def _transition_chat_ledger(
@@ -260,7 +313,9 @@ def _begin_generation(
         db.commit()
 
 
-def _end_failed_run(session_id: str, run_id: str) -> None:
+def _end_failed_run(
+    session_id: str, run_id: str, error: AppError | None = None,
+) -> None:
     """工作事务和执行权释放后，记录该运行的退出及未发布结果的终态。"""
     with SessionLocal() as db:
         changed = _current_run(db, session_id, run_id).update({
@@ -270,19 +325,39 @@ def _end_failed_run(session_id: str, run_id: str) -> None:
         if request is not None:
             if request.status == "running":
                 request.status = "failed" if changed else "canceled"
+            if error is not None and request.status == "failed":
+                request.error_json = json.dumps({
+                    "code": error.code, "message": error.message, "status_code": error.status_code,
+                }, ensure_ascii=False)
+            elif (request.status == "failed" and request.user_message_id is not None
+                  and request.error_json is None):
+                request.error_json = ChatRequestError(
+                    code="CHAT_EXECUTION_FAILED", message="处理消息失败，请重试",
+                ).model_dump_json()
             request.execution_finished_at = utcnow()
         db.commit()
 
 
-def _paused_result(db: Session, session_id: str) -> dict:
-    db.rollback()
-    s = db.get(ChatSession, session_id, populate_existing=True)
-    return {
+def _paused_response(session: ChatSession | None) -> ChatMessageResponse:
+    return ChatMessageResponse.model_validate({
         "reply": chat_flow.PAUSED_REPLY, "questions": [], "done": False, "batch_id": None,
-        "slot_state": json.loads(s.slot_state_json or "{}") if s else {},
-        "kind": "reply", "mode": (s.mode or DEFAULT_MODE) if s else DEFAULT_MODE,
+        "slot_state": json.loads(session.slot_state_json or "{}") if session else {},
+        "kind": "reply", "mode": _normalize_stored_mode(session.mode if session else None),
         "mode_changed": False, "suggested_template": None, "confirm": None,
-    }
+    })
+
+
+def _paused_turn(
+    db: Session, session: ChatSession | None, request: ChatRequest | None,
+) -> ChatMessageResponse:
+    response = (
+        ChatMessageResponse.model_validate_json(request.result_json)
+        if request is not None and request.status == "canceled" and request.result_json
+        else _paused_response(None if request is not None else session)
+    )
+    if request is not None and request.user_message_id is not None:
+        response.user_message = _stored_user_message(db, request.session_id, request.user_message_id)
+    return response
 
 
 def _saved_questions(
@@ -313,35 +388,89 @@ def _saved_questions(
     ]
 
 
+def _attachment_metadata(
+    db: Session, session_id: str, message_id: str | None = None,
+) -> dict[str, list[ChatAttachmentResponse]]:
+    stmt = select(
+        ChatAttachment.message_id, ChatAttachment.id, ChatAttachment.filename,
+        ChatAttachment.kind, ChatAttachment.mime_type, ChatAttachment.size_bytes,
+        ChatAttachment.truncated,
+    ).where(ChatAttachment.session_id == session_id)
+    if message_id is not None:
+        stmt = stmt.where(ChatAttachment.message_id == message_id)
+    grouped: dict[str, list[ChatAttachmentResponse]] = {}
+    for row in db.execute(stmt.order_by(ChatAttachment.position)):
+        grouped.setdefault(row.message_id, []).append(ChatAttachmentResponse(
+            id=row.id, filename=row.filename, kind=row.kind, mime_type=row.mime_type,
+            size_bytes=row.size_bytes, truncated=row.truncated,
+            download_url=f"/api/chat/sessions/{session_id}/attachments/{row.id}",
+        ))
+    return grouped
+
+
+def _history_message(
+    message: ChatMessage, attachments: list[ChatAttachmentResponse],
+) -> ChatHistoryMessageResponse:
+    return ChatHistoryMessageResponse.model_validate({
+        "id": message.id, "role": message.role, "text": message.content,
+        "batch_id": message.batch_id, "created_at": message.created_at,
+        "attachments": attachments,
+        "revision": ChatQuestionRevision.model_validate_json(message.question_revision_json)
+        if message.question_revision_json is not None else None,
+    })
+
+
+def _stored_user_message(
+    db: Session, session_id: str, message_id: str,
+) -> ChatHistoryMessageResponse | None:
+    message = db.get(ChatMessage, message_id)
+    if message is None or message.session_id != session_id or message.role != "user":
+        return None
+    return _history_message(message, _attachment_metadata(db, session_id, message_id).get(
+        message_id, [],
+    ))
+
+
 def _request_response(
     db: Session, s: ChatSession, user: User, request: ChatRequest,
 ) -> ChatRequestResponse:
     result = (
         ChatMessageResponse.model_validate_json(request.result_json)
-        if request.result_json is not None else None
+        if request.status != "canceled" and request.result_json is not None else None
     )
     if result is not None:
         if chat_question_revision.read_state(db, s, user, history=True) is None:
             resolve_bank_access(db, user, s.bank_id)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
-    return ChatRequestResponse(
+    response = ChatRequestResponse(
         status=request.status, execution_finished=request.execution_finished_at is not None,
         batch_id=request.batch_id, result=result,
     )
+    if request.user_message_id is not None:
+        resolve_bank_access(db, user, s.bank_id)
+        response.user_message = _stored_user_message(db, s.id, request.user_message_id)
+    if request.error_json:
+        response.error = ChatRequestError.model_validate_json(request.error_json)
+    return response
 
 
 def _replay_request(
     db: Session, s: ChatSession, user: User, request: ChatRequest,
 ) -> ChatMessageResponse:
     if request.status == "canceled":
-        return ChatMessageResponse.model_validate(_paused_result(db, s.id))
-    if request.status == "done":
+        if request.user_message_id is not None:
+            resolve_bank_access(db, user, s.bank_id)
+        return _paused_turn(db, s, request)
+    if request.status in ("done", "failed") and request.result_json is not None:
         result = _request_response(db, s, user, request).result
         assert result is not None
         return result
     if request.status == "running":
         raise AppError("CHAT_BUSY", "本轮请求正在处理，请查询处理状态", 409)
+    if request.error_json:
+        error = json.loads(request.error_json)
+        raise AppError(error["code"], error["message"], error.get("status_code", 409))
     raise AppError("CHAT_REQUEST_FINISHED", "本轮请求已结束，请使用新的请求标识重试", 409)
 
 
@@ -391,6 +520,61 @@ def create_question_revision_session(
     return response
 
 
+def _retryable_requests(db: Session, session_id: str) -> list[ChatRetryableRequest]:
+    successor = aliased(ChatRequest)
+    has_retry = select(successor.request_id).where(
+        successor.session_id == ChatRequest.session_id,
+        successor.retry_of == ChatRequest.request_id,
+    ).exists()
+    rows = db.execute(select(
+        ChatRequest.user_message_id, ChatRequest.request_id, ChatRequest.status, ChatRequest.error_json,
+    ).where(
+        ChatRequest.session_id == session_id, ChatRequest.user_message_id.is_not(None),
+        ChatRequest.input_json.is_not(None), ChatRequest.execution_finished_at.is_not(None),
+        ChatRequest.status.in_(("failed", "interrupted", "canceled")), ~has_retry,
+    ).order_by(ChatRequest.execution_finished_at))
+    notices = {
+        "interrupted": "服务重启中断了此消息的处理，可以重试。",
+        "canceled": "已暂停处理，可以重试。",
+        "failed": "此消息处理失败，可以重试。",
+    }
+    latest: dict[str, ChatRetryableRequest] = {}
+    for row in rows:
+        error = ChatRequestError.model_validate_json(row.error_json) if row.error_json else None
+        latest[row.user_message_id] = ChatRetryableRequest(
+            user_message_id=row.user_message_id, request_id=UUID(row.request_id),
+            message=error.message if error else notices[row.status],
+        )
+    return list(latest.values())
+
+
+def _pending_confirmation(db: Session, session: ChatSession) -> ChatOperationPreview | None:
+    latest = db.scalar(select(ChatRequest.result_json).where(
+        ChatRequest.session_id == session.id, ChatRequest.status == "done",
+        ChatRequest.result_json.is_not(None),
+    ).order_by(ChatRequest.execution_finished_at.desc()).limit(1))
+    confirm = ChatMessageResponse.model_validate_json(latest).confirm if latest else None
+    if confirm is not None and operation_is_pending(confirm.id, session.id, session.user_id):
+        return confirm
+    return None
+
+
+def _pending_mode_switch(db: Session, session: ChatSession) -> ChatMode | None:
+    if session.pending_user_message_id is None and session.pending_message is None:
+        return None
+    latest = db.scalar(select(ChatRequest.result_json).where(
+        ChatRequest.session_id == session.id, ChatRequest.status == "done",
+        ChatRequest.user_message_id == session.pending_user_message_id,
+        ChatRequest.result_json.is_not(None),
+    ).order_by(ChatRequest.execution_finished_at.desc()).limit(1))
+    if latest is None:
+        return None
+    result = ChatMessageResponse.model_validate_json(latest)
+    if result.kind == "mode_mismatch" and result.suggested_template not in (None, "none"):
+        return result.suggested_template
+    return None
+
+
 @router.get("/sessions/{session_id}", response_model=ChatSessionDetailResponse)
 def get_session(
     session_id: str,
@@ -418,33 +602,142 @@ def get_session(
     else:
         resolve_bank_access(db, user, s.bank_id)
         messages = db.query(ChatMessage).filter(ChatMessage.session_id == s.id).order_by(
-            ChatMessage.created_at,
+            ChatMessage.created_at, ChatMessage.id,
         ).all()
+    attachments = _attachment_metadata(db, s.id)
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": _normalize_stored_mode(s.mode),
         "revision": revision.preview if revision is not None else None,
         "messages": [
-            {"id": m.id, "role": m.role, "text": m.content, "batch_id": m.batch_id,
-             "created_at": m.created_at,
-             "revision": ChatQuestionRevision.model_validate_json(m.question_revision_json)
-             if m.question_revision_json is not None else None}
-            for m in messages
+            _history_message(m, attachments.get(m.id, [])) for m in messages
         ],
+        "retryable_requests": _retryable_requests(db, s.id),
+        "pending_confirmation": _pending_confirmation(db, s),
+        "pending_mode_switch": _pending_mode_switch(db, s),
     }
 
 
-@router.post("/sessions/{session_id}/messages", response_model=ChatMessageResponse, responses={
-    409: {"model": ErrorResponse, "description": "当前会话正在处理消息，请稍后再试"},
-})
+@dataclass(frozen=True)
+class _MessageInput:
+    body: ChatMessageMetadata
+    files: tuple[UploadFile, ...] = ()
+
+
+class _MultipartTooLarge(MultiPartException):
+    """请求在 multipart 解析期间超出传输上限。"""
+
+
+_MULTIPART_PAYLOAD_LIMIT = 16 * 1024 * 1024
+_MULTIPART_LIMIT = 25 * 1024 * 1024 + _MULTIPART_PAYLOAD_LIMIT + 64 * 1024
+_MESSAGE_REQUEST_BODY = {
+    "required": True,
+    "content": {
+        "application/json": {"schema": {"$ref": "#/components/schemas/ChatMessageBody"}},
+        "multipart/form-data": {
+            "schema": {
+                "type": "object", "required": ["payload", "files"],
+                "properties": {
+                    "payload": {
+                        "type": "string",
+                        "description": "JSON 消息参数。必须提供 request_id，图片使用 files 字段。",
+                        "contentMediaType": "application/json",
+                        "contentSchema": {"$ref": "#/components/schemas/ChatMessageMetadata"},
+                    },
+                    "files": {
+                        "type": "array", "minItems": 1, "maxItems": 4,
+                        "items": {"type": "string", "format": "binary"},
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+async def _bounded_multipart(request: Request) -> AsyncGenerator[bytes, None]:
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > _MULTIPART_LIMIT:
+            raise _MultipartTooLarge("附件请求过大")
+        yield chunk
+
+
+def _decode_message(
+    payload: str | bytes, model: type[ChatMessageMetadata],
+) -> ChatMessageMetadata:
+    try:
+        return model.model_validate_json(payload)
+    except ValidationError as exc:
+        raise AppError("VALIDATION_ERROR", "消息参数格式错误", 422) from exc
+
+
+async def _message_input(
+    request: Request, session_id: str,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> AsyncGenerator[_MessageInput, None]:
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type in ("", "application/json"):
+        body = _decode_message(await request.body(), ChatMessageBody)
+        if not (body.message.strip() or body.images or body.switch_only or body.retry_of):
+            raise AppError("VALIDATION_ERROR", "请提供消息文本或附件", 422)
+        if body.retry_of and (not body.request_id or body.switch_only or body.images
+                              or body.message.strip()):
+            raise AppError("VALIDATION_ERROR", "重试需要新的 request_id 和原请求标识", 422)
+        yield _MessageInput(body)
+        return
+    if media_type != "multipart/form-data":
+        raise AppError("UNSUPPORTED_MEDIA_TYPE", "消息需要 JSON 或 multipart/form-data", 415)
+    await run_in_threadpool(_get_session, session_id, user, db)
+    await run_in_threadpool(db.rollback)
+    parser = MultiPartParser(
+        request.headers, _bounded_multipart(request),
+        max_files=4, max_fields=1, max_part_size=_MULTIPART_PAYLOAD_LIMIT,
+    )
+    try:
+        form = await parser.parse()
+    except _MultipartTooLarge as exc:
+        raise AppError("CHAT_ATTACHMENT_TOO_LARGE", "附件请求过大", 413) from exc
+    except MultiPartException as exc:
+        raise AppError("CHAT_ATTACHMENT_INVALID", "附件上传格式错误或超过 4 个文件", 422) from exc
+    try:
+        payload = form.get("payload")
+        uploads = form.getlist("files")
+        files = tuple(item for item in uploads if isinstance(item, UploadFile))
+        if (not isinstance(payload, str) or not files or len(uploads) != len(files)
+                or len(form.multi_items()) != len(files) + 1):
+            raise AppError("VALIDATION_ERROR", "请提供消息参数和有效附件", 422)
+        body = _decode_message(payload, ChatMessageMetadata)
+        if not body.request_id or body.images or body.switch_only or body.retry_of:
+            raise AppError("VALIDATION_ERROR", "上传附件需要 request_id 和原始文件", 422)
+        yield _MessageInput(body, files)
+    finally:
+        await form.close()
+
+
+@router.post(
+    "/sessions/{session_id}/messages", response_model=ChatMessageResponse,
+    response_model_exclude_unset=True,
+    openapi_extra={"requestBody": _MESSAGE_REQUEST_BODY},
+    responses={
+        409: {"model": ErrorResponse, "description": "请求已受理或当前会话正在处理消息"},
+        413: {"model": ErrorResponse, "description": "附件体积超出限制"},
+        415: {"model": ErrorResponse, "description": "请求内容类型不可用"},
+        422: {"model": ErrorResponse, "description": "请求参数或附件无法读取"},
+    },
+)
 @trace_run("conversation", force_new=True)
 def send_message(
     session_id: str,
-    body: ChatMessageBody,
+    incoming: _MessageInput = Depends(_message_input),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatMessageResponse:
-    """运行状态先提交，题目、两条消息与完整会话状态最后一次提交。"""
+    """认领会话后收录附件，最后发布 Agent 回复和业务结果。"""
+    body = incoming.body
+    if body.images and body.request_id is None and not body.switch_only:
+        body = body.model_copy(update={"request_id": uuid4()})
     user_id, auth_version = user.id, user.auth_version
     s = _get_session(session_id, user, db)
     request_id = str(body.request_id) if body.request_id is not None else None
@@ -454,11 +747,15 @@ def send_message(
             return _replay_request(db, s, user, previous)
     revision = chat_question_revision.read_state(db, s, user)
     if revision is not None:
-        if request_id is None or body.revision_version is None or body.switch_only or not body.message.strip():
+        if incoming.files or body.retry_of:
+            raise AppError("CHAT_REVISION_INVALID", "请在普通对话中发送文档附件", 422)
+        if (request_id is None or body.revision_version is None or body.switch_only
+                or not body.message.strip()):
             raise AppError("CHAT_REVISION_INVALID", "请提交修改指令、请求标识和草稿版本", 422)
     elif body.revision_version is not None:
         raise AppError("CHAT_REVISION_INVALID", "此会话未绑定待修改的题目", 422)
     run_id = None
+    request_error = None
     try:
         with conversation_turn(session_id):
             api_key = _message_api_key(db, s, user_id) if request_id is None else None
@@ -466,6 +763,7 @@ def send_message(
             claim = _begin_run(
                 db, session_id, user_id, auth_version=auth_version, request_id=request_id,
                 revision_version=body.revision_version,
+                retry_of=str(body.retry_of) if body.retry_of else None,
             )
             if isinstance(claim, ChatRequest):
                 return _replay_request(db, s, user, claim)
@@ -473,11 +771,19 @@ def send_message(
             assert run_id is not None
             return _send_message(
                 session_id, body, user, db, claim, user_id, run_id, interrupted_stage, api_key,
+                files=incoming.files,
             )
+    except AppError as exc:
+        if incoming.files or body.images or body.retry_of:
+            request_error = exc
+        raise
+    except chat_attachments.AttachmentError as exc:
+        request_error = AppError(exc.code, exc.message, 422)
+        raise request_error from exc
     finally:
         if run_id is not None:
             db.rollback()
-            _end_failed_run(session_id, run_id)
+            _end_failed_run(session_id, run_id, request_error)
 
 
 def _message_api_key(db: Session, s: ChatSession, user_id: str) -> str:
@@ -490,9 +796,87 @@ def _message_api_key(db: Session, s: ChatSession, user_id: str) -> str:
     return api_key
 
 
+def _lock_turn(
+    db: Session, session_id: str, user_id: str, auth_version: int, run_id: str, stage: str,
+) -> ChatSession:
+    db.rollback()
+    auth.assert_version(db, user_id, auth_version)
+    rag_settings.assert_mutations_allowed(db)
+    changed = _current_run(db, session_id, run_id).filter(ChatSession.user_id == user_id).update(
+        {"run_stage": stage}, synchronize_session=False,
+    )
+    if not changed:
+        raise ChatCanceled
+    session = db.get(ChatSession, session_id, populate_existing=True)
+    if session is None:
+        raise ChatCanceled
+    generation.validate_resources(db, user_id, session.bank_id, session.document_id)
+    return session
+
+
+def _save_attachment_message(
+    db: Session, session_id: str, user_id: str, auth_version: int, run_id: str,
+    body: ChatMessageMetadata, files: Sequence[UploadFile | chat_attachments.AttachmentInput],
+    mineru_token: str,
+) -> tuple[str, _AttachmentTurnInput]:
+    def check_canceled() -> None:
+        if _is_canceled(session_id, run_id):
+            raise ChatCanceled
+
+    message_id = new_id("msg")
+    _write_progress(session_id, run_id, 1, "正在提取附件")
+    with chat_attachments.prepare_attachments(files, mineru_token, check_canceled) as prepared:
+        session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在收录附件")
+        request = db.get(ChatRequest, (session_id, str(body.request_id)))
+        if request is None or request.run_id != run_id:
+            raise ChatCanceled
+        db.add(ChatMessage(id=message_id, session_id=session_id, role="user", content=body.message))
+        frozen = _freeze_attachment_input(body, session)
+        request.user_message_id = message_id
+        request.input_json = frozen.model_dump_json()
+        session.last_message_at = utcnow()
+        db.flush()
+        promoted = chat_attachments.promote_attachments(prepared, session_id, message_id)
+        try:
+            db.add_all(promoted)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            # 提交结果不明时保留已绑定的原件。
+            with SessionLocal() as reader:
+                if reader.get(ChatMessage, message_id) is None:
+                    chat_attachments.cleanup_attachments(promoted)
+            raise
+    return message_id, frozen
+
+
+def _freeze_attachment_input(
+    body: ChatMessageMetadata, session: ChatSession, *, include_history: bool = True,
+) -> _AttachmentTurnInput:
+    return _AttachmentTurnInput(
+        body=body.model_copy(update={
+            "images": [], "retry_of": None, "request_id": None, "switch_only": False,
+        }),
+        slot_state=json.loads(session.slot_state_json or "{}"), session_mode=session.mode,
+        include_history=include_history,
+    )
+
+
+def _saved_attachment_input(
+    db: Session, session_id: str, message_id: str, body: ChatMessageMetadata,
+    request_id: UUID | None,
+) -> ChatMessageMetadata:
+    try:
+        images = chat_attachments.load_message_images(db, session_id, message_id)
+    except FileNotFoundError as exc:
+        raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始附件文件不存在", 404) from exc
+    return body.model_copy(update={"images": images, "request_id": request_id})
+
+
 def _send_message(
-    session_id: str, body: ChatMessageBody, user: User, db: Session, s: ChatSession,
+    session_id: str, body: ChatMessageMetadata, user: User, db: Session, s: ChatSession,
     user_id: str, run_id: str, interrupted_stage: str, api_key: str | None,
+    *, files: Sequence[UploadFile] = (),
 ) -> ChatMessageResponse:
     """持有会话执行权直至当前消息确认停止或完成。"""
     run = GenerationRun(
@@ -504,8 +888,38 @@ def _send_message(
                 raise ChatCanceled
             if api_key is None:
                 api_key = _message_api_key(db, s, user_id)
-            return _run_message(db, user, s, body, api_key, run_id, run=run,
-                                interrupted_stage=interrupted_stage)
+            message_id = None
+            saved_input = None
+            is_retry = body.retry_of is not None
+            request_id = body.request_id
+            legacy_images = (
+                chat_attachments.legacy_image_inputs(body.images)
+                if not body.switch_only and body.revision_version is None else []
+            )
+            originals = files or legacy_images
+            if originals:
+                auth_version = user.auth_version
+                token = get_effective_mineru_token(db, user_id) if files else ""
+                db.rollback()
+                message_id, saved_input = _save_attachment_message(
+                    db, session_id, user_id, auth_version, run_id, body, originals, token,
+                )
+            elif body.retry_of:
+                request = db.get(ChatRequest, (session_id, str(request_id)))
+                assert request is not None and request.user_message_id and request.input_json
+                message_id = request.user_message_id
+                saved_input = _AttachmentTurnInput.model_validate_json(request.input_json)
+            if message_id is not None and saved_input is not None:
+                body = _saved_attachment_input(
+                    db, session_id, message_id, saved_input.body, request_id,
+                )
+            return _run_message(
+                db, user, s, body, api_key, run_id, run=run,
+                interrupted_stage=interrupted_stage, user_message_id=message_id,
+                reuse_attachments=bool(saved_input and not originals),
+                use_selected_mode_if_blank=bool(files),
+                retry_input=saved_input if is_retry else None,
+            )
         except ChatCanceled:
             db.rollback()
             try:
@@ -513,38 +927,74 @@ def _send_message(
             except RunConflictError:
                 # 删除会话可能刚将旧快照改为 unknown；重读后确认取消。
                 run.cancel()
-            return ChatMessageResponse.model_validate(_paused_result(db, session_id))
+            saved = (
+                db.get(ChatRequest, (session_id, str(body.request_id))) if body.request_id else None
+            )
+            return _paused_turn(db, db.get(ChatSession, session_id, populate_existing=True), saved)
+
+
+def _resume_attachment_message(
+    db: Session, session_id: str, user_id: str, auth_version: int, run_id: str,
+    message_id: str, body: ChatMessageMetadata,
+) -> ChatMessageMetadata:
+    session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复附件")
+    source_input = db.scalar(select(ChatRequest.input_json).where(
+        ChatRequest.session_id == session_id, ChatRequest.user_message_id == message_id,
+        ChatRequest.input_json.is_not(None),
+    ).limit(1))
+    if source_input is None:
+        raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "找不到待恢复的附件消息", 404)
+    stored = _AttachmentTurnInput.model_validate_json(source_input)
+    resumed = stored.body.model_copy(update={"mode": body.mode})
+    if body.request_id is not None:
+        request = db.get(ChatRequest, (session_id, str(body.request_id)))
+        if request is None or request.run_id != run_id:
+            raise ChatCanceled
+        request.user_message_id = message_id
+        request.input_json = _freeze_attachment_input(
+            resumed, session, include_history=False,
+        ).model_dump_json()
+    db.commit()
+    return _saved_attachment_input(db, session_id, message_id, resumed, body.request_id)
 
 
 def _run_message(
-    db: Session, user: User, s: ChatSession, body: ChatMessageBody, api_key: str, run_id: str,
-    *, run: GenerationRun, interrupted_stage: str = "",
+    db: Session, user: User, s: ChatSession, body: ChatMessageMetadata, api_key: str, run_id: str,
+    *, run: GenerationRun, interrupted_stage: str = "", user_message_id: str | None = None,
+    reuse_attachments: bool = False, use_selected_mode_if_blank: bool = False,
+    retry_input: _AttachmentTurnInput | None = None,
 ) -> ChatMessageResponse:
     session_id, user_id, bank_id, document_id = s.id, user.id, s.bank_id, s.document_id
     doc = db.get(Document, document_id)
     if doc is None:
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
     doc_name = doc.name
+    base_mode = retry_input.session_mode if retry_input is not None else s.mode
+    slots = retry_input.slot_state if retry_input is not None else json.loads(s.slot_state_json or "{}")
     state = _TurnState(
-        slots=json.loads(s.slot_state_json or "{}"), mode=s.mode or DEFAULT_MODE,
+        slots=slots, mode=_normalize_stored_mode(base_mode),
         pending_message=s.pending_message,
         pending_images=json.loads(s.pending_images_json or "[]"),
+        pending_user_message_id=s.pending_user_message_id,
         auth_version=user.auth_version,
+        preserve_session_state=retry_input.preserve_session_state if retry_input else False,
     )
     if s.question_revision_json is not None:
         return _run_question_revision(db, user, s, body, state, api_key, run_id)
 
-    has_mode = s.mode in MODES
+    has_mode = base_mode in MODES
     pending_message = state.pending_message if body.switch_only else None
+    pending_id = state.pending_user_message_id if body.switch_only else None
     if not body.switch_only:
-        state.pending_message, state.pending_images = None, []
-    switch_continues = body.switch_only and pending_message is not None
+        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
+    switch_continues = body.switch_only and (pending_message is not None or pending_id is not None)
     mode_changed = body.mode != state.mode
     guard_skip = mode_changed and has_mode and not switch_continues
     if mode_changed:
         state.mode, state.slots = body.mode, {}
         if not switch_continues:
             state.pending_message, state.pending_images = None, []
+            state.pending_user_message_id = None
 
     def base_result(**overrides) -> dict:
         out = {"reply": "", "questions": [], "done": False, "slot_state": state.slots,
@@ -560,10 +1010,17 @@ def _run_message(
     db.rollback()
     switch_prefix = ""
     if body.switch_only and switch_continues:
-        body = body.model_copy(update={
-            "message": pending_message, "images": state.pending_images, "switch_only": False,
-        })
-        state.pending_message, state.pending_images = None, []
+        if pending_id is not None:
+            body = _resume_attachment_message(
+                db, session_id, user_id, state.auth_version, run_id, pending_id, body,
+            )
+            user_message_id, reuse_attachments = pending_id, True
+            use_selected_mode_if_blank = True
+        else:
+            body = body.model_copy(update={
+                "message": pending_message, "images": state.pending_images, "switch_only": False,
+            })
+        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
         switch_prefix = f"已切换到「{mode_label(state.mode)}」模式，接着处理你刚才的需求。\n\n"
     elif body.switch_only:
         state.slots = {}
@@ -581,14 +1038,21 @@ def _run_message(
             raise ChatCanceled
 
     _write_progress(session_id, run_id, 1, "正在准备")
-    detected = run_checked(
-        check_canceled, detect_intent, body.message, state.mode,
-        api_key=api_key, cancel_check=check_canceled,
+    detected = (
+        run_checked(
+            check_canceled, detect_intent, body.message, state.mode,
+            api_key=api_key, cancel_check=check_canceled,
+        )
+        if body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments)
+        else {"intent": state.mode, "confidence": "high"}
     )
     if (not guard_skip and detected["intent"] != state.mode
             and detected["intent"] in MODES and detected["confidence"] == "high"):
         suggested = detected["intent"]
-        state.pending_message, state.pending_images = body.message, list(body.images)
+        if user_message_id is not None:
+            state.pending_user_message_id = user_message_id
+        else:
+            state.pending_message, state.pending_images = body.message, list(body.images)
         result = base_result(
             reply=(f"当前处于「{mode_label(state.mode)}」模式，而你的需求看起来是「{mode_label(suggested)}」"
                    f"（{detected.get('reason', '')}）。请点击输入框上方的分段控制器切换到"
@@ -596,7 +1060,7 @@ def _run_message(
             kind="mode_mismatch", suggested_template=suggested,
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
-                            state, result)
+                            state, result, user_message_id=user_message_id)
     if (not guard_skip and detected["intent"] != state.mode
             and detected["intent"] in MODES and detected.get("need_confirm")):
         result = base_result(
@@ -607,19 +1071,39 @@ def _run_message(
             kind="mode_confirm", suggested_template=detected["intent"],
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
-                            state, result)
+                            state, result, user_message_id=user_message_id)
 
+    history_query = db.query(ChatMessage).filter(ChatMessage.session_id == session_id)
+    if user_message_id is not None:
+        if retry_input is not None:
+            original = db.get(ChatMessage, user_message_id)
+            assert original is not None and original.session_id == session_id
+            history_query = history_query.filter(ChatMessage.created_at < original.created_at)
+        else:
+            history_query = history_query.filter(ChatMessage.id != user_message_id)
     history = build_short_term_history([
         {"role": m.role, "text": m.content}
-        for m in db.query(ChatMessage).filter(ChatMessage.session_id == session_id).order_by(
-            ChatMessage.created_at.desc(),
+        for m in history_query.order_by(
+            ChatMessage.created_at.desc(), ChatMessage.id.desc(),
         ).limit(12).all()[::-1]
     ])
     db.rollback()
     hyde_text = None
-    if (detected.get("intent") == "smalltalk" or (
-        detected.get("intent") == "unknown" and detected.get("confidence") in ("low", "mid")
-    )):
+    include_history = retry_input.include_history if retry_input else not reuse_attachments
+    attachment_context = AttachmentContext()
+    if state.mode != "data":
+        attachment_context = resolve_attachment_context(
+            session_id, user_id, user_message_id, body.message, api_key, check_canceled,
+            include_history=include_history,
+            slot_state=state.slots if include_history and state.mode in ("generate", "creative")
+            else None,
+        )
+    if not (attachment_context.fresh_text or user_message_id) and (
+        detected.get("intent") == "smalltalk" or (
+            not attachment_context.text and detected.get("intent") == "unknown"
+            and detected.get("confidence") in ("low", "mid")
+        )
+    ):
         reply = run_checked(
             check_canceled, answer_casually, state.mode, doc_name, history, body.message,
             api_key, cancel_check=check_canceled,
@@ -652,6 +1136,7 @@ def _run_message(
         progress_cb=progress, cancel_check=lambda: _is_canceled(session_id, run_id),
         on_generate=begin_generation,
         on_generation_failure=initial_events.record,
+        attachment_context=attachment_context,
     )
     failure_code = None
     try:
@@ -703,6 +1188,7 @@ def _run_message(
                 existing_stems=stems, api_key=api_key, hyde_text=hyde_text,
                 directive=directive, progress_cb=report, cancel_check=check_canceled,
                 allow_partial=True, on_failure=on_failure,
+                attachment_context=result.get("generation_attachment_context", attachment_context.text),
             )
 
         try:
@@ -736,13 +1222,13 @@ def _run_message(
                 result["slot_state"]["types"] = []
     response = _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, params=params, hyde_text=hyde_text, questions=questions,
-                            run=run, failure_code=failure_code)
+                            run=run, failure_code=failure_code, user_message_id=user_message_id)
     record_question_delivery(groups)
     return response
 
 
 def _run_question_revision(
-    db: Session, user: User, session: ChatSession, body: ChatMessageBody,
+    db: Session, user: User, session: ChatSession, body: ChatMessageMetadata,
     turn: _TurnState, api_key: str, run_id: str,
 ) -> ChatMessageResponse:
     revision = chat_question_revision.read_state(db, session, user)
@@ -781,25 +1267,16 @@ def _run_question_revision(
 
 def _commit_turn(
     db: Session, session_id: str, user_id: str, bank_id: str, document_id: str,
-    run_id: str, body: ChatMessageBody, state: _TurnState, result: dict, *,
+    run_id: str, body: ChatMessageMetadata, state: _TurnState, result: dict, *,
     params: GenerateParams | None = None, hyde_text: str | None = None,
     questions: list[Question] | None = None, run: GenerationRun | None = None,
-    failure_code: RunErrorCode | None = None,
+    failure_code: RunErrorCode | None = None, user_message_id: str | None = None,
     revision_candidate: Question | None = None,
 ) -> ChatMessageResponse:
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
-    db.rollback()
-    auth.assert_version(db, user_id, state.auth_version)
-    rag_settings.assert_mutations_allowed(db)
-    changed = _current_run(db, session_id, run_id).filter(ChatSession.user_id == user_id).update(
-        {"run_stage": "正在保存"}, synchronize_session=False,
-    )
-    if not changed:
+    s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
+    if s.bank_id != bank_id or s.document_id != document_id:
         raise ChatCanceled
-    s = db.get(ChatSession, session_id, populate_existing=True)
-    if s is None or s.bank_id != bank_id or s.document_id != document_id:
-        raise ChatCanceled
-    generation.validate_resources(db, user_id, bank_id, document_id)
     preview = None
     if body.revision_version is not None:
         user = db.get(User, user_id)
@@ -817,30 +1294,46 @@ def _commit_turn(
             db, user_id, bank_id, document_id, "chat", params, hyde_text, questions, commit=False,
             run=run if run is not None and run.run_id is not None else None,
         ).id
-    db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user", content=body.message))
-    db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="assistant",
-                       content=result["reply"], batch_id=batch_id,
-                       question_revision_json=preview.model_dump_json() if preview else None))
-    s.slot_state_json = json.dumps(result["slot_state"], ensure_ascii=False)
-    s.mode = state.mode
-    s.pending_message = state.pending_message
-    s.pending_images_json = json.dumps(state.pending_images, ensure_ascii=False)
+    retryable_failure = (
+        user_message_id is not None and failure_code is not None
+        and failure_code != RunErrorCode.NEED_CONFIRM and batch_id is None
+    )
+    if user_message_id is None:
+        db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user", content=body.message))
+    if not retryable_failure:
+        db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="assistant",
+                           content=result["reply"], batch_id=batch_id,
+                           question_revision_json=preview.model_dump_json() if preview else None))
+    if not state.preserve_session_state:
+        s.slot_state_json = json.dumps(result["slot_state"], ensure_ascii=False)
+        s.mode = state.mode
+        s.pending_message = state.pending_message
+        s.pending_images_json = json.dumps(state.pending_images, ensure_ascii=False)
+        s.pending_user_message_id = state.pending_user_message_id
     s.last_message_at = utcnow()
-    s.run_status, s.run_progress, s.run_stage = "done", 100, ""
+    s.run_status = "failed" if retryable_failure else "done"
+    s.run_progress, s.run_stage = (0, "请求未完成，请重试") if retryable_failure else (100, "")
     response = ChatMessageResponse.model_validate({
-        "reply": result["reply"], "slot_state": result["slot_state"],
+        "reply": result["reply"], "slot_state": json.loads(s.slot_state_json or "{}"),
         "questions": result["questions"], "done": result["done"], "batch_id": batch_id,
-        "kind": result.get("kind", "reply"), "mode": state.mode,
-        "mode_changed": result.get("mode_changed", False),
+        "kind": result.get("kind", "reply"), "mode": _normalize_stored_mode(s.mode),
+        "mode_changed": not state.preserve_session_state and result.get("mode_changed", False),
         "suggested_template": result.get("suggested_template"), "confirm": result.get("confirm"),
         "revision": preview,
     })
+    if user_message_id is not None:
+        response.user_message = _stored_user_message(db, session_id, user_message_id)
+    if retryable_failure and failure_code is not None:
+        response.error = ChatRequestError(code=failure_code.value, message=response.reply)
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
         assert request is not None and request.run_id == run_id and request.status == "running"
-        request.status = "done"
+        request.status = "failed" if retryable_failure else "done"
         request.batch_id = batch_id
-        request.result_json = response.model_copy(update={"questions": []}).model_dump_json()
+        request.error_json = response.error.model_dump_json() if response.error else None
+        request.result_json = response.model_copy(update={"questions": []}).model_dump_json(
+            exclude_unset=True,
+        )
         if batch_id is not None:
             response.questions = list(_saved_questions(db, s, batch_id))
     if batch_id is None and run is not None and run.run_id is not None:
@@ -975,7 +1468,7 @@ def read_generation_progress(
             "stage": s.run_stage if active or s.run_status == "interrupted" else ""}
 
 
-@router.get("/sessions/{session_id}/requests/{request_id}")
+@router.get("/sessions/{session_id}/requests/{request_id}", response_model_exclude_unset=True)
 def read_chat_request(
     session_id: str,
     request_id: UUID,
@@ -999,13 +1492,16 @@ def _cancel_active_run(
     ).values(canceled_run_id=run_id, run_status="canceled",
              run_progress=0, run_stage="已收到暂停请求").returning(ChatSession.id))
     if changed.scalar_one_or_none() is not None and run_id is not None:
+        session = db.get(ChatSession, session_id, populate_existing=True)
         db.execute(update(ChatRequest).where(
             ChatRequest.session_id == session_id, ChatRequest.run_id == run_id,
             ChatRequest.status == "running",
-        ).values(status="canceled"))
+        ).values(status="canceled", result_json=_paused_response(session).model_dump_json(
+            exclude_unset=True,
+        )))
 
 
-@router.post("/sessions/{session_id}/cancel", status_code=202)
+@router.post("/sessions/{session_id}/cancel", status_code=202, response_model_exclude_unset=True)
 def cancel_generation(
     session_id: str,
     user: User = Depends(get_current_user),
@@ -1031,12 +1527,44 @@ def cancel_generation(
         request = ChatRequest(
             session_id=session_id, request_id=str(request_id), status="canceled",
             execution_finished_at=utcnow(),
+            result_json=_paused_response(s).model_dump_json(exclude_unset=True),
         )
         db.add(request)
     elif request.status == "running":
         _cancel_active_run(db, session_id, user_id, request.run_id)
     db.commit()
     return _request_response(db, s, user, request)
+
+
+@router.get(
+    "/sessions/{session_id}/attachments/{attachment_id}", response_class=FileResponse,
+    responses={
+        200: {
+            "description": "原始附件文件",
+            "content": {"application/octet-stream": {
+                "schema": {"type": "string", "format": "binary"},
+            }},
+        },
+        404: {"model": ErrorResponse, "description": "附件不存在或不可访问"},
+    },
+)
+def download_attachment(
+    session_id: str, attachment_id: str,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> FileResponse:
+    """下载当前会话所属账号的附件原件。"""
+    session = _get_session(session_id, user, db)
+    resolve_bank_access(db, user, session.bank_id)
+    attachment = db.execute(select(ChatAttachment.filename).where(
+        ChatAttachment.id == attachment_id, ChatAttachment.session_id == session_id,
+    )).scalar_one_or_none()
+    if attachment is None:
+        raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "附件不存在", 404)
+    path = chat_attachments.open_path(session_id, attachment_id)
+    if not path.is_file():
+        raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始附件文件不存在", 404)
+    return FileResponse(path, media_type="application/octet-stream", filename=attachment,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
@@ -1067,6 +1595,10 @@ def delete_session(
     db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
     db.delete(s)
     db.commit()
+    try:
+        chat_attachments.remove_session_files(session_id)
+    except (OSError, ValueError):
+        logger.warning("Could not remove chat attachment directory for %s", session_id)
     try:
         cache.get_redis().delete(_slot_key(session_id), _progress_key(session_id))
     except RedisError:

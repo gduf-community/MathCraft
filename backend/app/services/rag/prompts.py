@@ -229,6 +229,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
 8 多题型分别计数：如 5 道选择题和 3 道判断题 →
   "types": [{"type":"single","count":5},{"type":"judge","count":3}]，"count" 填 null。
 9 source_mode 只在用户明确要求原题/改数据/换背景/全新时填写，未提及一律 null。
+10 只用明确的知识点或章节填写 scope。用户仅说「按附件内容」或「按当前文档」时，scope 填 null。
 只输出 JSON。"""
 
 FOLLOWUP_SYSTEM = """你是数学出题助手的追问模块。用户的出题要求还缺少一部分信息，

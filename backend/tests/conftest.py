@@ -23,6 +23,7 @@ os.environ["AUTH_JWT_SECRET"] = "test-only-jwt-secret-not-for-production-0123456
 os.environ["AUTH_CODE_SECRET"] = "test-only-code-secret-not-for-production-0123456789"
 os.environ["CHROMA_DIR"] = str(TEST_ROOT / "chroma")
 os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
+os.environ["CHAT_ATTACHMENT_DIR"] = str(TEST_ROOT / "chat_attachments")
 os.environ["OCR_DIR"] = str(TEST_ROOT / "ocr")
 os.environ["AVATAR_DIR"] = str(TEST_ROOT / "avatars")
 os.environ["DEEPSEEK_API_KEY"] = ""
@@ -43,7 +44,8 @@ from pydantic_settings import BaseSettings
 
 _TEST_ENV_KEYS = {
     "database_url", "redis_url", "app_env", "auth_jwt_secret", "auth_code_secret",
-    "chroma_dir", "upload_dir", "ocr_dir", "avatar_dir", "deepseek_api_key", "cors_origins",
+    "chroma_dir", "upload_dir", "chat_attachment_dir", "ocr_dir", "avatar_dir",
+    "deepseek_api_key", "cors_origins",
 }
 _original_sources = BaseSettings.settings_customise_sources.__func__
 

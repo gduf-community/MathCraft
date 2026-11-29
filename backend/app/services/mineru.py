@@ -20,6 +20,8 @@ from typing import Callable, Iterator
 import httpx
 import pymupdf as fitz
 
+from app.services.generation_cancellation import check_cancellation, run_checked
+
 
 BASE_URL = "https://mineru.net/api/v4"
 MODEL_VERSION = "vlm"
@@ -27,6 +29,7 @@ MAX_FILE_MB = 200
 MAX_PAGES = 200
 POLL_INTERVAL = 5
 POLL_TIMEOUT = 600  # 单次轮询上限 10 分钟
+_CANCEL_CHECK_INTERVAL = 0.25
 # 分片策略：首片固定 15 页用于提取目录，其余按需均分；总片数控制在 20 以内
 TOC_PAGES = 15
 MAX_PARTS = 16
@@ -173,19 +176,27 @@ def _authorization(token: str, operation: str = "submit") -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _batch_request(client: httpx.Client, headers: dict[str, str], *,
-                   files: list[dict] | None = None, batch_id: str = "") -> dict:
+def _batch_request(
+    client: httpx.Client, headers: dict[str, str], *,
+    files: list[dict] | None = None, batch_id: str = "",
+    cancel_check: Callable[[], None] | None = None,
+) -> dict:
     """提交或查询批次，并记录异常发生的安全阶段。"""
     operation = "submit" if files is not None else "poll"
     with _at_stage(operation):
         if files is not None:
-            response = client.post(f"{BASE_URL}/file-urls/batch", headers=headers, json={
-                "enable_formula": True, "enable_table": True, "language": "ch",
-                "model_version": MODEL_VERSION, "files": files,
-            })
+            response = run_checked(
+                cancel_check, client.post, f"{BASE_URL}/file-urls/batch", headers=headers,
+                json={
+                    "enable_formula": True, "enable_table": True, "language": "ch",
+                    "model_version": MODEL_VERSION, "files": files,
+                },
+            )
         else:
-            response = client.get(f"{BASE_URL}/extract-results/batch/{batch_id}",
-                                  headers=headers)
+            response = run_checked(
+                cancel_check, client.get, f"{BASE_URL}/extract-results/batch/{batch_id}",
+                headers=headers,
+            )
         data = _check_code(response, operation=operation)
         if files is not None:
             batch = data.get("batch_id")
@@ -314,30 +325,50 @@ def _publish_markdown(
     _atomic_write(result_dir / manifest_name, json.dumps(manifest).encode("utf-8"))
 
 
-def extract_pdf(token: str, file_path: Path, result_dir: Path,
-                on_progress: Callable[[int, int], None] | None = None) -> tuple[str, Path]:
+def _wait_with_cancellation(seconds: float, cancel_check: Callable[[], None] | None) -> None:
+    if cancel_check is None:
+        time.sleep(seconds)
+        return
+    while seconds > 0:
+        check_cancellation(cancel_check)
+        interval = min(seconds, _CANCEL_CHECK_INTERVAL)
+        time.sleep(interval)
+        seconds -= interval
+    check_cancellation(cancel_check)
+
+
+def extract_pdf(
+    token: str, file_path: Path, result_dir: Path,
+    on_progress: Callable[[int, int], None] | None = None,
+    *, cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, Path]:
     """完整 OCR 流程：申请上传 URL → PUT 文件 → 轮询 → 下载解压 → 读 full.md。
 
     返回 (markdown 文本, 结果目录)。超过 MAX_PAGES 的 PDF 自动切分批量识别后合并。
     on_progress(已完成片数, 总片数) 用于向上层汇报切分识别进度。
+    cancel_check 可在 HTTP 调用和等待期间的检查点中抛出取消异常。
     """
+    check_cancellation(cancel_check)
     if file_path.stat().st_size > MAX_FILE_MB * 1024 * 1024:
         raise MinerUError(f"文件超过 {MAX_FILE_MB} MB 上限")
     with fitz.open(file_path) as doc:
         page_count = doc.page_count
-        if page_count > MAX_PAGES:
-            return _extract_pdf_in_parts(token, file_path, result_dir, on_progress)
+    if page_count > MAX_PAGES:
+        return _extract_pdf_in_parts(token, file_path, result_dir, on_progress, cancel_check)
 
     identity = _cache_identity(file_path, page_count)
     cached = _read_cached_markdown(result_dir, identity)
+    check_cancellation(cancel_check)
     if cached is not None:
         return cached
 
     headers = _authorization(token)
     with httpx.Client(timeout=120.0) as client:
         # 1. 申请上传链接
-        data = _batch_request(client, headers,
-                              files=[{"name": file_path.name, "is_ocr": True}])
+        data = _batch_request(
+            client, headers, files=[{"name": file_path.name, "is_ocr": True}],
+            cancel_check=cancel_check,
+        )
         batch_id = data.get("batch_id")
         upload_url = (data.get("file_urls") or [None])[0]
         if not batch_id or not upload_url:
@@ -345,13 +376,13 @@ def extract_pdf(token: str, file_path: Path, result_dir: Path,
         _record_batch(result_dir, batch_id)
 
         # 2. PUT 上传文件（预签名 URL，不带鉴权头）
-        _upload_part(client, upload_url, file_path)
+        _upload_part(client, upload_url, file_path, cancel_check=cancel_check)
 
         # 3. 轮询批次结果
         deadline = time.monotonic() + POLL_TIMEOUT
         result = None
         while time.monotonic() < deadline:
-            data = _batch_request(client, headers, batch_id=batch_id)
+            data = _batch_request(client, headers, batch_id=batch_id, cancel_check=cancel_check)
             results = data.get("extract_result") or []
             if results:
                 state = results[0].get("state")
@@ -360,7 +391,8 @@ def extract_pdf(token: str, file_path: Path, result_dir: Path,
                     break
                 if state == "failed":
                     raise _task_failure(results[0])
-            time.sleep(POLL_INTERVAL)
+            _wait_with_cancellation(POLL_INTERVAL, cancel_check)
+        check_cancellation(cancel_check)
         if result is None:
             raise MinerUError("MinerU 任务超时", operation="poll", reason="timeout")
 
@@ -369,7 +401,7 @@ def extract_pdf(token: str, file_path: Path, result_dir: Path,
             raise MinerUError("MinerU 未返回结果链接", operation="download", reason="protocol")
 
         # 4. 下载 zip 并解压
-        return _download_part_md(client, zip_url, result_dir, identity)
+        return _download_part_md(client, zip_url, result_dir, identity, cancel_check=cancel_check)
 
 
 def _plan_parts(page_count: int) -> list[tuple[int, int]]:
@@ -390,38 +422,41 @@ def _plan_parts(page_count: int) -> list[tuple[int, int]]:
     return plan
 
 
-def _split_pdf(file_path: Path, result_dir: Path,
-               plan: list[tuple[int, int]]) -> list[Path]:
+def _split_pdf(
+    file_path: Path, result_dir: Path, plan: list[tuple[int, int]],
+    cancel_check: Callable[[], None] | None,
+) -> list[Path]:
     """按分片计划切分 PDF，返回分片文件路径列表（顺序与计划一致）。"""
     parts_dir = result_dir / "parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
     parts: list[Path] = []
     with fitz.open(file_path) as doc:
         for idx, (start, end) in enumerate(plan):
-            part = fitz.open()
-            part.insert_pdf(doc, from_page=start, to_page=end - 1)
+            check_cancellation(cancel_check)
             part_path = parts_dir / f"part_{idx:02d}.pdf"
-            part.save(str(part_path))
-            part.close()
+            with fitz.open() as part:
+                part.insert_pdf(doc, from_page=start, to_page=end - 1)
+                part.save(str(part_path))
             parts.append(part_path)
     return parts
 
 
-def _download_part_md(client: httpx.Client, zip_url: str, target_dir: Path,
-                      identity: dict[str, object],
-                      part_index: int | None = None) -> tuple[str, Path]:
+def _download_part_md(
+    client: httpx.Client, zip_url: str, target_dir: Path, identity: dict[str, object],
+    part_index: int | None = None, *, cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, Path]:
     """下载单个分片的结果压缩包，解压后返回其 full.md 文本（网络抖动重试三次）。"""
     resp = None
     for attempt in range(3):
         try:
-            resp = client.get(zip_url)
+            resp = run_checked(cancel_check, client.get, zip_url)
             resp.raise_for_status()
             break
         except httpx.HTTPError:
             if attempt == 2:
                 with _at_stage("download", part_index):
                     raise
-            time.sleep(5 * (attempt + 1))
+            _wait_with_cancellation(5 * (attempt + 1), cancel_check)
     target_dir.mkdir(parents=True, exist_ok=True)
     assert resp is not None  # 三次均失败时已在上方抛出；成功分支一定持有响应。
     with tempfile.TemporaryDirectory(dir=target_dir) as staging:
@@ -443,20 +478,24 @@ def _download_part_md(client: httpx.Client, zip_url: str, target_dir: Path,
         relative = md_path.relative_to(staging_dir)
         # 保留图片等附件及嵌套目录行为，任何 full.md 都不能由 extractall 直接发布。
         for asset in staging_dir.rglob("*"):
+            check_cancellation(cancel_check)
             if asset.is_file() and asset.name not in {"full.md", "full.manifest.json"}:
                 _atomic_write(target_dir / asset.relative_to(staging_dir), asset.read_bytes())
+        check_cancellation(cancel_check)
         _publish_markdown(target_dir, markdown, identity, relative)
         return markdown, (target_dir / relative).parent
 
 
-def _upload_part(client: httpx.Client, url: str, part: Path,
-                 part_index: int | None = None) -> None:
+def _upload_part(
+    client: httpx.Client, url: str, part: Path, part_index: int | None = None,
+    *, cancel_check: Callable[[], None] | None = None,
+) -> None:
     """预签名地址 PUT 上传；存储侧 5xx 视为可重试。"""
     last: Exception | None = None
     for attempt in range(3):
         try:
             with open(part, "rb") as f:
-                put = client.put(url, content=f.read())
+                put = run_checked(cancel_check, client.put, url, content=f.read())
             if put.status_code < 300:
                 return
             last = MinerUError("MinerU 上传失败", operation="upload",
@@ -465,25 +504,27 @@ def _upload_part(client: httpx.Client, url: str, part: Path,
                 break
         except httpx.HTTPError as exc:
             last = exc
-        time.sleep(5 * (attempt + 1))
+        _wait_with_cancellation(5 * (attempt + 1), cancel_check)
     with _at_stage("upload", part_index):
         raise last or MinerUError("MinerU 上传失败", operation="upload")
 
 
-def _extract_pdf_in_parts(token: str, file_path: Path, result_dir: Path,
-                          on_progress: Callable[[int, int], None] | None = None
-                          ) -> tuple[str, Path]:
+def _extract_pdf_in_parts(
+    token: str, file_path: Path, result_dir: Path,
+    on_progress: Callable[[int, int], None] | None, cancel_check: Callable[[], None] | None,
+) -> tuple[str, Path]:
     """超过 MAX_PAGES 的扫描件：首片 15 页 + 其余分片，同一批次提交并行识别，按序合并。"""
     with fitz.open(file_path) as doc:
         page_count = doc.page_count
     plan = _plan_parts(page_count)
     identity = _cache_identity(file_path, page_count)
-    parts = _split_pdf(file_path, result_dir, plan)
+    parts = _split_pdf(file_path, result_dir, plan, cancel_check)
     total = len(parts)
 
     # 断点复用：已完成分片的结果直接读盘，重试不重复消耗 MinerU 额度
     merged: dict[int, str] = {}
     for idx in range(total):
+        check_cancellation(cancel_check)
         part_identity = identity | {
             "page_start": plan[idx][0], "page_end": plan[idx][1], "part_index": idx,
         }
@@ -498,19 +539,23 @@ def _extract_pdf_in_parts(token: str, file_path: Path, result_dir: Path,
         names = {parts[idx].name: idx for idx in pending}
         headers = _authorization(token)
         with httpx.Client(timeout=180.0) as client:
-            data = _batch_request(client, headers,
-                                  files=[{"name": name, "is_ocr": True} for name in names])
+            data = _batch_request(
+                client, headers, files=[{"name": name, "is_ocr": True} for name in names],
+                cancel_check=cancel_check,
+            )
             batch_id = data.get("batch_id")
             urls = data.get("file_urls") or []
             if not batch_id or len(urls) != len(pending):
                 raise MinerUError("MinerU 缺少上传链接", operation="submit", reason="protocol")
             _record_batch(result_dir, batch_id)
             for idx, url in zip(pending, urls):
-                _upload_part(client, url, parts[idx], idx)
+                _upload_part(client, url, parts[idx], idx, cancel_check=cancel_check)
 
             deadline = time.monotonic() + min(3600, max(POLL_TIMEOUT, 240 * len(pending)))
             while time.monotonic() < deadline and len(merged) < total:
-                data = _batch_request(client, headers, batch_id=batch_id)
+                data = _batch_request(
+                    client, headers, batch_id=batch_id, cancel_check=cancel_check,
+                )
                 for item in data.get("extract_result") or []:
                     name = item.get("file_name") or ""
                     idx = names.get(name)
@@ -526,16 +571,19 @@ def _extract_pdf_in_parts(token: str, file_path: Path, result_dir: Path,
                             "part_index": idx,
                         }
                         merged[idx], _ = _download_part_md(
-                            client, zip_url, result_dir / f"part_{idx:02d}", part_identity, idx
+                            client, zip_url, result_dir / f"part_{idx:02d}", part_identity, idx,
+                            cancel_check=cancel_check,
                         )
                         if on_progress:
                             on_progress(len(merged), total)
                     elif item.get("state") == "failed":
                         raise _task_failure(item, idx)
-                time.sleep(POLL_INTERVAL)
+                _wait_with_cancellation(POLL_INTERVAL, cancel_check)
+            check_cancellation(cancel_check)
             if len(merged) < total:
                 raise MinerUError("MinerU 分片识别超时", operation="poll", reason="timeout")
 
     merged_md = "\n\n".join(merged[i] for i in range(total))
+    check_cancellation(cancel_check)
     _publish_markdown(result_dir, merged_md, identity)
     return merged_md, result_dir

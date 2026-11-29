@@ -1,4 +1,4 @@
-/* global URL, console, process, window, File, Response, AbortSignal */
+/* global URL, console, process, window, document, File, Response, AbortSignal, DataTransfer, DragEvent, ClipboardEvent */
 /** 主线整合风险回归：真实 React/题库适配层，内存假服务，浏览器所有网络均阻断。 */
 import assert from 'node:assert/strict'
 import { runChatHistoryCases, runGenerationTaskCases } from './merge-session-cases.mjs'
@@ -17,6 +17,7 @@ const stubs = {
       constructor(message, code = 'REQUEST_FAILED', status = 0) { super(message); this.code = code; this.status = status; }
     }
     export const request = (...args) => window.mergeHarness.backend.request(...args);
+    export const authenticatedOperation = action => action('synthetic-access');
     export const setApiToken = token => { window.mergeHarness.token = token; };
     export const sessionFetch = (...args) => window.mergeHarness.sessionFetch(...args);
     export const getSessionGeneration = () => window.mergeHarness.generation;
@@ -45,6 +46,8 @@ const bundle = await build({
     import TopBar from './src/components/layout/TopBar';
     import ChatInput from './src/components/tabs/GenerateTab/ChatInput';
     import GenerateTab from './src/components/tabs/GenerateTab';
+    import {downloadChatAttachment, sendChatMessage} from './src/api/backend.ts';
+    window.mergeChatTransport = {downloadChatAttachment, sendChatMessage};
     import TabBar from './src/components/layout/TabBar';
     import HistorySidebar from './src/components/layout/HistorySidebar';
     import ConfirmDialog from './src/components/ui/ConfirmDialog';
@@ -83,7 +86,7 @@ const bundle = await build({
         {h.mode === 'edit' && <BankEditModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'view' && <BankViewModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'records' && <RecordsTab/>}
-        {h.mode === 'revision' ? <GenerateTab/> : <ChatInput/>}
+        {h.mode === 'revision' || h.mode === 'attachments' ? <GenerateTab/> : <ChatInput/>}
         <output data-testid="kbs">{JSON.stringify(app.kbs)}</output>
         <output data-testid="selection">{JSON.stringify({bank:app.selectedKbId, document:app.selectedDocId})}</output>
         <output data-testid="docs">{JSON.stringify(app.docs)}</output>
@@ -96,7 +99,7 @@ const bundle = await build({
     window.remountMerge = () => root.render(<ToastProvider key={window.mergeHarness.generation}>{window.mergeHarness.mode === 'task' ? <TaskHarness/> : <AppProvider><Harness/></AppProvider>}<Toast/></ToastProvider>);
     window.remountMerge();
   `, resolveDir: fileURLToPath(new URL('.', import.meta.url)), loader: 'jsx' },
-  bundle: true, write: false, format: 'iife', jsx: 'automatic',
+  bundle: true, write: false, format: 'iife', jsx: 'automatic', define: {'import.meta.env': '{}'},
   plugins: [{ name: 'synthetic-merge-boundaries', setup(builder) {
     builder.onResolve({ filter: /\/(backend|session|AuthContext)$/ }, args => ({
       path: args.path.split('/').at(-1), namespace: 'merge-fakes',
@@ -115,9 +118,13 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
   page.setDefaultTimeout(15000)
   await page.route('**/*', route => route.abort())
   page.on('pageerror', error => { errors.push(error.message); console.error('BROWSER:', error.message) })
-  await page.route('http://localhost/', route => route.fulfill({contentType:'text/html', body:'<div id="root"></div>'}))
-  await page.goto('http://localhost/')
-  await page.evaluate(({ mode, role, memberRole, format, documentStatus }) => {
+  await page.route('http://localhost/', route => route.fulfill({
+    contentType:'text/html', body:'<div id="root"></div><script src="/harness.js"></script>',
+  }))
+  await page.route('http://localhost/harness.js', route => route.fulfill({
+    contentType:'text/javascript', body:bundle.outputFiles[0].text,
+  }))
+  await page.addInitScript(({ mode, role, memberRole, format, documentStatus }) => {
     const h = window.mergeHarness = { mode, generation: 0, closed: 0, changed: 0,
       changedDocumentIds: [], changeRefreshesFinished: 0,
       deletedIds: [], calls: [], timers: new Map(), timerId: 0, listeners:new Set(),
@@ -215,14 +222,14 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       h.pending[name].splice(index, 1)[0].resolve(value)
     }
   }, {mode, role, memberRole, format, documentStatus})
-  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.goto('http://localhost/')
   await page.waitForFunction(() => window.mergeHarness.mode === 'task' ? !!window.generationTask : window.mergeApp && window.mergeHarness.calls.some(call => call.name === 'listSpaces'))
   return page
 }
 async function attachFiles(page) {
-  await page.locator('input[type=file]').setInputFiles({name:'one.txt', mimeType:'text/plain', buffer:Buffer.from('synthetic document')})
+  await page.locator('input[type=file]:not([aria-label="选择对话附件"])').setInputFiles({name:'one.txt', mimeType:'text/plain', buffer:Buffer.from('synthetic document')})
   // 原组件一次选择一个文件，使用两次选择验证后台队列。
-  await page.locator('input[type=file]').setInputFiles({name:'two.txt', mimeType:'text/plain', buffer:Buffer.from('synthetic document')})
+  await page.locator('input[type=file]:not([aria-label="选择对话附件"])').setInputFiles({name:'two.txt', mimeType:'text/plain', buffer:Buffer.from('synthetic document')})
 }
 async function providerCase(name, run, mode = 'context') {
   const page = await mount(mode)
@@ -253,6 +260,611 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await page.waitForFunction(() => window.mergeApp.pendingConfirm?.id === 'cache-confirm')
 }
 {
+  await providerCase('mixed file selection, drop and paste share a draft and send original multipart files in order', async page => {
+    const input = page.getByLabel('选择对话附件')
+    await input.setInputFiles({name:'notes.md', mimeType:'text/markdown', buffer:Buffer.from('# Synthetic notes')})
+    await page.evaluate(() => {
+      const drop = new DataTransfer()
+      drop.items.add(new File(['word'], 'example.docx'))
+      const textbox = document.querySelector('textarea')
+      textbox.dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer:drop}))
+      const paste = new DataTransfer()
+      paste.items.add(new File(['png'], 'paste.png', {type:'image/png'}))
+      textbox.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:paste}))
+    })
+    await input.setInputFiles([
+      {name:'scan.pdf', mimeType:'application/pdf', buffer:Buffer.from('pdf')},
+      {name:'extra.md', mimeType:'text/markdown', buffer:Buffer.from('overflow')},
+    ])
+    const drafts = page.getByRole('list', {name:'待发送附件'})
+    assert.deepEqual(await drafts.getByRole('listitem').allTextContents(), ['notes.md', 'example.docx', 'paste.png', 'scan.pdf'])
+    await page.getByRole('alert').filter({hasText:'「extra.md」每条消息最多添加 4 个附件'}).waitFor()
+    await drafts.getByRole('button', {name:'移除附件 example.docx'}).click()
+    await selectBank(page)
+    await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.backend.request = async (path, options) => {
+        const form = options.body
+        h.sent = {path, headers:options.headers, payload:JSON.parse(form.get('payload')),
+          files:await Promise.all(form.getAll('files').map(async file => [file.name, await file.text()]))}
+        h.saved = {id:'committed', role:'user', text:h.sent.payload.message, attachments:form.getAll('files').map((file, index) => ({
+          id:String(index), filename:file.name, kind:file.type.startsWith('image/') ? 'image' : 'document',
+          mime_type:file.type, size_bytes:file.size, truncated:index === 0,
+          download_url:'/api/chat/sessions/session-A/attachments/' + index,
+        }))}
+        return h.chatReply({user_message:h.saved})
+      }
+      h.backend.getChatSession = () => ({mode:'generate', messages:[h.saved]})
+      h.backend.downloadChatAttachment = window.mergeChatTransport.downloadChatAttachment
+      h.pdfBody = '# Synthetic notes'
+    })
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    await page.getByRole('button', {name:'下载附件 notes.md，提取内容已截断'}).waitFor()
+    assert.equal(await drafts.count(), 0)
+    const sent = await page.evaluate(() => window.mergeHarness.sent)
+    assert.equal(sent.path, '/api/chat/sessions/session-A/messages')
+    assert.equal(sent.headers, undefined)
+    assert.match(sent.payload.request_id, /^[0-9a-f-]{36}$/)
+    assert.equal(sent.payload.message, '')
+    assert.deepEqual(sent.files, [['notes.md', '# Synthetic notes'], ['paste.png', 'png'], ['scan.pdf', 'pdf']])
+    assert.equal(await page.evaluate(() => window.mergeHarness.calls.some(call => call.name === 'uploadDocument')), false)
+    await page.evaluate(() => window.mergeApp.openSession({
+      id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'合成历史',
+    }))
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', {name:'下载附件 notes.md，提取内容已截断'}).click()
+    const downloaded = await download
+    assert.equal(downloaded.suggestedFilename(), 'notes.md')
+    assert.equal(await readFile(await downloaded.path(), 'utf8'), '# Synthetic notes')
+    assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(call => call.name === 'sessionFetch').args[0]),
+      '/api/chat/sessions/session-A/attachments/0')
+  }, 'attachments')
+
+  await providerCase('late send only clears the committed snapshot in its bound session', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeApp.addChatAttachments([new File(['old'], 'upload.md')])
+    })
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    await textbox.fill('发送时的正文')
+    await page.evaluate(() => { window.mergeHarness.held.createChatSession = true; window.mergeHarness.held.sendChatMessage = true })
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    await page.waitForFunction(() => window.mergeHarness.pending.createChatSession?.length === 1)
+    await textbox.fill('发送期间的新草稿')
+    await page.evaluate(() => {
+      window.mergeApp.addChatAttachments([new File(['new'], 'keep.md')])
+      window.mergeHarness.finish('createChatSession', {session_id:'session-A'})
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.sendChatMessage?.length === 1)
+    await page.evaluate(() => window.mergeApp.openSession({id:'session-B', bankId:'bank-A', docId:'doc-bank-A', title:'B'}))
+    await textbox.fill('会话 B 草稿')
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      const saved = {id:'saved-a', role:'user', text:'发送时的正文', attachments:[]}
+      h.backend.getChatSession = id => ({mode:'generate', messages:id === 'session-A' ? [saved] : []})
+      h.finish('sendChatMessage', h.chatReply({user_message:saved, reply:'只属于 A 的回复'}))
+    })
+    await settleRender(page)
+    assert.equal(await textbox.inputValue(), '会话 B 草稿')
+    assert.equal(await page.evaluate(() => window.mergeApp.messages.length), 0)
+    await page.evaluate(() => window.mergeApp.openSession({id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'A'}))
+    assert.equal(await textbox.inputValue(), '发送期间的新草稿')
+    assert.deepEqual(await page.getByRole('list', {name:'待发送附件'}).getByRole('listitem').allTextContents(), ['keep.md'])
+  })
+
+  await providerCase('lost send response recovers committed failure and retries the original request without files', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeApp.addChatAttachments([new File(['notes'], 'notes.md')])
+      const h = window.mergeHarness
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.backend.request = (path, options) => {
+        const { body } = options
+        if (typeof body !== 'string') {
+          h.originalId = JSON.parse(body.get('payload')).request_id
+          throw new TypeError('synthetic connection loss')
+        }
+        h.retryPayload = JSON.parse(body)
+        return h.chatReply({user_message:h.saved, reply:'重试成功'})
+      }
+      h.saved = {id:'saved-user', role:'user', text:'', attachments:[{
+        id:'notes', filename:'notes.md', kind:'document', mime_type:'text/markdown', size_bytes:5,
+        truncated:false, download_url:'/api/chat/sessions/session-A/attachments/notes',
+      }]}
+      h.backend.getChatTurn = (sessionId, requestId) => {
+        if (sessionId !== 'session-A' || requestId !== h.originalId) throw new Error('wrong turn')
+        return {status:'failed', execution_finished:true, batch_id:null, result:null,
+          user_message:h.saved, error:{code:'MODEL_FAILED', message:'模型执行失败'}}
+      }
+    })
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    await page.getByRole('alert').filter({hasText:'模型执行失败'}).waitFor()
+    await page.getByRole('button', {name:'重试本轮'}).click()
+    await page.getByText('重试成功', {exact:true}).first().waitFor()
+    const { originalId, retryPayload, userMessageCount } = await page.evaluate(() => ({
+      originalId:window.mergeHarness.originalId, retryPayload:window.mergeHarness.retryPayload,
+      userMessageCount:window.mergeApp.messages.filter(message => message.role === 'user').length,
+    }))
+    assert.deepEqual(retryPayload, {request_id:retryPayload.request_id, retry_of:originalId, message:''})
+    assert.notEqual(retryPayload.request_id, originalId)
+    assert.equal(userMessageCount, 1)
+    assert.equal(await page.getByRole('list', {name:'待发送附件'}).count(), 0)
+  }, 'attachments')
+
+  await providerCase('session detail restores retry after remount and clears stale retry entries when refreshed', async page => {
+    const restored = {id:'session-reopened', bankId:'bank-A', docId:'doc-bank-A', title:'恢复的会话'}
+    await page.evaluate(async session => {
+      const h = window.mergeHarness
+      const saved = {id:'saved-history', role:'user', text:'', attachments:[{
+        id:'notes', filename:'notes.md', kind:'document', mime_type:'text/markdown', size_bytes:5,
+        truncated:false, download_url:'/api/chat/sessions/session-reopened/attachments/notes',
+      }]}
+      h.retryable = [{user_message_id:saved.id, request_id:'failed-from-server', message:'服务重启后可重试'}]
+      h.backend.getChatSession = id => ({
+        mode:'generate', messages:[saved], retryable_requests:id === session.id ? h.retryable : [],
+      })
+      h.backend.sendChatMessage = () => h.chatReply({user_message:saved, reply:'恢复后重试成功'})
+      await window.mergeApp.openSession(session)
+    }, restored)
+    await page.getByRole('alert').filter({hasText:'服务重启后可重试'}).waitFor()
+    await page.evaluate(() => {
+      window.mergeHarness.generation++
+      window.remountMerge()
+    })
+    await page.waitForFunction(() => window.mergeApp?.activeSessionId === null)
+    await page.evaluate(session => window.mergeApp.openSession(session), restored)
+    await page.getByRole('button', {name:'重试本轮'}).click()
+    await page.getByText('恢复后重试成功', {exact:true}).first().waitFor()
+    const sent = await page.evaluate(() => window.mergeHarness.calls.find(call => call.name === 'sendChatMessage').args)
+    assert.equal(sent[0], restored.id)
+    assert.deepEqual(sent[4], [])
+    assert.equal(sent[8]?.retryOf, 'failed-from-server')
+    await page.evaluate(session => window.mergeApp.openSession(session), restored)
+    await page.getByRole('button', {name:'重试本轮'}).waitFor()
+    await page.evaluate(async session => {
+      const h = window.mergeHarness
+      h.retryable = undefined
+      await window.mergeApp.openSession(session)
+    }, restored)
+    assert.equal(await page.getByRole('button', {name:'重试本轮'}).count(), 1)
+    await page.evaluate(async session => {
+      window.mergeHarness.retryable = []
+      await window.mergeApp.openSession(session)
+    }, restored)
+    assert.equal(await page.getByRole('button', {name:'重试本轮'}).count(), 0)
+  }, 'attachments')
+
+  await providerCase('status lookup failure after receipt keeps the original request available to check without resending', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeApp.addChatAttachments([new File(['notes'], 'notes.md')])
+      const h = window.mergeHarness
+      h.saved = {id:'confirmed-user', role:'user', text:'', attachments:[]}
+      h.backend.sendChatMessage = () => { throw new TypeError('synthetic connection loss') }
+      h.backend.getChatTurn = () => {
+        h.statusReads = (h.statusReads ?? 0) + 1
+        if (h.statusReads === 1) {
+          return {status:'running', execution_finished:false, result:null, user_message:h.saved}
+        }
+        if (h.statusReads < 4) throw new TypeError('synthetic status unavailable')
+        return {status:'failed', execution_finished:true, result:null,
+          error:{code:'MODEL_FAILED', message:'原请求执行失败'}}
+      }
+    })
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    await send.click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    assert.equal(await page.getByRole('list', {name:'待发送附件'}).count(), 0)
+    await page.getByRole('textbox', {name:'出题消息'}).fill('下一轮草稿')
+    assert.equal(await send.isDisabled(), true)
+    await page.evaluate(() => window.mergeApp.sendChat('不能绕过发送保护'))
+    await check.click()
+    await page.getByRole('alert').filter({hasText:'synthetic status unavailable'}).waitFor()
+    await check.click()
+    await page.getByRole('alert').filter({hasText:'原请求执行失败'}).waitFor()
+    await page.getByRole('button', {name:'重试本轮'}).waitFor()
+    assert.equal(await check.count(), 0)
+    assert.equal(await send.isEnabled(), true)
+    const { sent, queried } = await page.evaluate(() => ({
+      sent:window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').map(call => call.args[7]),
+      queried:window.mergeHarness.calls.filter(call => call.name === 'getChatTurn').map(call => call.args[1]),
+    }))
+    assert.equal(sent.length, 1)
+    assert.deepEqual(queried, Array(4).fill(sent[0]))
+  }, 'attachments')
+
+  await providerCase('missing status and lost cancellation keep one request ID until the late upload is acknowledged', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeApp.addChatAttachments([new File(['notes'], 'late.md')])
+      const h = window.mergeHarness
+      h.backend.sendChatMessage = () => { throw new TypeError('upload response lost') }
+      h.backend.cancelChat = () => { throw new TypeError('cancellation response lost') }
+      h.backend.getChatTurn = () => {
+        if (!h.lateAck) throw new window.mergeApiError('missing', 'CHAT_REQUEST_NOT_FOUND', 404)
+        return {status:'done', execution_finished:true, result:h.chatReply({
+          user_message:{id:'late-user', role:'user', text:'原请求正文'},
+          reply:'已恢复原请求的回复',
+        })}
+      }
+      h.backend.getChatSession = () => ({mode:'generate', messages:[
+        {id:'late-user', role:'user', text:'原请求正文'},
+        {id:'late-reply', role:'assistant', text:'已恢复原请求的回复'},
+      ]})
+    })
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    await textbox.fill('原请求正文')
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    await send.click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    assert.equal(await send.isDisabled(), true)
+    assert.equal(await page.getByRole('button', {name:'移除附件 late.md'}).count(), 1)
+    await page.evaluate(() => window.mergeApp.sendChat('快速重发会使用不同的 ID'))
+    await check.click()
+    await page.getByRole('alert').filter({hasText:'cancellation response lost'}).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await textbox.fill('之后输入的草稿')
+    await page.evaluate(() => { window.mergeHarness.lateAck = true })
+    await check.click()
+    await page.getByText('已恢复原请求的回复', {exact:true}).first().waitFor()
+    const { sent, queried, canceled, messages } = await page.evaluate(() => ({
+      sent:window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').map(call => call.args[7]),
+      queried:window.mergeHarness.calls.filter(call => call.name === 'getChatTurn').map(call => call.args[1]),
+      canceled:window.mergeHarness.calls.filter(call => call.name === 'cancelChat').map(call => call.args[1]),
+      messages:window.mergeApp.messages.filter(message => message.role === 'user').map(message => message.id),
+    }))
+    assert.equal(sent.length, 1)
+    assert.deepEqual(queried, Array(3).fill(sent[0]))
+    assert.deepEqual(canceled, Array(2).fill(sent[0]))
+    assert.deepEqual(messages, ['late-user'])
+    assert.equal(await textbox.inputValue(), '之后输入的草稿')
+    assert.equal(await page.getByRole('list', {name:'待发送附件'}).count(), 0)
+  }, 'attachments')
+
+  await providerCase('refresh keeps the unresolved request locked until its durable cancellation finishes', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      const app = window.mergeApp, h = window.mergeHarness
+      app.selectDoc('doc-bank-A')
+      app.addChatAttachments([new File(['notes'], 'before-refresh.md')])
+      h.backend.sendChatMessage = () => { throw new TypeError('upload response lost') }
+      h.backend.getChatTurn = () => { throw new window.mergeApiError('missing', 'CHAT_REQUEST_NOT_FOUND', 404) }
+      h.backend.cancelChat = () => { throw new TypeError('cancellation response lost') }
+    })
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    await send.click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    await page.evaluate(() => {
+      window.mergeHarness.generation++
+      window.remountMerge()
+    })
+    await page.waitForFunction(() => window.mergeApp?.activeSessionId === null)
+    await page.evaluate(() => window.mergeApp.openSession({
+      id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'刷新前的会话',
+    }))
+    await check.waitFor()
+    await page.getByRole('textbox', {name:'出题消息'}).fill('刷新后的草稿')
+    assert.equal(await send.isDisabled(), true)
+    await page.evaluate(() => {
+      window.mergeHarness.backend.cancelChat = () => ({status:'canceled', execution_finished:false, result:null})
+    })
+    await check.click()
+    await page.getByText('本轮仍在处理，请稍后查看状态', {exact:true}).first().waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.backend.getChatTurn = () => ({status:'canceled', execution_finished:true, result:null})
+      h.backend.sendChatMessage = () => h.chatReply({reply:'新请求已发送'})
+    })
+    await check.click()
+    await check.waitFor({state:'hidden'})
+    await send.click()
+    await page.getByText('新请求已发送', {exact:true}).first().waitFor()
+    const { sent, canceled } = await page.evaluate(() => ({
+      sent:window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').map(call => call.args[7]),
+      canceled:window.mergeHarness.calls.filter(call => call.name === 'cancelChat').map(call => call.args[1]),
+    }))
+    assert.equal(sent.length, 2)
+    assert.notEqual(sent[0], sent[1])
+    assert.deepEqual(canceled, [sent[0], sent[0]])
+  }, 'attachments')
+
+  await providerCase('a detached result restores only its session approval and consumption clears its original identity', async page => {
+    const sessionA = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+    const sessionB = {...sessionA, id:'session-B', title:'会话 B'}
+    await page.evaluate(session => window.mergeApp.openSession(session), sessionA)
+    await page.waitForFunction(() => window.mergeApp.activeSessionId === 'session-A'
+      && window.mergeApp.selectedDocId === 'doc-bank-A' && !window.mergeApp.sessionLoading)
+    await page.evaluate(() => {
+      window.mergeHarness.held.sendChatMessage = true
+      void window.mergeApp.sendChat('删除收藏', [], {mode:'data'})
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.sendChatMessage?.length === 1)
+    await page.evaluate(async session => {
+      await window.mergeApp.openSession(session)
+      const h = window.mergeHarness
+      h.finish('sendChatMessage', h.chatReply({mode:'data', kind:'mode_confirm', confirm:{
+        id:'approval-a', action:'delete', entity:'favorites', entity_label:'收藏', affected:1,
+        samples:['待删除的收藏'], explanation:'仅在 A 会话审批',
+      }}))
+    }, sessionB)
+    await settleRender(page)
+    assert.equal(await page.getByRole('alertdialog', {name:'高危操作确认'}).count(), 0)
+    await page.evaluate(session => window.mergeApp.openSession(session), sessionA)
+    const approval = page.getByRole('alertdialog', {name:'高危操作确认'})
+    await approval.getByText('待删除的收藏', {exact:true}).waitFor()
+    await approval.getByRole('button', {name:'同意执行'}).click()
+    await approval.waitFor({state:'hidden'})
+    const calls = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'confirmChat')
+      .map(call => call.args.slice(0, 3)))
+    assert.deepEqual(calls, [[sessionA.id, 'approval-a', true]])
+    await page.evaluate(async ({ sessionA, sessionB }) => {
+      await window.mergeApp.openSession(sessionB)
+      await window.mergeApp.openSession(sessionA)
+    }, {sessionA, sessionB})
+    assert.equal(await approval.count(), 0)
+  }, 'attachments')
+
+  await providerCase('full reload restores the server approval and an explicit null clears the cached preview', async page => {
+    const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+    let pendingConfirmation = {
+      id:'approval-from-server', action:'delete', entity:'favorites', entity_label:'收藏', affected:1,
+      samples:['刷新后仍待确认的收藏'], explanation:'重新打开会话可继续确认',
+    }
+    await page.exposeFunction('readMockPendingConfirmation', () => pendingConfirmation)
+    const reopen = () => page.evaluate(session => {
+      window.mergeHarness.backend.getChatSession = async id => {
+        const pending = await window.readMockPendingConfirmation()
+        return {
+          session_id:id, mode:'data', messages:[],
+          ...(pending === undefined ? {} : {pending_confirmation:pending}),
+        }
+      }
+      return window.mergeApp.openSession(session)
+    }, session)
+    const approval = page.getByRole('alertdialog', {name:'高危操作确认'})
+    const preview = approval.getByText('刷新后仍待确认的收藏', {exact:true})
+    await reopen()
+    await preview.waitFor()
+    await page.reload()
+    await page.waitForFunction(() => window.mergeApp?.activeSessionId === null)
+    assert.equal(await approval.count(), 0)
+    await reopen()
+    await preview.waitFor()
+    assert.equal(await page.evaluate(() => window.mergeApp.pendingConfirm.id), pendingConfirmation.id)
+
+    await page.evaluate(() => window.mergeApp.startNewChat())
+    pendingConfirmation = null
+    await reopen()
+    await settleRender(page)
+    assert.equal(await approval.count(), 0)
+    pendingConfirmation = undefined
+    await reopen()
+    await settleRender(page)
+    assert.equal(await approval.count(), 0)
+  }, 'attachments')
+
+  for (const source of ['send response', 'manual status recovery']) {
+    await providerCase('reopened attachment mode switch retries the failed continuation from ' + source, async page => {
+      const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+      await page.evaluate(({session, source}) => {
+        const h = window.mergeHarness
+        const saved = {id:'original-user', role:'user', text:'请解释附件内容', attachments:[{
+          id:'attachment-A', filename:'notes.md', kind:'document', mime_type:'text/markdown',
+          size_bytes:5, truncated:false, download_url:'/api/chat/sessions/session-A/attachments/attachment-A',
+        }]}
+        h.history = [saved, {id:'mode-mismatch', role:'assistant', text:'请切换到知识答疑'}]
+        h.backend.getChatSession = () => ({mode:'generate', messages:h.history, pending_mode_switch:'qa'})
+        const failure = {user_message:saved, error:{code:'MODEL_FAILED', message:'续跑处理失败'}}
+        h.backend.sendChatMessage = (sessionId, text, existing, signal, files, mode, switchOnly) => {
+          if (switchOnly) {
+            if (source === 'manual status recovery') throw new TypeError('续跑响应丢失')
+            return h.chatReply({mode:'qa', ...failure})
+          }
+          return h.chatReply({mode:'qa', user_message:saved, reply:'续跑重试成功'})
+        }
+        h.backend.getChatTurn = () => {
+          if (!h.statusReady) throw new TypeError('续跑状态暂不可用')
+          return {status:'failed', execution_finished:true, result:null, ...failure}
+        }
+        return window.mergeApp.openSession(session)
+      }, {session, source})
+      const modes = page.getByRole('group', {name:'对话模式'})
+      await modes.waitFor()
+      await page.waitForFunction(() => window.mergeApp.modeSuggested === 'qa')
+      assert.equal(await modes.getByRole('button', {name:'快速出题'}).getAttribute('aria-pressed'), 'true')
+      await modes.getByRole('button', {name:'知识答疑'}).click()
+      if (source === 'manual status recovery') {
+        const check = page.getByRole('button', {name:'查看发送状态'})
+        await check.waitFor()
+        await page.evaluate(() => { window.mergeHarness.statusReady = true })
+        await check.click()
+      }
+      await page.getByRole('alert').filter({hasText:'续跑处理失败'}).waitFor()
+      await page.getByRole('button', {name:'重试本轮'}).click()
+      await page.getByText('续跑重试成功', {exact:true}).first().waitFor()
+      const {sent, queried, userIds} = await page.evaluate(() => ({
+        sent:window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').map(call => call.args),
+        queried:window.mergeHarness.calls.filter(call => call.name === 'getChatTurn').map(call => call.args[1]),
+        userIds:window.mergeApp.messages.filter(message => message.role === 'user').map(message => message.id),
+      }))
+      assert.equal(sent.length, 2)
+      assert.deepEqual(sent[0].slice(4, 7), [[], 'qa', true])
+      assert.deepEqual(sent[1].slice(0, 2), [session.id, ''])
+      assert.deepEqual(sent[1][4], [])
+      assert.equal(sent[1][8]?.retryOf, sent[0][7])
+      assert.notEqual(sent[1][7], sent[0][7])
+      assert.deepEqual(userIds, ['original-user'])
+      assert.deepEqual(queried, source === 'manual status recovery' ? [sent[0][7], sent[0][7]] : [])
+      await page.evaluate(session => {
+        const h = window.mergeHarness
+        h.backend.getChatSession = () => ({mode:'qa', messages:h.history, pending_mode_switch:null})
+        return window.mergeApp.openSession(session)
+      }, session)
+      await settleRender(page)
+      assert.equal(await modes.count(), 0)
+      assert.equal(await page.evaluate(() => window.mergeApp.modeSuggested), null)
+    }, 'attachments')
+  }
+
+  await providerCase('manual status recovery uses refreshed approval after the original preview was consumed', async page => {
+    const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+    await selectBank(page)
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      window.mergeApp.selectDoc('doc-bank-A')
+      h.saved = {id:'approval-user', role:'user', text:'删除收藏'}
+      h.confirm = {id:'consumed-preview', action:'delete', entity:'favorites', entity_label:'收藏',
+        affected:1, samples:['即将删除的收藏'], explanation:'原始预览'}
+      h.history = [h.saved, {id:'approval-response', role:'assistant', text:'请确认删除'}]
+      h.backend.sendChatMessage = () => { throw new TypeError('原始响应丢失') }
+      h.backend.getChatTurn = () => {
+        if (!h.consumed) throw new TypeError('状态暂不可用')
+        return {status:'done', execution_finished:true, result:h.chatReply({
+          mode:'data', kind:'mode_confirm', confirm:h.confirm, user_message:h.saved,
+        })}
+      }
+      h.backend.getChatSession = () => ({
+        mode:'data', messages:h.history, pending_confirmation:h.consumed ? null : h.confirm,
+      })
+      h.backend.confirmChat = () => {
+        h.consumed = true
+        h.history.push({id:'approved-assistant', role:'assistant', text:'已删除收藏'})
+        return {reply:'已删除收藏', done:true}
+      }
+    })
+    await page.getByRole('textbox', {name:'出题消息'}).fill('删除收藏')
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    await page.evaluate(session => window.mergeApp.openSession(session), session)
+    const approval = page.getByRole('alertdialog', {name:'高危操作确认'})
+    await approval.getByRole('button', {name:'同意执行'}).click()
+    await approval.waitFor({state:'hidden'})
+    await check.click()
+    await check.waitFor({state:'hidden'})
+    await settleRender(page)
+    assert.equal(await approval.count(), 0)
+    assert.deepEqual(await page.evaluate(() => ({
+      confirm:window.mergeApp.pendingConfirm,
+      details:window.mergeHarness.calls.filter(call => call.name === 'getChatSession').length,
+      approvals:window.mergeHarness.calls.filter(call => call.name === 'confirmChat').map(call => call.args.slice(0, 3)),
+      messages:window.mergeApp.messages.map(message => message.id),
+    })), {confirm:null, details:2, approvals:[[session.id, 'consumed-preview', true]],
+      messages:['approval-user', 'approval-response', 'approved-assistant']})
+  }, 'attachments')
+
+  await providerCase('same-page status recovery keeps a preview consumed in another tab cleared', async page => {
+    await selectBank(page)
+    await page.evaluate(() => {
+      const app = window.mergeApp, h = window.mergeHarness
+      app.selectDoc('doc-bank-A')
+      h.saved = {id:'approval-user', role:'user', text:'删除收藏'}
+      h.backend.sendChatMessage = () => { throw new TypeError('原始响应丢失') }
+      h.backend.getChatTurn = () => {
+        if (!h.consumedInOtherTab) throw new TypeError('状态暂不可用')
+        return {status:'done', execution_finished:true, result:h.chatReply({
+          mode:'data', kind:'mode_confirm', user_message:h.saved, confirm:{
+            id:'consumed-preview', action:'delete', entity:'favorites', entity_label:'收藏',
+            affected:1, samples:['即将删除的收藏'], explanation:'原始预览',
+          },
+        })}
+      }
+      h.backend.getChatSession = () => ({
+        mode:'data', pending_confirmation:null, pending_mode_switch:null,
+        messages:[h.saved, {id:'approval-preview-reply', role:'assistant', text:'请确认删除'},
+          {id:'approval-result', role:'assistant', text:'另一标签页已确认删除'}],
+      })
+    })
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    await textbox.fill('删除收藏')
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    await textbox.fill('继续编辑中的草稿')
+    await page.evaluate(() => { window.mergeHarness.consumedInOtherTab = true })
+    await check.click()
+    await page.getByText('另一标签页已确认删除', {exact:true}).waitFor()
+    await check.waitFor({state:'hidden'})
+    assert.equal(await page.getByRole('alertdialog', {name:'高危操作确认'}).count(), 0)
+    assert.equal(await textbox.inputValue(), '继续编辑中的草稿')
+    assert.deepEqual(await page.evaluate(() => ({
+      mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode,
+      detailReads:window.mergeHarness.calls.filter(call => call.name === 'getChatSession').length,
+      history:window.mergeApp.messages.map(message => message.id),
+    })), {mode:'data', sessionMode:'data', detailReads:1,
+      history:['approval-user', 'approval-preview-reply', 'approval-result']})
+  }, 'attachments')
+
+  await providerCase('reopened status recovery keeps the later successful mode switch and current retry notifications', async page => {
+    const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+    await selectBank(page)
+    await page.evaluate(() => {
+      const app = window.mergeApp, h = window.mergeHarness
+      app.selectDoc('doc-bank-A')
+      app.addChatAttachments([new File(['notes'], 'notes.md')])
+      h.saved = {id:'mismatch-user', role:'user', text:'请解释附件', attachments:[{
+        id:'notes', filename:'notes.md', kind:'document', mime_type:'text/markdown', size_bytes:5,
+        truncated:false, download_url:'/api/chat/sessions/session-A/attachments/notes',
+      }]}
+      h.history = [h.saved, {id:'mismatch-reply', role:'assistant', text:'原请求建议切换到知识答疑'}]
+      h.backend.sendChatMessage = () => { throw new TypeError('原始响应丢失') }
+      h.backend.getChatTurn = () => {
+        if (!h.switched) throw new TypeError('状态暂不可用')
+        return {status:'done', execution_finished:true, result:h.chatReply({
+          mode:'generate', kind:'mode_mismatch', suggested_template:'qa', user_message:h.saved,
+          reply:'原请求建议切换到知识答疑',
+        })}
+      }
+      h.backend.getChatSession = () => ({
+        mode:h.switched ? 'qa' : 'generate',
+        pending_mode_switch:h.switched ? null : 'qa',
+        messages:h.history,
+        retryable_requests:h.switched
+          ? [{user_message_id:'later-user', request_id:'later-failed-request', message:'后续请求失败，可重试'}] : [],
+      })
+    })
+    await page.getByRole('textbox', {name:'出题消息'}).fill('请解释附件')
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    const check = page.getByRole('button', {name:'查看发送状态'})
+    await check.waitFor()
+    await page.evaluate(session => window.mergeApp.openSession(session), session)
+    const modes = page.getByRole('group', {name:'对话模式'})
+    await modes.waitFor()
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.switched = true
+      h.history.push({id:'switch-reply', role:'assistant', text:'已切换到知识答疑并解释附件'},
+        {id:'later-user', role:'user', text:'后续问题'})
+    })
+    await check.click()
+    await check.waitFor({state:'hidden'})
+    await page.getByText('已切换到知识答疑并解释附件', {exact:true}).waitFor()
+    await page.getByRole('alert').filter({hasText:'后续请求失败，可重试'}).waitFor()
+    assert.equal(await modes.count(), 0)
+    assert.deepEqual(await page.evaluate(() => ({
+      mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode, suggested:window.mergeApp.modeSuggested,
+      history:window.mergeApp.messages.map(message => message.id),
+    })), {mode:'qa', sessionMode:'qa', suggested:null,
+      history:['mismatch-user', 'mismatch-reply', 'switch-reply', 'later-user']})
+  }, 'attachments')
+
+  if (process.argv.includes('--attachments-only')) {
+    assert.deepEqual(failures, [])
+    assert.deepEqual(errors, [])
+    return
+  }
+
   if (!(process.argv.includes('--chat-only') || process.argv.includes('--generation-only'))) {
   const settings = await mount('settings')
   const key = settings.getByLabel('请输入您的校内 DeepSeek Key', {exact:true})
@@ -362,7 +974,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     const view = await mount(memberRole === 'creator' ? 'edit' : 'view', 'teacher', memberRole)
     assert.equal(await view.getByLabel('成员登录账号').count(), memberRole === 'creator' ? 1 : 0)
     assert.equal(await view.getByTitle('删除文档').count(), memberRole === 'readonly' ? 0 : 1)
-    assert.equal(await view.locator('input[type=file]').count(), memberRole === 'readonly' ? 0 : 1)
+    assert.equal(await view.locator('input[type=file]:not([aria-label="选择对话附件"])').count(), memberRole === 'readonly' ? 0 : 1)
     await view.getByText('正在解析 25%', {exact:true}).waitFor()
     await view.getByTitle('查看文档').click()
     await view.getByText('# 远端文档预览', {exact:false}).waitFor()
@@ -1122,64 +1734,6 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'confirmChat').length), 2)
     assert.equal(await page.evaluate(() => window.mergeApp.messages.some(message => message.text === '旧删除已完成')), false)
     assert.equal(await page.evaluate(() => window.mergeApp.messages.filter(message => message.text === '新删除已完成').length), 1)
-  })
-
-  for (const action of ['startNewChat', 'selectDoc', 'selectKb', 'sendChat', 'endSession']) {
-    await providerCase(`image reading completed after ${action} cannot append stale attachments`, async page => {
-      await selectBank(page)
-      await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
-      await page.evaluate(() => {
-        const h = window.mergeHarness
-        h.imageReads = []
-        window.FileReader = class {
-          readAsDataURL() { h.imageReads.push(this) }
-        }
-        window.mergeApp.addChatImages([new File(['fake image'], 'old.png', {type:'image/png'})])
-      })
-      await page.evaluate(action => {
-        const app = window.mergeApp
-        if (action === 'startNewChat') app.startNewChat()
-        if (action === 'selectDoc') app.selectDoc('doc-other')
-        if (action === 'selectKb') app.selectKb('bank-B')
-        if (action === 'sendChat') void app.sendChat('发送时还未读完图片')
-        if (action === 'endSession') window.mergeHarness.invalidate()
-      }, action)
-      await settleRender(page)
-      await page.evaluate(() => {
-        const reader = window.mergeHarness.imageReads[0]
-        reader.result = 'data:image/png;base64,b2xk'
-        reader.onload()
-      })
-      await settleRender(page)
-      assert.deepEqual(await page.evaluate(() => window.mergeApp.chatImages), [])
-    })
-  }
-
-  await providerCase('concurrent image reads preserve both batches and editing restores message attachments', async page => {
-    await selectBank(page)
-    await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
-    await page.evaluate(() => {
-      const h = window.mergeHarness
-      h.imageReads = []
-      window.FileReader = class { readAsDataURL() { h.imageReads.push(this) } }
-      const app = window.mergeApp
-      app.addChatImages([new File(['a'], 'a.png', {type:'image/png'})])
-      app.addChatImages([new File(['b'], 'b.png', {type:'image/png'})])
-      for (const [index, reader] of h.imageReads.entries()) {
-        reader.result = `data:image/png;base64,${index === 0 ? 'YQ==' : 'Yg=='}`
-        reader.onload()
-      }
-    })
-    await page.waitForFunction(() => window.mergeApp.chatImages.length === 2)
-    const images = await page.evaluate(() => window.mergeApp.chatImages)
-    await page.evaluate(() => window.mergeApp.sendChat('编辑图片消息', window.mergeApp.chatImages))
-    await page.waitForFunction(() => window.mergeApp.messages.length === 2)
-    await page.evaluate(() => window.mergeApp.editChat(window.mergeApp.messages[0].id))
-    await settleRender(page)
-    assert.deepEqual(await page.evaluate(() => window.mergeApp.chatImages), images)
-    assert.equal(await page.evaluate(() => window.mergeApp.inputDraft), '编辑图片消息')
   })
 
   for (const action of ['startNewChat', 'selectDoc', 'selectKb']) {

@@ -61,12 +61,24 @@ def main() -> int:
         "错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。\n\n",
         "对话支持快速出题、创新命题、知识答疑和数据管理四种模式。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
+        "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
+        "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"
+        "按发送顺序重复 `files` 字段。支持 PDF、DOCX、Markdown、PNG、JPEG 和 WebP。",
+        "每条消息最多 4 个附件，单张图片最多 5 MiB，单个文档最多 20 MiB，"
+        "合计最多 25 MiB。旧版 JSON 图片按 Base64 解码后的字节计量。",
+        "发送响应和请求状态中的 `user_message` 表示消息已收录。收录后执行失败或中断时，"
+        "可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。",
+        "会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。",
+        "`pending_mode_switch` 返回待继续处理的消息所建议切换的模式。",
+        "会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、"
+        "提取截断状态和认证下载路径。旧消息返回空数组。",
         "历史会话未保存模式时返回 `generate`。",
         "对话消息携带 request_id 时可按轮次暂停与查询结果；",
         "参数化异步出题支持 request_id 幂等受理、按任务取消及执行退出确认；",
         "取消中仍占用生成门禁，一键清空的完整语义见",
         "[快速出题取消与清空](implementation/快速出题取消与清空.md)。",
         "单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。",
+        "文档附件通过普通对话上传。单题修订保留现有 JSON 图片接口。",
         "会话详情返回当前 revision，各轮结果保留当时的预览。",
         "保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。",
         "已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的",

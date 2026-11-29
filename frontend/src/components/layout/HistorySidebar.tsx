@@ -26,6 +26,9 @@ export default function HistorySidebar() {
     openSession,
     removeSession,
     botThinking,
+    chatPauseStatus,
+    confirmBusy,
+    pendingConfirm,
   } = useApp()
   const [pendingDelete, setPendingDelete] = useState<ChatSessionSummary | null>(null)
   const modeDescriptionId = useId()
@@ -89,7 +92,7 @@ export default function HistorySidebar() {
                 <li key={session.id}>
                   <button
                     type="button"
-                    disabled={botThinking}
+                    disabled={Boolean(chatPauseStatus || confirmBusy || pendingConfirm || (active && botThinking))}
                     aria-current={active ? 'true' : undefined}
                     aria-describedby={descriptionId}
                     onClick={() => void openSession(session)}

@@ -1,4 +1,6 @@
-import { CheckCircle2, LoaderCircle, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
+import { useRef } from 'react'
+import { CheckCircle2, FileText, Image, LoaderCircle, Paperclip, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
+import { CHAT_ATTACHMENT_ACCEPT, CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
 import { CHAT_MODE_LABELS } from '../../../types'
 import SegmentedControl from '../../ui/SegmentedControl'
@@ -6,7 +8,7 @@ import { ChatSourcePicker } from './ChatSourcePicker'
 
 /** 数据管理高危操作的输入框附着审批弹窗：简洁说明操作内容，同意执行 / 拒绝取消 */
 function ConfirmOverlay() {
-  const { pendingConfirm, confirmBusy, confirmOperation } = useApp()
+  const { pendingConfirm, confirmBusy, checkingChatStatus, confirmOperation } = useApp()
   if (!pendingConfirm) return null
   const isDelete = pendingConfirm.action === 'delete'
   const verb = isDelete ? '删除' : '重命名'
@@ -39,7 +41,7 @@ function ConfirmOverlay() {
       <div className="flex items-center justify-end gap-2 border-t border-line/70 px-4 py-2.5">
         <button
           type="button"
-          disabled={confirmBusy}
+          disabled={confirmBusy || checkingChatStatus}
           onClick={() => void confirmOperation(false)}
           className="flex items-center gap-1 rounded-lg border border-line bg-white px-3.5 py-1.5 text-sm text-ink-2 transition-colors hover:bg-page disabled:cursor-not-allowed disabled:opacity-45"
         >
@@ -48,7 +50,7 @@ function ConfirmOverlay() {
         </button>
         <button
           type="button"
-          disabled={confirmBusy}
+          disabled={confirmBusy || checkingChatStatus}
           onClick={() => void confirmOperation(true)}
           className={`flex items-center gap-1 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
             isDelete ? 'bg-red-500 hover:bg-red-500/90' : 'bg-primary hover:bg-[#1a5fe6]'
@@ -62,21 +64,22 @@ function ConfirmOverlay() {
   )
 }
 
-/** 底部输入区：模式分段贴在输入框左上边缘，待发送图片预览、消息输入与发送 */
+
 export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
-    selectedDocId, pauseChat, chatPauseStatus, chatImages, removeChatImage,
+    selectedDocId, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
     mode, setMode, sessionMode, modeVisible, messages, confirmBusy, pendingConfirm,
     sessionLoading, questionsClearing, generating, generationRecoveryError,
-    modelSettings, questionRevision, revisionBusy,
+    modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
+  const fileInput = useRef<HTMLInputElement>(null)
   const revising = questionRevision !== null
-  // 未配置 DeepSeek API Key 时禁止发送；配置读取中不拦截
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
-  const canSend = (inputDraft.trim().length > 0 || chatImages.length > 0) && !interactionBusy && deepseekReady
+  const canSend = (inputDraft.trim().length > 0 || (!revising && chatAttachments.length > 0))
+    && !interactionBusy && !chatStatusUnconfirmed && deepseekReady
 
   const submit = () => {
     if (!deepseekReady) {
@@ -88,13 +91,11 @@ export default function ChatInput() {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
       return
     }
-    const text = inputDraft
-    const images = chatImages
-    void sendChat(text, images)
+    void sendChat(inputDraft, revising ? [] : chatAttachments)
   }
 
   const onModeChange = (next: typeof mode) => {
-    if (interactionBusy) return
+    if (interactionBusy || chatStatusUnconfirmed) return
     setMode(next)
     if (!botThinking && messages.length > 0 && next !== sessionMode) {
       // 切换完成后立即告知 AI；模式作为显式参数传递，后端确认后控制器隐藏
@@ -110,27 +111,45 @@ export default function ChatInput() {
         {/* 分段控制器嵌在输入框左上边缘，底边压住卡片顶边框 */}
         {!revising && !sessionLoading && modeVisible && !pendingConfirm && (
           <div className="absolute bottom-full left-1 z-10 max-w-[calc(100%_-_0.5rem)]">
-            <SegmentedControl value={mode} onChange={onModeChange} disabled={interactionBusy} />
+            <SegmentedControl value={mode} onChange={onModeChange} disabled={interactionBusy || chatStatusUnconfirmed} />
           </div>
         )}
         <div className="rounded-xl bg-white p-2.5 shadow-[0_-2px_16px_rgba(30,90,180,0.05)]">
-        {!revising && chatImages.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {chatImages.map((src, i) => (
-              <div key={`${i}-${src.slice(24, 40)}`} className="group relative h-16 w-16 overflow-hidden rounded-lg border border-line">
-                <img src={src} alt={`待发送图片 ${i + 1}`} className="h-full w-full object-cover" />
-                <button
-                  type="button"
-                  title="移除图片"
-                  aria-label={`移除待发送图片 ${i + 1}`}
-                  onClick={() => removeChatImage(i)}
-                  className="absolute right-0.5 top-0.5 rounded-full bg-ink/70 p-0.5 text-white transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
-                >
-                  <X size={10} />
-                </button>
-              </div>
-            ))}
+        {chatStatusUnconfirmed && (
+          <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-page px-3 py-2 text-sm">
+            <span role="status" className="text-ink-2">
+              {checkingChatStatus ? '正在查看上一轮发送状态…' : '上一轮发送状态未确认'}
+            </span>
+            <button
+              type="button"
+              disabled={checkingChatStatus || confirmBusy || sessionLoading}
+              onClick={checkChatStatus}
+              className="rounded text-primary underline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
+            >
+              查看发送状态
+            </button>
           </div>
+        )}
+        {!revising && chatAttachments.length > 0 && (
+          <ul aria-label="待发送附件" className="mb-2 flex flex-wrap gap-2">
+            {chatAttachments.map(({ id, file, kind }) => {
+              const Icon = kind === 'image' ? Image : FileText
+              return (
+                <li key={id} className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-line bg-page pl-2.5 text-sm text-ink">
+                  <Icon size={16} aria-hidden="true" className="shrink-0 text-primary" />
+                  <span title={file.name} className="truncate">{file.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${file.name}`}
+                    onClick={() => removeChatAttachment(id)}
+                    className="grid size-9 shrink-0 place-items-center rounded-lg text-ink-2 hover:bg-primary-weak hover:text-primary focus-visible:outline-2 focus-visible:outline-primary"
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
         )}
         <div className="relative">
           <div
@@ -145,6 +164,13 @@ export default function ChatInput() {
             maxLength={2000}
             value={inputDraft}
             onChange={(e) => setInputDraft(e.target.value)}
+            onPaste={(event) => {
+              if (revising || sessionLoading) return
+              const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'))
+              if (!images.length) return
+              if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+              addChatAttachments(images)
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
@@ -152,12 +178,37 @@ export default function ChatInput() {
               }
             }}
             placeholder={revising ? '输入对当前题目的修改要求…'
-              : chatImages.length > 0 ? '补充对图片的说明，或直接发送…' : '请输入你的问题，或粘贴相关文档内容...'}
+              : chatAttachments.length > 0 ? '补充附件说明，或直接发送…' : '请输入你的问题，或粘贴相关文档内容…'}
             className="absolute inset-0 block h-full w-full resize-none overflow-y-auto bg-transparent px-1 text-sm leading-6 text-ink outline-none [scrollbar-gutter:stable] placeholder:text-ink-3"
           />
         </div>
         <div className="relative mt-0.5 flex flex-wrap items-center gap-2">
-          {!revising && !sessionLoading && <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />}
+          {!revising && !sessionLoading && (
+            <>
+              <input
+                ref={fileInput}
+                type="file"
+                accept={CHAT_ATTACHMENT_ACCEPT}
+                aria-label="选择对话附件"
+                multiple
+                hidden
+                onChange={(event) => {
+                  addChatAttachments(Array.from(event.currentTarget.files ?? []))
+                  event.currentTarget.value = ''
+                }}
+              />
+              <button
+                type="button"
+                title={`添加附件（${CHAT_ATTACHMENT_TYPES_LABEL}）`}
+                onClick={() => fileInput.current?.click()}
+                className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs font-medium text-ink-2 hover:border-primary/60 hover:text-primary focus-visible:outline-2 focus-visible:outline-primary"
+              >
+                <Paperclip size={14} aria-hidden="true" />
+                添加附件
+              </button>
+              <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />
+            </>
+          )}
           {chatPauseStatus === 'failed' && (
             <div className="flex items-center gap-2 text-xs text-ink-2">
               <span role="status">暂停未确认</span>

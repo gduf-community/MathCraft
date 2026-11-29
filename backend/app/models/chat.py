@@ -2,7 +2,20 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -21,6 +34,7 @@ class ChatSession(Base, TimestampMixin):
     pending_message: Mapped[str | None] = mapped_column(Text)
     pending_images_json: Mapped[str | None] = mapped_column(Text)
     question_revision_json: Mapped[str | None] = mapped_column(Text)
+    pending_user_message_id: Mapped[str | None] = mapped_column(String(40))
     run_id: Mapped[str | None] = mapped_column(String(40))
     canceled_run_id: Mapped[str | None] = mapped_column(String(40))
     run_status: Mapped[str] = mapped_column(
@@ -39,6 +53,7 @@ class ChatMessage(Base):
     __tablename__ = "chat_messages"
     __table_args__ = (
         Index("ix_chat_messages_session", "session_id", "created_at"),
+        Index("ix_chat_messages_id_session", "id", "session_id", unique=True),
     )
 
     id: Mapped[StrPK]
@@ -48,6 +63,45 @@ class ChatMessage(Base):
     batch_id: Mapped[Optional[str]] = mapped_column(String(40))
     question_revision_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+ChatAttachmentKind = Literal["document", "image"]
+
+
+class ChatAttachment(Base):
+    """存储一条用户消息中原始附件的位置和提取结果。"""
+
+    __tablename__ = "chat_attachments"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["message_id", "session_id"],
+            ["chat_messages.id", "chat_messages.session_id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "session_id", "message_id", "position", name="uq_chat_attachment_position",
+        ),
+        CheckConstraint("kind IN ('document', 'image')", name="ck_chat_attachment_kind"),
+        CheckConstraint("size_bytes > 0", name="ck_chat_attachment_nonempty"),
+    )
+
+    id: Mapped[StrPK]
+    session_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False,
+    )
+    message_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[ChatAttachmentKind] = mapped_column(String(8), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(100), nullable=False)
+    extracted_blocks_json: Mapped[list[dict[str, str | int]]] = mapped_column(
+        JSON, nullable=False, default=list, deferred=True,
+    )
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false(),
+    )
 
 
 ChatRequestStatus = Literal["running", "canceled", "done", "failed", "interrupted"]
@@ -67,3 +121,7 @@ class ChatRequest(Base):
     execution_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     batch_id: Mapped[str | None] = mapped_column(String(40))
     result_json: Mapped[str | None] = mapped_column(Text)
+    user_message_id: Mapped[str | None] = mapped_column(String(40))
+    input_json: Mapped[str | None] = mapped_column(Text)
+    error_json: Mapped[str | None] = mapped_column(Text)
+    retry_of: Mapped[str | None] = mapped_column(String(36))

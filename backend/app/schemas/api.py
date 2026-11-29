@@ -186,6 +186,18 @@ class ChatSessionListResponse(BaseModel):
     items: list[ChatSessionSummaryResponse]
 
 
+class ChatAttachmentResponse(BaseModel):
+    """用户消息附件的下载元数据。"""
+
+    id: str
+    filename: str
+    kind: Literal["document", "image"]
+    mime_type: str
+    size_bytes: int
+    truncated: bool
+    download_url: str
+
+
 class ChatHistoryMessageResponse(BaseModel):
     """历史消息的持久化展示字段。"""
 
@@ -195,6 +207,18 @@ class ChatHistoryMessageResponse(BaseModel):
     batch_id: str | None
     created_at: datetime
     revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
+    attachments: list[ChatAttachmentResponse] = Field(default_factory=list)
+
+
+class ChatRetryableRequest(BaseModel):
+    """已收录附件，仍可重试的对话请求。"""
+
+    user_message_id: str
+    request_id: UUID
+    message: str
+
+
+ChatMode = Literal["generate", "creative", "qa", "data"]
 
 
 class ChatSessionDetailResponse(BaseModel):
@@ -203,16 +227,22 @@ class ChatSessionDetailResponse(BaseModel):
     session_id: str
     bank_id: str
     document_id: str
-    mode: Literal["generate", "creative", "qa", "data"]
+    mode: ChatMode
     messages: list[ChatHistoryMessageResponse]
     revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
+    retryable_requests: list[ChatRetryableRequest] = Field(default_factory=list)
+    pending_confirmation: "ChatOperationPreview | None" = None
+    pending_mode_switch: ChatMode | None = None
 
 
-class ChatMessageBody(BaseModel):
+class ChatMessageMetadata(BaseModel):
+    """对话消息参数，可与 multipart 文件或已保存附件配合使用。"""
+
     request_id: UUID | None = None
     revision_version: int | None = Field(default=None, ge=0)
+    retry_of: UUID | None = None
     message: str = Field(
-        max_length=2048, description="消息文本；仅发送图片时可为空，文本与图片不可同时为空",
+        default="", max_length=2048, description="消息文本；仅发送附件或重试时可为空",
     )
     existing_stems: list[str] = Field(default=[], max_length=200)
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
@@ -250,10 +280,14 @@ class ChatMessageBody(BaseModel):
                 raise ValueError("单张图片不能超过 5MB")
         return value
 
+
+class ChatMessageBody(ChatMessageMetadata):
+    """旧版 JSON 发送入口所接受的对话消息。"""
+
     @model_validator(mode="after")
     def require_content(self) -> Self:
-        """文本与已通过格式校验的图片至少提供一种。"""
-        if not self.message.strip() and not self.images:
+        """新 JSON 轮次必须包含正文或图片。"""
+        if not self.message.strip() and not self.images and self.retry_of is None:
             raise ValueError("请提供消息文本或图片")
         return self
 
@@ -300,6 +334,11 @@ class ChatQuestionRevision(BaseModel):
     version: int
     has_draft: bool
     question: ChatSavedQuestion
+class ChatRequestError(BaseModel):
+    """已记录的对话请求失败信息。"""
+
+    code: str
+    message: str
 
 
 class ChatMessageResponse(BaseModel):
@@ -316,6 +355,8 @@ class ChatMessageResponse(BaseModel):
     suggested_template: Literal["generate", "creative", "qa", "data", "none"] | None
     confirm: ChatOperationPreview | None
     revision: ChatQuestionRevision | None = Field(default=None, exclude_if=lambda value: value is None)
+    user_message: ChatHistoryMessageResponse | None = None
+    error: ChatRequestError | None = None
 
 
 class ChatRequestResponse(BaseModel):
@@ -325,6 +366,8 @@ class ChatRequestResponse(BaseModel):
     execution_finished: bool
     batch_id: str | None
     result: ChatMessageResponse | None
+    user_message: ChatHistoryMessageResponse | None = None
+    error: ChatRequestError | None = None
 
 
 class ChatConfirmBody(BaseModel):

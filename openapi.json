@@ -5342,7 +5342,7 @@
           "chat"
         ],
         "summary": "Send Message",
-        "description": "运行状态先提交，题目、两条消息与完整会话状态最后一次提交。",
+        "description": "认领会话后收录附件，最后发布 Agent 回复和业务结果。",
         "operationId": "send_message_api_chat_sessions__session_id__messages_post",
         "parameters": [
           {
@@ -5371,16 +5371,6 @@
             }
           }
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ChatMessageBody"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5393,7 +5383,27 @@
             }
           },
           "409": {
-            "description": "当前会话正在处理消息，请稍后再试",
+            "description": "请求已受理或当前会话正在处理消息",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "附件体积超出限制",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请求内容类型不可用",
             "content": {
               "application/json": {
                 "schema": {
@@ -5403,11 +5413,49 @@
             }
           },
           "422": {
-            "description": "Validation Error",
+            "description": "请求参数或附件无法读取",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMessageBody"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "payload",
+                  "files"
+                ],
+                "properties": {
+                  "payload": {
+                    "type": "string",
+                    "description": "JSON 消息参数。必须提供 request_id，图片使用 files 字段。",
+                    "contentMediaType": "application/json",
+                    "contentSchema": {
+                      "$ref": "#/components/schemas/ChatMessageMetadata"
+                    }
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                      "type": "string",
+                      "format": "binary"
+                    }
+                  }
                 }
               }
             }
@@ -5836,6 +5884,85 @@
                     }
                   ],
                   "title": "Response Cancel Generation Api Chat Sessions  Session Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/attachments/{attachment_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Download Attachment",
+        "description": "下载当前会话所属账号的附件原件。",
+        "operationId": "download_attachment_api_chat_sessions__session_id__attachments__attachment_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "原始附件文件",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "附件不存在或不可访问",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -9026,6 +9153,54 @@
         ],
         "title": "Body_upload_document_api_banks__bank_id__documents_post"
       },
+      "ChatAttachmentResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "document",
+              "image"
+            ],
+            "title": "Kind"
+          },
+          "mime_type": {
+            "type": "string",
+            "title": "Mime Type"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          },
+          "download_url": {
+            "type": "string",
+            "title": "Download Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "filename",
+          "kind",
+          "mime_type",
+          "size_bytes",
+          "truncated",
+          "download_url"
+        ],
+        "title": "ChatAttachmentResponse",
+        "description": "用户消息附件的下载元数据。"
+      },
       "ChatConfirmBody": {
         "properties": {
           "confirm_id": {
@@ -9090,6 +9265,13 @@
                 "type": "null"
               }
             ]
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ChatAttachmentResponse"
+            },
+            "type": "array",
+            "title": "Attachments"
           }
         },
         "type": "object",
@@ -9102,81 +9284,6 @@
         ],
         "title": "ChatHistoryMessageResponse",
         "description": "历史消息的持久化展示字段。"
-      },
-      "ChatMessageBody": {
-        "properties": {
-          "request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Id"
-          },
-          "revision_version": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Revision Version"
-          },
-          "message": {
-            "type": "string",
-            "maxLength": 2048,
-            "title": "Message",
-            "description": "消息文本；仅发送图片时可为空，文本与图片不可同时为空"
-          },
-          "existing_stems": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Stems",
-            "default": []
-          },
-          "existing_questions": {
-            "items": {
-              "$ref": "#/components/schemas/ExistingQuestion"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Questions"
-          },
-          "images": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 4,
-            "title": "Images",
-            "default": []
-          },
-          "mode": {
-            "type": "string",
-            "title": "Mode",
-            "default": "generate"
-          },
-          "switch_only": {
-            "type": "boolean",
-            "title": "Switch Only",
-            "default": false
-          }
-        },
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "title": "ChatMessageBody"
       },
       "ChatMessageResponse": {
         "properties": {
@@ -9273,6 +9380,26 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatHistoryMessageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatRequestError"
               },
               {
                 "type": "null"
@@ -9430,6 +9557,25 @@
         "title": "ChatQuestionRevisionVersionBody",
         "description": "保存和放弃都须匹配当前预览版本。"
       },
+      "ChatRequestError": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ChatRequestError",
+        "description": "已记录的对话请求失败信息。"
+      },
       "ChatRequestResponse": {
         "properties": {
           "status": {
@@ -9467,6 +9613,26 @@
                 "type": "null"
               }
             ]
+          },
+          "user_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatHistoryMessageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatRequestError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9478,6 +9644,31 @@
         ],
         "title": "ChatRequestResponse",
         "description": "指定轮次的业务状态及执行退出事实。"
+      },
+      "ChatRetryableRequest": {
+        "properties": {
+          "user_message_id": {
+            "type": "string",
+            "title": "User Message Id"
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Request Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_message_id",
+          "request_id",
+          "message"
+        ],
+        "title": "ChatRetryableRequest",
+        "description": "已收录附件，仍可重试的对话请求。"
       },
       "ChatSavedQuestion": {
         "properties": {
@@ -9668,6 +9859,40 @@
                 "type": "null"
               }
             ]
+          },
+          "retryable_requests": {
+            "items": {
+              "$ref": "#/components/schemas/ChatRetryableRequest"
+            },
+            "type": "array",
+            "title": "Retryable Requests"
+          },
+          "pending_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOperationPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending_mode_switch": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "generate",
+                  "creative",
+                  "qa",
+                  "data"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Mode Switch"
           }
         },
         "type": "object",
@@ -10140,24 +10365,24 @@
         "description": "Cookie 认证请求必须提供 JSON 对象，不接受表单或任意原始正文。"
       },
       "ErrorDetail": {
-        "additionalProperties": true,
-        "description": "实际业务错误；额外上下文保持兼容，不返回请求输入。",
         "properties": {
           "code": {
-            "title": "Code",
-            "type": "string"
+            "type": "string",
+            "title": "Code"
           },
           "message": {
-            "title": "Message",
-            "type": "string"
+            "type": "string",
+            "title": "Message"
           }
         },
+        "additionalProperties": true,
+        "type": "object",
         "required": [
           "code",
           "message"
         ],
         "title": "ErrorDetail",
-        "type": "object"
+        "description": "实际业务错误；额外上下文保持兼容，不返回请求输入。"
       },
       "ErrorResponse": {
         "description": "统一脱敏错误外层，422 不使用默认验证错误数组。",
@@ -13220,6 +13445,184 @@
           "message"
         ],
         "title": "VectorStoreStatus"
+      },
+      "ChatMessageBody": {
+        "description": "旧版 JSON 发送入口所接受的对话消息。",
+        "properties": {
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Id"
+          },
+          "revision_version": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision Version"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Of"
+          },
+          "message": {
+            "default": "",
+            "description": "消息文本；仅发送附件或重试时可为空",
+            "maxLength": 2048,
+            "title": "Message",
+            "type": "string"
+          },
+          "existing_stems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Existing Stems",
+            "type": "array"
+          },
+          "existing_questions": {
+            "items": {
+              "$ref": "#/components/schemas/ExistingQuestion"
+            },
+            "maxItems": 200,
+            "title": "Existing Questions",
+            "type": "array"
+          },
+          "images": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Images",
+            "type": "array"
+          },
+          "mode": {
+            "default": "generate",
+            "title": "Mode",
+            "type": "string"
+          },
+          "switch_only": {
+            "default": false,
+            "title": "Switch Only",
+            "type": "boolean"
+          }
+        },
+        "title": "ChatMessageBody",
+        "type": "object"
+      },
+      "ChatMessageMetadata": {
+        "description": "对话消息参数，可与 multipart 文件或已保存附件配合使用。",
+        "properties": {
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Id"
+          },
+          "revision_version": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision Version"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Of"
+          },
+          "message": {
+            "default": "",
+            "description": "消息文本；仅发送附件或重试时可为空",
+            "maxLength": 2048,
+            "title": "Message",
+            "type": "string"
+          },
+          "existing_stems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Existing Stems",
+            "type": "array"
+          },
+          "existing_questions": {
+            "items": {
+              "$ref": "#/components/schemas/ExistingQuestion"
+            },
+            "maxItems": 200,
+            "title": "Existing Questions",
+            "type": "array"
+          },
+          "images": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Images",
+            "type": "array"
+          },
+          "mode": {
+            "default": "generate",
+            "title": "Mode",
+            "type": "string"
+          },
+          "switch_only": {
+            "default": false,
+            "title": "Switch Only",
+            "type": "boolean"
+          }
+        },
+        "title": "ChatMessageMetadata",
+        "type": "object"
       }
     }
   }

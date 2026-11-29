@@ -1,4 +1,5 @@
 """对话出题编排：原始查询检索、生成及按题型配额审核补齐。"""
+import re
 from typing import Callable
 
 from app.models.ops_run import RunErrorCode
@@ -6,6 +7,7 @@ from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import GenerateParams
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
+from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import friendly_error
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import FailureCB, NeedConfirmError, generate_questions
@@ -30,6 +32,13 @@ CONFIRM_REPLY = """材料中「{type_label}」的原题只有 {available} 道，
 
 ProgressCB = Callable[[int, str], None]
 CancelCheck = Callable[[], bool]
+
+_DOCUMENT_REFERENCE = re.compile(
+    r"(?P<negated>不要|不需要|无需|不用|不必|不再|别|勿|不)?\s*(?:只|仅)?\s*"
+    r"(?:按照?|根据|依据|基于|参照|参考|围绕|结合|使用|用|以)\s*"
+    r"(?:(?P<attachment>(?:这份|这个|本轮|本次)?附件|(?:我)?上传的(?:文档|文件|资料))"
+    r"|(?P<selected>(?:当前(?:所选|选中的)?|所选|选中的|这份|本)(?:文档|教材|资料)))"
+)
 
 
 class ChatCanceled(GenerationCanceled):
@@ -92,6 +101,38 @@ def _guard(cancel_check: CancelCheck | None) -> None:
         raise ChatCanceled
 
 
+def _with_document_scope(
+    state: dict, message: str, document_id: str, attachment_context: str | AttachmentContext,
+) -> tuple[dict, str]:
+    context = (
+        attachment_context if isinstance(attachment_context, AttachmentContext)
+        else AttachmentContext(text=attachment_context, fresh_text=attachment_context)
+    )
+    fresh_text = context.fresh_text
+    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
+    if str(state.get("scope") or "").strip():
+        return state, fresh_text
+
+    attachment_declined = False
+    for reference in _DOCUMENT_REFERENCE.finditer(message):
+        if reference["negated"]:
+            attachment_declined |= bool(reference["attachment"])
+            continue
+        if reference["attachment"] and fresh_text.strip():
+            if context.fresh_reads:
+                state[SCOPE_ATTACHMENT_REFERENCES] = [
+                    read.model_dump(exclude_defaults=True) for read in context.fresh_reads
+                ]
+            return {**state, "scope": "附件参考片段覆盖的知识点"}, fresh_text
+        if reference["selected"] and document_id:
+            return {**state, "scope": "当前所选知识库文档覆盖的知识点"}, fresh_text
+    if context.carried_reads and not attachment_declined:
+        state[SCOPE_ATTACHMENT_REFERENCES] = [
+            read.model_dump(exclude_defaults=True) for read in context.carried_reads
+        ]
+        return {**state, "scope": "附件参考片段覆盖的知识点"}, context.text
+    return state, fresh_text
+
 def handle_chat(
     bank_id: str,
     document_id: str,
@@ -108,7 +149,11 @@ def handle_chat(
     cancel_check: CancelCheck | None = None,
     on_generate: Callable[[GenerateParams], None] | None = None,
     on_generation_failure: FailureCB | None = None,
+    *,
+    attachment_context: str | AttachmentContext = "",
 ) -> dict:
+    """从用户要求补齐槽位，再将附件资料传给命题。"""
+
     def report(percent: int, stage: str) -> None:
         if progress_cb:
             progress_cb(percent, stage)
@@ -117,15 +162,20 @@ def handle_chat(
     state = merge_slots(slot_state or {}, extract_slots(
         message, history, api_key=api_key, images=images,
     ))
-    missing = missing_keys(state)
+    generation_state, generation_context = _with_document_scope(
+        state, message, document_id, attachment_context,
+    )
+    missing = missing_keys(generation_state)
     if missing:
-        reply = (build_natural_followup(message, state, missing, api_key=api_key)
-                 or build_followup(missing, state))
+        reply = (
+            build_natural_followup(message, generation_state, missing, api_key=api_key)
+            or build_followup(missing, generation_state)
+        )
         return {"reply": reply, "slot_state": state,
                 "questions": [], "done": False}
 
     _guard(cancel_check)
-    params, scope = build_params(state, bank_id, document_id)
+    params, scope = build_params(generation_state, bank_id, document_id)
     params = params.model_copy(update={"scope": scope, "existing_stems": list(existing_stems or [])})
     if on_generate:
         on_generate(params)
@@ -151,6 +201,7 @@ def handle_chat(
             progress_cb=gen_progress,
             allow_partial=True,
             on_failure=on_generation_failure,
+            attachment_context=generation_context,
             **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
         )
     except NeedConfirmError as exc:
@@ -172,8 +223,10 @@ def handle_chat(
 
     _guard(cancel_check)
     report(78, f"已生成 {len(questions)} 道，正在查重与评估难度")
+    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
     return {
         "reply": DONE_REPLY.format(n=len(questions)),
+        "generation_attachment_context": generation_context,
         "slot_state": state,
         "questions": [q.model_dump() for q in questions],
         "done": True,
@@ -217,6 +270,8 @@ def handle_creative(
     cancel_check: CancelCheck | None = None,
     on_generate: Callable[[GenerateParams], None] | None = None,
     on_generation_failure: FailureCB | None = None,
+    *,
+    attachment_context: str | AttachmentContext = "",
 ) -> dict:
     """创新命题：固定单题，题干追求新颖；查重与难度评估复用快速出题中间件。"""
 
@@ -231,12 +286,15 @@ def handle_creative(
     types = state.get("types") or []
     state["types"] = ([{"type": types[0]["type"], "count": 1}]
                       if types and types[0].get("type") else [])
-    missing = _creative_missing(state)
+    generation_state, generation_context = _with_document_scope(
+        state, message, document_id, attachment_context,
+    )
+    missing = _creative_missing(generation_state)
     if missing:
         return {"reply": build_creative_followup(missing), "slot_state": state,
                 "questions": [], "done": False}
 
-    params, scope = build_params(state, bank_id, document_id)
+    params, scope = build_params(generation_state, bank_id, document_id)
     params = params.model_copy(update={
         "source_mode": "new", "scope": scope, "existing_stems": list(existing_stems or []),
     })
@@ -258,9 +316,16 @@ def handle_creative(
         progress_cb=gen_progress,
         allow_partial=True,
         on_failure=on_generation_failure,
+        attachment_context=generation_context,
         **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
     )
     _guard(cancel_check)
     report(78, "正在查重与评估难度")
-    return {"reply": DONE_REPLY.format(n=len(questions)), "slot_state": state,
-            "questions": [q.model_dump() for q in questions], "done": True}
+    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
+    return {
+        "reply": DONE_REPLY.format(n=len(questions)),
+        "generation_attachment_context": generation_context,
+        "slot_state": state,
+        "questions": [q.model_dump() for q in questions],
+        "done": True,
+    }

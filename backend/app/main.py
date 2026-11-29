@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.errors import AppError
+from app.schemas.api import ChatMessageBody, ChatMessageMetadata
 from app.schemas.auth import ErrorResponse
 from app.services.rag import tokenizer  # 预热 jieba 词典
 from app.services.rag.embeddings import EmbeddingError
@@ -59,11 +60,16 @@ async def lifespan(_app: FastAPI):
     from app.services.generation import recover_interrupted_generation
     from app.services.attempts import recover_interrupted_grading
     from app.services.banks import recover_pending_deletions
+    from app.services.chat_attachments import recover_orphan_files
 
     recover_interrupted_rebuild()
     recover_interrupted_generation()
     recover_interrupted_grading()
     recover_pending_deletions()
+    try:
+        await run_in_threadpool(recover_orphan_files)
+    except (OSError, ValueError):
+        logger.warning("Could not finish chat attachment cleanup")
 
     db = SessionLocal()
     try:
@@ -195,11 +201,12 @@ def custom_openapi() -> dict:
         tags=app.openapi_tags,
         servers=app.servers,
     )
-    error_schema = ErrorResponse.model_json_schema(ref_template="#/components/schemas/{model}")
-    definitions = error_schema.pop("$defs", {})
     components = schema.setdefault("components", {}).setdefault("schemas", {})
-    components.update(definitions)
-    components["ErrorResponse"] = error_schema
+    for model in (ErrorResponse, ChatMessageBody, ChatMessageMetadata):
+        model_schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+        for name, definition in model_schema.pop("$defs", {}).items():
+            components.setdefault(name, definition)
+        components[model.__name__] = model_schema
     for path in schema.get("paths", {}).values():
         for operation in path.values():
             if not isinstance(operation, dict):

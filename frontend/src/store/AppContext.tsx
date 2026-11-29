@@ -21,6 +21,8 @@ import type {
   TeacherProfile,
 } from '../types'
 import { orderQuestionsByModules } from '../lib/order'
+import { validateDraftAttachments } from '../lib/chatAttachments'
+import type { DraftAttachment } from '../lib/chatAttachments'
 import { CHAT_MODE_LABELS } from '../types'
 
 import { useAuth } from './AuthContext'
@@ -53,6 +55,7 @@ function mapChatHistory(messages: api.ApiChatMessage[]): ChatMessage[] {
     id: message.id || `m-his-${index}`,
     role: message.role,
     text: message.text,
+    attachments: message.attachments,
     revision: message.role === 'assistant' && message.revision
       ? api.mapQuestionRevision(message.revision) : undefined,
   }))
@@ -70,6 +73,111 @@ async function waitForChatTurn(
   }
   return state
 }
+
+interface ChatDraft {
+  text: string
+  textVersion: number
+  attachments: DraftAttachment[]
+}
+
+interface ActiveChatTurn extends ChatTurn {
+  snapshot?: ChatDraft
+  optimisticMessageId?: string
+  retryOf?: string
+  retryMessageId?: string
+}
+
+interface ChatFlight {
+  controller: AbortController
+  finished: Promise<void>
+}
+
+interface FailedChatTurn {
+  requestId: string
+  message: string
+}
+
+interface UnconfirmedChatTurn {
+  turn: ActiveChatTurn
+  saved?: api.ApiChatMessage | null
+}
+
+function chatRequestStorageKey(userId: string, sessionId: string) {
+  return `mathcraft:chat-request:${userId}:${sessionId}`
+}
+
+function storeChatRequest(userId: string | undefined, sessionId: string, pending?: UnconfirmedChatTurn) {
+  if (!userId) return
+  try {
+    const key = chatRequestStorageKey(userId, sessionId)
+    if (!pending) {
+      sessionStorage.removeItem(key)
+      return
+    }
+    const { requestId, retryMessageId } = pending.turn
+    sessionStorage.setItem(key, JSON.stringify({ requestId, retryMessageId, savedId: pending.saved?.id }))
+  } catch {
+    // The active tab still retains the request if browser storage is unavailable.
+  }
+}
+
+function loadChatRequest(
+  userId: string | undefined, session: Pick<ChatSessionSummary, 'id' | 'bankId' | 'docId'>, detail: api.BackendChatDetail,
+): UnconfirmedChatTurn | undefined {
+  if (!userId) return
+  try {
+    const record = sessionStorage.getItem(chatRequestStorageKey(userId, session.id))
+    if (!record) return
+    const entry: unknown = JSON.parse(record)
+    if (!entry || typeof entry !== 'object' || !('requestId' in entry)
+      || typeof entry.requestId !== 'string' || !entry.requestId) return
+    const { requestId } = entry
+    return {
+      turn: {
+        requestId, sessionId: session.id, bankId: session.bankId, docId: session.docId,
+        retryMessageId: 'retryMessageId' in entry && typeof entry.retryMessageId === 'string'
+          ? entry.retryMessageId : undefined,
+      },
+      saved: 'savedId' in entry ? detail.messages.find(message => message.role === 'user' && message.id === entry.savedId) : undefined,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function getChatStatusOutcome(state: api.ChatTurnStatus, fallback: string) {
+  const { result } = state
+  const saved = state.user_message ?? result?.user_message
+  let failure = state.error?.message ?? result?.error?.message
+  if (!failure && (!result || state.status !== 'done')) {
+    failure = state.status === 'canceled' ? '已暂停本次生成。' : fallback
+  }
+  return { result, saved, failure }
+}
+
+function isChatRequestMissing(error: unknown) {
+  return error instanceof api.ApiError && error.status === 404 && error.code === 'CHAT_REQUEST_NOT_FOUND'
+}
+
+function isAmbiguousChatSend(error: unknown) {
+  return !(error instanceof api.ApiError) || error.status === 0
+    || error.status === 408 || error.status === 409 || error.status >= 500
+}
+
+async function readChatTurnStatus(turn: ChatTurn, signal: AbortSignal, cancelIfMissing = false) {
+  try {
+    return await api.getChatTurn(turn.sessionId, turn.requestId, signal)
+  } catch (error: unknown) {
+    if (!cancelIfMissing || !isChatRequestMissing(error)) throw error
+    signal.throwIfAborted()
+    return api.cancelChat(turn.sessionId, turn.requestId, signal)
+  }
+}
+
+const EMPTY_CHAT_DRAFT: ChatDraft = { text: '', textVersion: 0, attachments: [] }
+const CHAT_SEND_TIMEOUT = 120_000
+const CHAT_STATUS_TIMEOUT = 15_000
+const CHAT_STATUS_INTERVAL = 750
 
 export type TabKey = 'generate' | 'preview' | 'bank' | 'records' | 'fav' | 'space' | 'me'
 
@@ -255,11 +363,14 @@ interface AppState {
   pendingConfirm: ChatConfirm | null
   confirmBusy: boolean
   confirmOperation: (accepted: boolean) => Promise<void>
-  /** 待发送的图片（data URL），随下一条消息一起发出 */
-  chatImages: string[]
-  addChatImages: (files: File[]) => void
-  removeChatImage: (index: number) => void
-  sendChat: (text: string, images?: string[], opts?: { switchOnly?: boolean; mode?: ChatMode }) => Promise<void>
+  chatAttachments: DraftAttachment[]
+  addChatAttachments: (files: File[]) => void
+  removeChatAttachment: (id: string) => void
+  sendChat: (text: string, attachments?: DraftAttachment[], opts?: { switchOnly?: boolean; mode?: ChatMode }) => Promise<void>
+  failedChatTurns: ReadonlyMap<string, FailedChatTurn> | undefined
+  chatStatusUnconfirmed: boolean
+  checkingChatStatus: boolean
+  checkChatStatus: () => void
   /** 中止当前对话请求（服务端仍会跑完，前端不再等结果） */
   pauseChat: () => void
   chatPauseStatus: 'pending' | 'failed' | null
@@ -281,6 +392,7 @@ const AppContext = createContext<AppState | null>(null)
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const user = useAuth().user
+  const userId = user?.userId
   const { toast, showToast: showSharedToast, dismissToast } = useToast()
   const [activeTab, setActiveTabState] = useState<TabKey>('generate')
   const activeTabRef = useRef<TabKey>('generate')
@@ -324,30 +436,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [chatStartedAt, setChatStartedAt] = useState<number | null>(null)
   const [botThinking, setBotThinking] = useState(false)
   const [chatPauseStatus, setChatPauseStatus] = useState<'pending' | 'failed' | null>(null)
-  const [chatDrafts, setChatDrafts] = useState(() => new Map<string, string>())
+  const [chatDrafts, setChatDrafts] = useState(() => new Map<string, ChatDraft>())
+  const draftStore = useRef(chatDrafts)
+  const draftTextVersion = useRef(0)
+  const [chatFailures, setChatFailures] = useState(() => new Map<string, Map<string, FailedChatTurn>>())
+  const [unconfirmedChatTurns, setUnconfirmedChatTurns] = useState(() => new Map<string, UnconfirmedChatTurn>())
+  const unconfirmedChatTurnsRef = useRef(unconfirmedChatTurns)
+  const [checkingChatStatus, setCheckingChatStatus] = useState(false)
   const draftKey = activeSessionId
     ? sessionDraftKey(activeSessionId)
     : documentDraftKey(selectedKbId, selectedDocId)
-  const inputDraft = chatDrafts.get(draftKey) ?? ''
-  const setInputDraft = useCallback((value: string) => {
-    setChatDrafts((current) => {
-      const drafts = new Map(current)
-      if (value) drafts.set(draftKey, value)
-      else drafts.delete(draftKey)
-      return drafts
-    })
-  }, [draftKey])
-  const moveDraft = useCallback((from: string, to: string) => {
-    setChatDrafts((current) => {
-      const value = current.get(from)
-      if (!value || from === to || current.has(to)) return current
-      const drafts = new Map(current)
-      drafts.delete(from)
-      drafts.set(to, value)
-      return drafts
-    })
+  const { text: inputDraft, attachments: chatAttachments } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
+  const failedChatTurns = activeSessionId ? chatFailures.get(activeSessionId) : undefined
+  const chatStatusUnconfirmed = activeSessionId !== null && unconfirmedChatTurns.has(activeSessionId)
+  const updateDraft = useCallback((key: string, update: (draft: ChatDraft) => ChatDraft) => {
+    const current = draftStore.current
+    const previous = current.get(key) ?? EMPTY_CHAT_DRAFT
+    const next = update(previous)
+    if (next === previous) return
+    const drafts = new Map(current)
+    if (next.text || next.attachments.length) drafts.set(key, next)
+    else drafts.delete(key)
+    draftStore.current = drafts
+    setChatDrafts(drafts)
   }, [])
-  const [chatImages, setChatImages] = useState<string[]>([])
+  const moveDraft = useCallback((from: string, to: string) => {
+    const current = draftStore.current
+    const value = current.get(from)
+    if (!value || from === to || current.has(to)) return
+    const drafts = new Map(current)
+    drafts.delete(from)
+    drafts.set(to, value)
+    draftStore.current = drafts
+    setChatDrafts(drafts)
+  }, [])
   const [mode, setModeState] = useState<ChatMode>('generate')
   const [sessionMode, setSessionMode] = useState<ChatMode>('generate')
   const [modeVisible, setModeVisible] = useState(true)
@@ -369,21 +491,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const chatSessionRef = useRef<{ id: string; bankId: string; docId: string } | null>(null)
   const chatAbortRef = useRef<AbortController | null>(null)
   const chatBusyRef = useRef(false)
-  const activeChatTurn = useRef<ChatTurn | null>(null)
-  const pendingChatPause = useRef<ChatTurn | null>(null)
+  const activeChatTurn = useRef<ActiveChatTurn | null>(null)
+  const pendingChatPause = useRef<ActiveChatTurn | null>(null)
+  const chatFlights = useRef(new Map<string, ChatFlight>())
   const chatPauseController = useRef<AbortController | null>(null)
   const chatPauseKey = user ? `mathcraft:chat-pause:${user.userId}` : null
   const chatVersionRef = useRef(0)
   const messageIdRef = useRef(0)
-  const imageVersionRef = useRef(0)
-  const chatImagesRef = useRef<string[]>([])
+  const chatEditRequest = useRef<AbortController | null>(null)
+  const chatStatusRequest = useRef<AbortController | null>(null)
   const pendingConfirmRef = useRef<ChatConfirm | null>(null)
+  const sessionConfirms = useRef(new Map<string, ChatConfirm>())
   const confirmRequestRef = useRef<AbortController | null>(null)
   const selectedDocRef = useRef('')
+  const selectedKbRef = useRef('')
+  const getDraftKey = useCallback(() => {
+    const session = chatSessionRef.current
+    return session ? sessionDraftKey(session.id) : documentDraftKey(selectedKbRef.current, selectedDocRef.current)
+  }, [])
   const setPendingConfirm = useCallback((confirm: ChatConfirm | null) => {
     pendingConfirmRef.current = confirm
     setPendingConfirmState(confirm)
   }, [])
+  const setSessionConfirm = useCallback((sessionId: string, confirm: ChatConfirm | null) => {
+    if (confirm) sessionConfirms.current.set(sessionId, confirm)
+    else sessionConfirms.current.delete(sessionId)
+    if (chatSessionRef.current?.id === sessionId) setPendingConfirm(confirm)
+  }, [setPendingConfirm])
   const chatPollRef = useRef<number | null>(null)
   const providerSession = useRef(getSessionGeneration())
   const bankRequestVersion = useRef(0)
@@ -415,21 +549,56 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     mounted.current = true
+    const flights = chatFlights.current
     return () => {
       mounted.current = false
       if (chatPollRef.current !== null) window.clearInterval(chatPollRef.current)
       chatAbortRef.current?.abort()
       revisionOperation.current?.abort()
+      for (const flight of flights.values()) flight.controller.abort()
+      flights.clear()
+      chatEditRequest.current?.abort()
+      chatStatusRequest.current?.abort()
       chatPauseController.current?.abort()
       chatPauseController.current = null
       confirmRequestRef.current?.abort()
     }
   }, [])
 
+  const stopChatStatusCheck = useCallback(() => {
+    chatStatusRequest.current?.abort()
+    chatStatusRequest.current = null
+    setCheckingChatStatus(false)
+  }, [])
+
   const showToast = useCallback((text: string, variant: ToastVariant = 'info') => {
     if (!sessionIsCurrent()) return
     showSharedToast(text, variant)
   }, [sessionIsCurrent, showSharedToast])
+
+  const setInputDraft = useCallback((text: string) => {
+    if (!sessionIsCurrent()) return
+    const textVersion = ++draftTextVersion.current
+    updateDraft(getDraftKey(), draft => ({ ...draft, text, textVersion }))
+  }, [getDraftKey, sessionIsCurrent, updateDraft])
+
+  const addChatAttachments = useCallback((files: File[]) => {
+    if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current || !files.length) return
+    const key = getDraftKey()
+    const current = draftStore.current.get(key) ?? EMPTY_CHAT_DRAFT
+    const { attachments, errors } = validateDraftAttachments(current.attachments, files)
+    if (attachments.length !== current.attachments.length) {
+      updateDraft(key, draft => ({ ...draft, attachments }))
+    }
+    if (errors.length) showToast(errors.join('；'), 'error')
+  }, [getDraftKey, sessionIsCurrent, showToast, updateDraft])
+
+  const removeChatAttachment = useCallback((id: string) => {
+    if (!sessionIsCurrent()) return
+    updateDraft(getDraftKey(), draft => ({
+      ...draft, attachments: draft.attachments.filter(attachment => attachment.id !== id),
+    }))
+  }, [getDraftKey, sessionIsCurrent, updateDraft])
 
   const removeClearedFavorites = useCallback((ids: string[]) => {
     favoritesRequestVersion.current += 1
@@ -489,8 +658,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!preservePreview) previewVersionRef.current += 1
     sessionLoadingRef.current = false
     pendingDocumentSelection.current = null
-    imageVersionRef.current += 1
-    chatAbortRef.current?.abort()
+    if (!activeChatTurn.current) chatAbortRef.current?.abort()
+    chatEditRequest.current?.abort()
+    stopChatStatusCheck()
     confirmRequestRef.current?.abort()
     chatAbortRef.current = null
     activeChatTurn.current = null
@@ -508,15 +678,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setChatProgress(null)
     setChatStartedAt(null)
     setMessages([])
-    chatImagesRef.current = []
-    setChatImages([])
     setModeState('generate')
     setSessionMode('generate')
     setModeVisible(true)
     setModeSuggested(null)
     setPendingConfirm(null)
     setActiveSessionId(null)
-  }, [rememberRevision, setPendingConfirm])
+  }, [rememberRevision, setPendingConfirm, stopChatStatusCheck])
 
   /** 按请求版本刷新历史会话列表，失败保留已有记录。 */
   const loadSessions = useCallback(async () => {
@@ -706,9 +874,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // 题库通知：每 10 秒轮询未读角标与列表；出现新通知时刷新题库与文档下拉
   const knownNotifIds = useRef<Set<string>>(new Set())
   const notifFirstLoad = useRef(true)
-  const selectedKbRef = useRef('')
-  selectedKbRef.current = selectedKbId
-
   const loadBankNotifs = useCallback(async () => {
     if (!sessionIsCurrent()) return
     try {
@@ -880,6 +1045,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setModeSuggested(null)
   }, [sessionIsCurrent])
 
+  const restoreChatMode = useCallback((detail: api.BackendChatDetail) => {
+    const suggested = isChatMode(detail.pending_mode_switch) ? detail.pending_mode_switch : null
+    setModeState(detail.mode)
+    setSessionMode(detail.mode)
+    setModeSuggested(suggested)
+    setModeVisible(suggested !== null || detail.messages.length === 0)
+  }, [])
+
+  const applyChatQuestions = useCallback((res: api.ChatMessageResult, previewVersion: number) => {
+    if (res.questions.length && previewVersion === previewVersionRef.current) {
+      const incoming = res.questions.map(api.mapQuestion)
+      setQuestions((prev) => dedupeQuestions(prev, incoming))
+      activeBatchRef.current = res.batch_id
+      setSelectedIds([])
+      showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
+    }
+  }, [showToast])
+
   const applyChatResult = useCallback((res: api.ChatMessageResult, previewVersion: number, appendReply = true) => {
     if (revisionRef.current) {
       if (res.revision) updateRevision(res.revision)
@@ -897,18 +1080,105 @@ export function AppProvider({ children }: { children: ReactNode }) {
       res.kind === 'mode_mismatch' && res.suggested_template
       && isChatMode(res.suggested_template) ? res.suggested_template : null,
     )
-    setPendingConfirm(res.confirm ?? null)
     if (appendReply) setMessages((prev) => [...prev, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply }])
-    if (res.questions.length && previewVersion === previewVersionRef.current) {
-      const incoming = res.questions.map(api.mapQuestion)
-      setQuestions((prev) => dedupeQuestions(prev, incoming))
-      activeBatchRef.current = res.batch_id
-      setSelectedIds([])
-      showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
-    }
-  }, [setPendingConfirm, showToast, updateRevision])
+    applyChatQuestions(res, previewVersion)
+  }, [applyChatQuestions, updateRevision])
 
-  const recoverRevisionTurn = useCallback(async (turn: ChatTurn) => {
+  const acknowledgeChatMessage = useCallback((
+    turn: ActiveChatTurn, saved: api.ApiChatMessage | null | undefined, visible: boolean, legacySuccess = false,
+  ) => {
+    if (saved || (legacySuccess && !turn.snapshot?.attachments.length)) {
+      const snapshot = turn.snapshot
+      if (snapshot) {
+        const sentIds = new Set(snapshot.attachments.map(attachment => attachment.id))
+        updateDraft(sessionDraftKey(turn.sessionId), draft => ({
+          ...draft,
+          text: draft.textVersion === snapshot.textVersion ? '' : draft.text,
+          attachments: draft.attachments.filter(attachment => !sentIds.has(attachment.id)),
+        }))
+      }
+    }
+    if (!saved || !visible) return
+    const { id, role, text, attachments } = saved
+    setMessages(previous => {
+      if (previous.some(message => message.id === id)) {
+        return turn.optimisticMessageId
+          ? previous.filter(message => message.id !== turn.optimisticMessageId)
+          : previous
+      }
+      const userMessage: ChatMessage = { id, role, text, attachments }
+      if (!turn.optimisticMessageId) return [...previous, userMessage]
+      return previous.some(message => message.id === turn.optimisticMessageId)
+        ? previous.map(message => message.id === turn.optimisticMessageId ? userMessage : message)
+        : [...previous, userMessage]
+    })
+  }, [updateDraft])
+
+  const setChatTurnFailure = useCallback((
+    sessionId: string, messageId: string, failure: FailedChatTurn | null,
+  ) => {
+    setChatFailures(current => {
+      if (!failure && !current.get(sessionId)?.has(messageId)) return current
+      const next = new Map(current)
+      const failures = new Map(current.get(sessionId))
+      if (failure) failures.set(messageId, failure)
+      else failures.delete(messageId)
+      if (failures.size) next.set(sessionId, failures)
+      else next.delete(sessionId)
+      return next
+    })
+  }, [])
+
+  const restoreChatTurnFailures = useCallback((sessionId: string, detail: api.BackendChatDetail) => {
+    if (!detail.retryable_requests) return
+    const userIds = new Set(detail.messages.filter(message => message.role === 'user').map(message => message.id))
+    const failures = new Map<string, FailedChatTurn>()
+    for (const { user_message_id, request_id, message } of detail.retryable_requests) {
+      if (userIds.has(user_message_id) && request_id) {
+        failures.set(user_message_id, { requestId: request_id, message })
+      }
+    }
+    setChatFailures(current => {
+      const next = new Map(current)
+      if (failures.size) next.set(sessionId, failures)
+      else next.delete(sessionId)
+      return next
+    })
+  }, [])
+
+  const setUnconfirmedChatTurn = useCallback((sessionId: string, pending?: UnconfirmedChatTurn) => {
+    const next = new Map(unconfirmedChatTurnsRef.current)
+    if (pending) next.set(sessionId, pending)
+    else next.delete(sessionId)
+    unconfirmedChatTurnsRef.current = next
+    setUnconfirmedChatTurns(next)
+    storeChatRequest(userId, sessionId, pending)
+  }, [userId])
+
+  const applyChatOutcome = useCallback((
+    turn: ActiveChatTurn,
+    saved: api.ApiChatMessage | null | undefined,
+    result: api.ChatMessageResult | null,
+    failure: string | undefined,
+    visible: boolean,
+    previewVersion: number,
+  ) => {
+    acknowledgeChatMessage(turn, saved, visible, Boolean(result && !failure))
+    if (failure) {
+      if (saved) {
+        setChatTurnFailure(turn.sessionId, saved.id, { requestId: turn.requestId, message: failure })
+      } else if (visible) {
+        setMessages(previous => previous.filter(message => message.id !== turn.optimisticMessageId))
+        showToast(failure, 'error')
+      }
+    } else if (result) {
+      if (turn.retryMessageId) setChatTurnFailure(turn.sessionId, turn.retryMessageId, null)
+      setSessionConfirm(turn.sessionId, result.confirm ?? null)
+      if (visible) applyChatResult(result, previewVersion)
+    }
+  }, [acknowledgeChatMessage, applyChatResult, setChatTurnFailure, setSessionConfirm, showToast])
+
+  const recoverRevisionTurn = useCallback(async (turn: ActiveChatTurn) => {
     const controller = new AbortController()
     chatAbortRef.current = controller
     activeChatTurn.current = turn
@@ -924,6 +1194,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!isActive()) return
       resolved = true
       revisionTurnStorage(turn.sessionId, null)
+      acknowledgeChatMessage(turn, state.user_message ?? state.result?.user_message, true, Boolean(state.result))
       if (state.result) applyChatResult(state.result, previewVersionRef.current, false)
       const detail = await api.getChatSession(turn.sessionId, signal())
       if (!isActive()) return
@@ -951,187 +1222,218 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setChatStartedAt(null)
       }
     }
-  }, [applyChatResult, loadSessions, revisionTurnStorage, sessionIsCurrent, showToast, updateRevision])
+  }, [acknowledgeChatMessage, applyChatResult, loadSessions, revisionTurnStorage, sessionIsCurrent, showToast, updateRevision])
 
-  const sendChat = useCallback(
-    async (text: string, images: string[] = [], opts?: { switchOnly?: boolean; mode?: ChatMode }) => {
-      const trimmed = text.trim()
-      const revision = revisionRef.current
-      const revisionSession = revision ? chatSessionRef.current : null
-      if ((!trimmed && !images.length) || sessionLoadingRef.current || pendingChatPause.current || clearQuestionsFlight.current
-        || (!revision && (generating || generationRecoveryError)) || chatBusyRef.current || confirmRequestRef.current
-        || revisionOperation.current
-        || pendingConfirmRef.current || !sessionIsCurrent()) return
-      if (revision && (!revisionSession || !trimmed || images.length || opts)) return
-      if (revisionSession) {
-        const pending = activeChatTurn.current
-        const requestId = pending?.sessionId === revisionSession.id
-          ? pending.requestId : revisionTurnStorage(revisionSession.id)
-        if (requestId) {
-          await recoverRevisionTurn({
-            requestId, sessionId: revisionSession.id, bankId: revisionSession.bankId, docId: revisionSession.docId, revision: true,
-          })
-          return
-        }
-      }
-      if (!revision && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
-      if (!revision && (!selectedDocId || !selectedKbId)) {
-        showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
+  const runChat = useCallback(async (
+    text: string,
+    attachments: DraftAttachment[],
+    opts?: { switchOnly?: boolean; mode?: ChatMode; retryOf?: string; messageId?: string; consumeDraft?: boolean },
+  ) => {
+    const revision = revisionRef.current
+    const sessionAtSend = chatSessionRef.current
+    if ((!text.trim() && !attachments.length && !opts?.retryOf) || sessionLoadingRef.current
+      || pendingChatPause.current || clearQuestionsFlight.current || (!revision && (generating || generationRecoveryError))
+      || chatBusyRef.current || revisionOperation.current || confirmRequestRef.current
+      || pendingConfirmRef.current || !sessionIsCurrent()) return
+    if (revision) {
+      if (!sessionAtSend || !text.trim() || attachments.length || opts) return
+      const pendingTurn = activeChatTurn.current
+      if (pendingTurn?.sessionId === sessionAtSend.id) {
+        await recoverRevisionTurn(pendingTurn)
         return
       }
-      if (modelSettings && !modelSettings.deepseek_key_configured) {
-        apiConfigPromptedRef.current = true
-        setApiConfigOpen(true)
+      const requestId = revisionTurnStorage(sessionAtSend.id)
+      if (requestId) {
+        await recoverRevisionTurn({
+          requestId, sessionId: sessionAtSend.id, bankId: sessionAtSend.bankId, docId: sessionAtSend.docId, revision: true,
+        })
         return
       }
-      const effectiveMode = opts?.mode ?? mode
-      const version = chatVersionRef.current
-      const previewVersion = revision ? previewVersionRef.current : ++previewVersionRef.current
-      chatBusyRef.current = true
-      const controller = new AbortController()
-      chatAbortRef.current = controller
-      const isActive = () => sessionIsCurrent() && version === chatVersionRef.current
-        && chatAbortRef.current === controller && !controller.signal.aborted
-      let poll: number | undefined
-      setMessages((prev) => [...prev, {
-        id: `m-${++messageIdRef.current}`, role: 'user', text: trimmed,
-        images: images.length ? [...images] : undefined,
-      }])
-      if (!opts?.switchOnly) {
-        imageVersionRef.current += 1
-        chatImagesRef.current = []
-        setChatImages([])
-        setInputDraft('')
+    }
+    if (sessionAtSend && unconfirmedChatTurnsRef.current.has(sessionAtSend.id)) return
+    if (!revision && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
+    if (!revision && (!selectedDocId || !selectedKbId)) {
+      showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
+      return
+    }
+    if (modelSettings && !modelSettings.deepseek_key_configured) {
+      apiConfigPromptedRef.current = true
+      setApiConfigOpen(true)
+      return
+    }
+
+    const sourceDraftKey = getDraftKey()
+    const draft = draftStore.current.get(sourceDraftKey) ?? EMPTY_CHAT_DRAFT
+    const snapshot = !opts?.switchOnly && !opts?.retryOf && opts?.consumeDraft !== false
+      ? { text, textVersion: draft.text === text ? draft.textVersion : -1, attachments: [...attachments] }
+      : undefined
+    const files = attachments.map(attachment => attachment.file)
+    const version = chatVersionRef.current
+    const previewVersion = revision ? previewVersionRef.current : ++previewVersionRef.current
+    const controller = new AbortController()
+    chatBusyRef.current = true
+    chatAbortRef.current = controller
+    const isCurrent = () => sessionIsCurrent() && !controller.signal.aborted
+    const isVisible = () => isCurrent() && version === chatVersionRef.current
+      && chatAbortRef.current === controller
+    let poll: number | undefined
+    let turn: ActiveChatTurn | undefined
+    let finish: (() => void) | undefined
+    const optimisticMessageId = !opts?.retryOf && !files.length ? `m-${++messageIdRef.current}` : undefined
+    if (optimisticMessageId) {
+      setMessages(previous => [...previous, { id: optimisticMessageId, role: 'user', text }])
+    }
+    setChatProgress(null)
+    setChatStartedAt(Date.now())
+    setBotThinking(true)
+
+    try {
+      let session = sessionAtSend
+      if (!session || (!revision && (session.bankId !== selectedKbId || session.docId !== selectedDocId))) {
+        const created = await api.createChatSession(selectedKbId, selectedDocId, controller.signal)
+        if (!isVisible()) return
+        session = { id: created.session_id, bankId: selectedKbId, docId: selectedDocId }
+        chatSessionRef.current = session
+        moveDraft(sourceDraftKey, sessionDraftKey(session.id))
+        setActiveSessionId(session.id)
+        void loadSessions()
       }
-      setChatProgress(null)
-      setChatStartedAt(Date.now())
-      setBotThinking(true)
+      const { id: sessionId, bankId, docId } = session
+      const requestId = crypto.randomUUID()
+      const sending: ActiveChatTurn = {
+        requestId, sessionId, bankId, docId, snapshot, optimisticMessageId, revision: Boolean(revision),
+        retryOf: opts?.retryOf, retryMessageId: opts?.messageId,
+      }
+      turn = sending
+      activeChatTurn.current = sending
+      if (revision) revisionTurnStorage(sessionId, requestId)
+      else storeChatRequest(userId, sessionId, { turn: sending })
+      const finished = new Promise<void>(resolve => { finish = resolve })
+      chatFlights.current.set(sessionId, { controller, finished })
+      poll = window.setInterval(() => {
+        if (!isVisible()) return
+        void api.getChatProgress(sessionId, controller.signal).then((progress) => {
+          if (isVisible() && progress.active) {
+            setChatProgress({ percent: progress.percent, stage: progress.stage })
+          }
+        }).catch((error: unknown) => {
+          if (isVisible()) showToast(error instanceof Error ? error.message : '读取出题进度失败')
+        })
+      }, 1500)
+      chatPollRef.current = poll
+
+      let saved: api.ApiChatMessage | null | undefined
+      let failure: string | undefined
+      let result: api.ChatMessageResult | null
       try {
-        let session = revisionSession ?? chatSessionRef.current
-        if (!session || (!revision && (session.bankId !== selectedKbId || session.docId !== selectedDocId))) {
-          const created = await api.createChatSession(selectedKbId, selectedDocId, controller.signal)
-          if (!isActive()) return
-          session = { id: created.session_id, bankId: selectedKbId, docId: selectedDocId }
-          chatSessionRef.current = session
-          moveDraft(draftKey, sessionDraftKey(created.session_id))
-          setActiveSessionId(created.session_id)
-          void loadSessions()
-        }
-        const sessionId = session.id
-        if (!isActive()) return
-        const requestId = crypto.randomUUID()
-        activeChatTurn.current = {
-          requestId, sessionId, bankId: session.bankId, docId: session.docId, ...(revision ? { revision: true } : {}),
-        }
-        if (revision) revisionTurnStorage(sessionId, requestId)
-        poll = window.setInterval(() => {
-          if (!isActive()) return
-          void api.getChatProgress(sessionId, controller.signal).then((progress) => {
-            if (isActive() && progress.active) {
-              setChatProgress({ percent: progress.percent, stage: progress.stage })
-            }
-          }).catch((error: unknown) => {
-            if (isActive()) showToast(error instanceof Error ? error.message : '读取出题进度失败')
-          })
-        }, 1500)
-        chatPollRef.current = poll
-        const res = await api.sendChatMessage(
-          sessionId, trimmed, revision ? [] : questions, controller.signal,
-          images, effectiveMode, opts?.switchOnly ?? false, requestId, revision?.version,
+        result = await api.sendChatMessage(
+          sessionId, revision ? text.trim() : text, revision ? [] : questions,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_SEND_TIMEOUT)]),
+          files, opts?.mode ?? mode, opts?.switchOnly ?? false, requestId,
+          { retryOf: opts?.retryOf, revisionVersion: revision?.version },
         )
-        if (!isActive()) return
+        saved = result.user_message
+        failure = result.error?.message
         if (revision) revisionTurnStorage(sessionId, null)
-        applyChatResult(res, previewVersion)
       } catch (error: unknown) {
-        if (!isActive()) return
-        const turn = activeChatTurn.current
-        if (revisionSession && turn?.revision) {
+        if (!isCurrent()) return
+        if (revision) {
           const rejected = error instanceof api.ApiError && error.status >= 400 && error.status < 500 && error.status !== 408
           if (!rejected) {
             if (poll !== undefined) window.clearInterval(poll)
             chatPollRef.current = null
             controller.abort()
             setChatProgress(null)
-            await recoverRevisionTurn(turn)
+            await recoverRevisionTurn(sending)
             return
           }
-          revisionTurnStorage(revisionSession.id, null)
-        }
-        if (revisionSession && error instanceof api.ApiError && error.status === 409) {
-          try {
-            const detail = await api.getChatSession(revisionSession.id, controller.signal)
-            if (isActive() && detail.revision) updateRevision(detail.revision)
-          } catch (refreshError: unknown) {
-            if (isActive()) showToast(refreshError instanceof Error ? refreshError.message : '刷新修题草稿失败', 'error')
+          revisionTurnStorage(sessionId, null)
+          if (error.status === 409) {
+            try {
+              const detail = await api.getChatSession(sessionId, controller.signal)
+              if (isVisible() && detail.revision) updateRevision(detail.revision)
+            } catch (refreshError: unknown) {
+              if (isVisible()) showToast(refreshError instanceof Error ? refreshError.message : '刷新修题草稿失败', 'error')
+            }
           }
-          if (!isActive()) return
+          throw error
         }
-        setMessages((prev) => [...prev, {
-          id: `m-${++messageIdRef.current}`, role: 'assistant',
-          text: error instanceof Error ? error.message : '服务异常，请稍后再试',
-        }])
-      } finally {
-        if (poll !== undefined) window.clearInterval(poll)
-        if (isActive()) {
-          chatPollRef.current = null
-          chatAbortRef.current = null
-          activeChatTurn.current = null
-          chatBusyRef.current = false
-          setChatProgress(null)
-          setChatStartedAt(null)
-          setBotThinking(false)
-          // 消息已写库：刷新会话列表，让最近消息时间立即更新（避免新会话日期短暂为空）
-          void loadSessions()
+        if (error instanceof api.ApiError && [401, 403, 404].includes(error.status)) throw error
+        const ambiguous = isAmbiguousChatSend(error)
+        const readStatus = (cancelIfMissing = false) => readChatTurnStatus(sending, AbortSignal.any([
+          controller.signal, AbortSignal.timeout(CHAT_STATUS_TIMEOUT),
+        ]), cancelIfMissing)
+        let state
+        try {
+          state = await readStatus(ambiguous)
+          while (isCurrent()) {
+            const confirmed = state.user_message ?? state.result?.user_message
+            if (confirmed && !saved) {
+              saved = confirmed
+              acknowledgeChatMessage(sending, saved, isVisible())
+            }
+            if (state.status !== 'running' && state.execution_finished) break
+            await new Promise<void>(resolve => window.setTimeout(resolve, CHAT_STATUS_INTERVAL))
+            if (!isCurrent()) return
+            state = await readStatus()
+          }
+          if (state.status === 'done' && !state.result) {
+            setUnconfirmedChatTurn(sessionId, { turn: sending, saved })
+            return
+          }
+        } catch (statusError: unknown) {
+          if (!isCurrent()) return
+          const needsConfirmation = saved || ambiguous
+            || (!isChatRequestMissing(statusError) && (files.length || opts?.retryOf))
+          if (!needsConfirmation) throw error
+          setUnconfirmedChatTurn(sessionId, { turn: sending, saved })
+          return
         }
+        const outcome = getChatStatusOutcome(state, error instanceof Error ? error.message : '本轮处理已结束，请重试。')
+        result = outcome.result
+        saved = outcome.saved ?? saved
+        failure = outcome.failure
       }
-    },
-    [mode, loadSessions, selectedDocId, selectedKbId, questions, generating, generationRecoveryError,
-      applyChatResult, draftKey, modelSettings, moveDraft, recoverRevisionTurn, revisionTurnStorage, sessionIsCurrent, setInputDraft,
-      showToast, updateRevision],
-  )
-
-  const addChatImages = useCallback((files: File[]) => {
-    if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current) return
-    const candidates = files.filter((file) => file.type.startsWith('image/') && file.size <= 5 * 1024 * 1024)
-    const oversized = files.filter((file) => file.type.startsWith('image/')).length - candidates.length
-    if (oversized > 0) showToast(`有 ${oversized} 张图片超过 5MB，已跳过`)
-    if (!candidates.length) return
-    const version = chatVersionRef.current
-    const imageVersion = imageVersionRef.current
-    const isActive = () => sessionIsCurrent() && version === chatVersionRef.current
-      && imageVersion === imageVersionRef.current
-    void (async () => {
-      try {
-        const urls = await Promise.all(candidates.map((file) => new Promise<string>((resolve, reject) => {
-          const reader = new FileReader()
-          reader.onload = () => typeof reader.result === 'string'
-            ? resolve(reader.result) : reject(new Error('图片读取结果无效'))
-          reader.onerror = () => reject(new Error('图片读取失败'))
-          reader.onabort = () => reject(new Error('图片读取已取消'))
-          reader.readAsDataURL(file)
-        })))
-        if (!isActive()) return
-        const merged = [...chatImagesRef.current, ...urls]
-        if (merged.length > 4) showToast('最多携带 4 张图片')
-        chatImagesRef.current = merged.slice(0, 4)
-        setChatImages(chatImagesRef.current)
-      } catch (error: unknown) {
-        if (isActive()) showToast(error instanceof Error ? error.message : '图片读取失败', 'error')
+      if (!isCurrent()) return
+      applyChatOutcome(sending, saved, result, failure, isVisible(), previewVersion)
+    } catch (error: unknown) {
+      if (!isVisible()) return
+      setMessages(previous => previous.filter(message => message.id !== optimisticMessageId))
+      showToast(error instanceof Error ? error.message : '服务异常，请稍后再试', 'error')
+    } finally {
+      if (poll !== undefined) window.clearInterval(poll)
+      if (turn && chatFlights.current.get(turn.sessionId)?.controller === controller) {
+        chatFlights.current.delete(turn.sessionId)
       }
-    })()
-  }, [sessionIsCurrent, showToast])
+      if (turn && !turn.revision && isCurrent() && !unconfirmedChatTurnsRef.current.has(turn.sessionId)) {
+        storeChatRequest(userId, turn.sessionId)
+      }
+      finish?.()
+      if (isVisible()) {
+        chatPollRef.current = null
+        chatAbortRef.current = null
+        activeChatTurn.current = null
+        chatBusyRef.current = false
+        setChatProgress(null)
+        setChatStartedAt(null)
+        setBotThinking(false)
+      }
+      if (isCurrent()) void loadSessions()
+    }
+  }, [acknowledgeChatMessage, applyChatOutcome, generating, generationRecoveryError, getDraftKey, loadSessions,
+    mode, modelSettings, moveDraft, questions, recoverRevisionTurn, revisionTurnStorage, selectedDocId, selectedKbId,
+    sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
 
-  const removeChatImage = useCallback((index: number) => {
-    if (!sessionIsCurrent()) return
-    chatImagesRef.current = chatImagesRef.current.filter((_, current) => current !== index)
-    setChatImages(chatImagesRef.current)
-  }, [sessionIsCurrent])
+  const sendChat = useCallback((
+    text: string, attachments?: DraftAttachment[], opts?: { switchOnly?: boolean; mode?: ChatMode },
+  ) => runChat(text, attachments ?? (opts?.switchOnly ? [] : draftStore.current.get(getDraftKey())?.attachments ?? []), opts),
+  [getDraftKey, runChat])
 
   const confirmOperation = useCallback(async (accepted: boolean) => {
     const target = pendingConfirmRef.current
     const sessionId = chatSessionRef.current?.id
     if (!sessionIsCurrent() || sessionLoadingRef.current || pendingChatPause.current || clearQuestionsFlight.current
-      || !target || !sessionId || confirmRequestRef.current
+      || !target || !sessionId || confirmRequestRef.current || chatStatusRequest.current
       || chatBusyRef.current) return
     const version = chatVersionRef.current
     const controller = new AbortController()
@@ -1143,9 +1445,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setConfirmBusy(true)
     try {
       const res = await api.confirmChat(sessionId, target.id, accepted, controller.signal)
-      if (!isActive() || pendingConfirmRef.current?.id !== target.id) return
+      if (!sessionIsCurrent() || sessionConfirms.current.get(sessionId)?.id !== target.id) return
+      setSessionConfirm(sessionId, null)
+      if (!isActive()) return
       consumed = true
-      setPendingConfirm(null)
       setMessages((prev) => [...prev, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply }])
       if (accepted && target.entity === 'favorites' && target.action === 'delete') {
         await loadFavorites(isActive)
@@ -1154,6 +1457,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         await loadRecords(isActive)
       }
     } catch (error: unknown) {
+      if (sessionIsCurrent() && error instanceof api.ApiError && error.code === 'CONFIRM_EXPIRED'
+        && sessionConfirms.current.get(sessionId)?.id === target.id) {
+        setSessionConfirm(sessionId, null)
+      }
       if (isActive()) {
         const message = consumed
           ? '操作已完成，但最新列表加载失败，请刷新页面查看；请勿重复执行该操作'
@@ -1167,9 +1474,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setConfirmBusy(false)
       }
     }
-  }, [loadFavorites, loadRecords, sessionIsCurrent, setPendingConfirm, showToast])
+  }, [loadFavorites, loadRecords, sessionIsCurrent, setSessionConfirm, showToast])
 
-  const settleChatPause = useCallback(async (turn: ChatTurn) => {
+  const settleChatPause = useCallback(async (turn: ActiveChatTurn) => {
     if (!sessionIsCurrent() || chatPauseController.current) return
     const controller = new AbortController()
     chatPauseController.current = controller
@@ -1182,8 +1489,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setBotThinking(true)
     setChatPauseStatus('pending')
     try {
-      if (chatPauseKey) sessionStorage.setItem(chatPauseKey, JSON.stringify(turn))
-      const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+      if (chatPauseKey) {
+        const { requestId, sessionId, bankId, docId, revision, retryMessageId } = turn
+        sessionStorage.setItem(chatPauseKey, JSON.stringify({ requestId, sessionId, bankId, docId, revision, retryMessageId }))
+      }
+      const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_STATUS_TIMEOUT)])
       const canceled = await api.cancelChat(turn.sessionId, turn.requestId, requestSignal())
       const state = await waitForChatTurn(turn, canceled, controller.signal)
       if (!isActive()) return
@@ -1230,9 +1540,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setSelectedKbId(turn.bankId)
             setSelectedDocId(turn.docId)
             applyDocumentRows(turn.bankId, documents)
-            setModeState(detail.mode)
-            setSessionMode(detail.mode)
-            setModeVisible(detail.messages.length === 0)
+            restoreChatMode(detail)
+            restoreChatTurnFailures(turn.sessionId, detail)
           }
           if (previous && previewVersion === previewVersionRef.current) {
             setQuestions(previous.questions.map(api.mapQuestion))
@@ -1241,20 +1550,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setMessages(mapChatHistory(detail.messages))
         }
       }
-      if (state.result && chatSessionRef.current?.id === turn.sessionId
-        && version === chatVersionRef.current) {
+      const visible = chatSessionRef.current?.id === turn.sessionId && version === chatVersionRef.current
+      const saved = state.user_message ?? state.result?.user_message
+      const failure = state.error?.message ?? state.result?.error?.message
+        ?? (saved && state.status !== 'done' ? '本轮处理已结束，可以重试。' : undefined)
+      acknowledgeChatMessage(turn, saved, visible, !failure && Boolean(state.result))
+      if (!turn.revision && saved && failure) setChatTurnFailure(turn.sessionId, saved.id, { requestId: turn.requestId, message: failure })
+      if (visible && state.result && !failure) {
+        if (saved && turn.retryOf) setChatTurnFailure(turn.sessionId, saved.id, null)
+        setSessionConfirm(turn.sessionId, state.result.confirm ?? null)
         if (!turn.revision) applyChatResult(state.result, previewVersion, !restoring)
         showToast('本轮已完成，已恢复结果')
-      } else if (chatSessionRef.current?.id === turn.sessionId && version === chatVersionRef.current) {
-        const message = state.status === 'canceled'
-          ? (turn.revision ? '已暂停本轮修题。' : '已暂停本次生成。')
-          : '本轮处理已结束，请重新发送。'
-        setMessages(prev => [...prev, {
-          id: `m-${++messageIdRef.current}`, role: 'assistant', text: message,
-        }])
+      } else if (visible) {
+        setMessages(previous => previous.filter(message => message.id !== turn.optimisticMessageId))
+        if (turn.revision) {
+          const message = failure ?? (state.status === 'canceled' ? '已暂停本轮修题。' : '本轮处理已结束，请重新发送。')
+          setMessages(previous => [...previous, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: message }])
+        } else if (!saved || !failure) {
+          const message = failure ?? (state.status === 'canceled' ? '已暂停本次生成。' : '本轮处理已结束，请重新发送。')
+          showToast(message, failure ? 'error' : 'info')
+        }
       }
       if (turn.revision) revisionTurnStorage(turn.sessionId, null)
       if (chatPauseKey) sessionStorage.removeItem(chatPauseKey)
+      storeChatRequest(userId, turn.sessionId)
       pendingChatPause.current = null
       chatBusyRef.current = false
       setChatPauseStatus(null)
@@ -1267,8 +1586,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } finally {
       if (chatPauseController.current === controller) chatPauseController.current = null
     }
-  }, [applyChatResult, applyDocumentRows, chatPauseKey, loadSessions, rememberRevision, revisionTurnStorage,
-    sessionIsCurrent, showToast, updateRevision])
+  }, [acknowledgeChatMessage, applyChatResult, applyDocumentRows, chatPauseKey, loadSessions, rememberRevision,
+    restoreChatMode, restoreChatTurnFailures, revisionTurnStorage, sessionIsCurrent, setChatTurnFailure, setSessionConfirm, showToast,
+    updateRevision, userId])
 
   const pauseChat = useCallback(() => {
     if (!sessionIsCurrent() || chatPauseController.current
@@ -1285,6 +1605,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void settleChatPause(turn)
     } else {
       chatBusyRef.current = false
+      const optimisticMessageId = `m-${messageIdRef.current}`
+      setMessages(previous => previous.filter(message => message.id !== optimisticMessageId))
       setBotThinking(false)
     }
   }, [sessionIsCurrent, settleChatPause])
@@ -1294,12 +1616,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const saved = sessionStorage.getItem(chatPauseKey)
       if (!saved) return
-      const turn: Partial<ChatTurn> | null = JSON.parse(saved)
+      const turn: Partial<ActiveChatTurn> | null = JSON.parse(saved)
       if (turn && typeof turn.requestId === 'string' && typeof turn.sessionId === 'string'
         && typeof turn.bankId === 'string' && typeof turn.docId === 'string') {
         void settleChatPause({
           requestId: turn.requestId, sessionId: turn.sessionId, bankId: turn.bankId, docId: turn.docId,
-          ...(turn.revision === true ? { revision: true } : {}),
+          revision: turn.revision === true,
+          retryMessageId: typeof turn.retryMessageId === 'string' ? turn.retryMessageId : undefined,
         })
       }
     } catch (error: unknown) {
@@ -1307,34 +1630,76 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [chatPauseKey, settleChatPause, showToast])
 
+  const readMessageFiles = useCallback(async (sessionId: string, message: ChatMessage) => {
+    chatEditRequest.current?.abort()
+    const controller = new AbortController()
+    chatEditRequest.current = controller
+    const version = chatVersionRef.current
+    const isCurrent = () => sessionIsCurrent() && version === chatVersionRef.current
+      && chatSessionRef.current?.id === sessionId && !controller.signal.aborted
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_STATUS_TIMEOUT)])
+      const attachments = await Promise.all((message.attachments ?? []).map(async (attachment) => {
+        const blob = await api.readChatAttachment(sessionId, attachment, signal)
+        return {
+          id: crypto.randomUUID(),
+          file: new File([blob], attachment.filename, { type: attachment.mime_type }),
+          kind: attachment.kind,
+        }
+      }))
+      if (isCurrent()) return attachments
+    } catch (error: unknown) {
+      if (isCurrent()) showToast(error instanceof Error ? error.message : '读取消息附件失败', 'error')
+    } finally {
+      if (chatEditRequest.current === controller) chatEditRequest.current = null
+    }
+  }, [sessionIsCurrent, showToast])
+
   const retryChat = useCallback((messageId: string) => {
     if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current || pendingChatPause.current || clearQuestionsFlight.current
       || generating || generationRecoveryError || chatBusyRef.current || confirmRequestRef.current
-      || pendingConfirmRef.current || !selectedDocId || !selectedKbId
-      || selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId) return
-    const index = messages.findIndex((message) => message.id === messageId && message.role === 'user')
-    if (index < 0) return
-    const { text, images } = messages[index]
-    setMessages((prev) => prev.slice(0, index))
-    void sendChat(text, images ?? [])
-  }, [messages, selectedDocId, selectedKbId, sendChat, sessionIsCurrent, generating, generationRecoveryError])
+      || pendingConfirmRef.current) return
+    const sessionId = chatSessionRef.current?.id
+    const message = messages.find(item => item.id === messageId && item.role === 'user')
+    if (!sessionId || !message || unconfirmedChatTurnsRef.current.has(sessionId)) return
+    const failure = failedChatTurns?.get(messageId)
+    if (failure) {
+      void runChat('', [], { retryOf: failure.requestId, messageId })
+    } else if (message.attachments?.length) {
+      void (async () => {
+        const attachments = await readMessageFiles(sessionId, message)
+        if (attachments) await runChat(message.text, attachments, { consumeDraft: false })
+      })()
+    } else {
+      void runChat(message.text, [], { consumeDraft: false })
+    }
+  }, [failedChatTurns, generating, generationRecoveryError, messages, readMessageFiles, runChat, sessionIsCurrent])
 
   const editChat = useCallback((messageId: string) => {
     if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current || pendingChatPause.current || clearQuestionsFlight.current
       || chatBusyRef.current || confirmRequestRef.current || pendingConfirmRef.current) return
-    const index = messages.findIndex((message) => message.id === messageId && message.role === 'user')
-    if (index < 0) return
-    imageVersionRef.current += 1
-    setInputDraft(messages[index].text)
-    chatImagesRef.current = [...(messages[index].images ?? [])]
-    setChatImages(chatImagesRef.current)
-    setMessages((prev) => prev.slice(0, index))
-  }, [messages, sessionIsCurrent, setInputDraft])
+    const sessionId = chatSessionRef.current?.id
+    const message = messages.find(item => item.id === messageId && item.role === 'user')
+    if (!sessionId || !message) return
+    if (!message.attachments?.length) {
+      setInputDraft(message.text)
+      return
+    }
+    const key = sessionDraftKey(sessionId)
+    const draftBeforeRead = draftStore.current.get(key)
+    void (async () => {
+      const attachments = await readMessageFiles(sessionId, message)
+      if (!attachments || draftStore.current.get(key) !== draftBeforeRead || chatBusyRef.current) return
+      const textVersion = ++draftTextVersion.current
+      updateDraft(key, draft => ({ ...draft, text: message.text, textVersion, attachments }))
+    })()
+  }, [messages, readMessageFiles, sessionIsCurrent, setInputDraft, updateDraft])
 
   const loadChatSession = useCallback(
     async (sessionId: string, source?: { bankId: string; docId: string }, welcome?: string, requireRevision = false) => {
-      if (!sessionIsCurrent() || chatBusyRef.current || pendingChatPause.current || confirmRequestRef.current
+      if (!sessionIsCurrent() || pendingChatPause.current || confirmRequestRef.current
         || pendingConfirmRef.current || revisionOperation.current) return
+      if (chatBusyRef.current && (revisionRef.current || chatSessionRef.current?.id === sessionId)) return
       resetChat(true, false)
       const version = chatVersionRef.current
       sessionLoadingRef.current = true
@@ -1343,6 +1708,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActiveSessionId(sessionId)
       setSessionLoading(true)
       try {
+        await chatFlights.current.get(sessionId)?.finished
+        if (!isActive()) return
         const detail = await api.getChatSession(sessionId)
         if (!isActive()) return
         if (requireRevision && !detail.revision) throw new Error('未能加载修题会话')
@@ -1370,11 +1737,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setQuestions([])
         setSelectedIds([])
         activeBatchRef.current = null
-        setModeState(detail.mode)
-        setSessionMode(detail.mode)
+        restoreChatTurnFailures(sessionId, detail)
+        if (!unconfirmedChatTurnsRef.current.has(sessionId)) {
+          const pending = loadChatRequest(userId, { id: sessionId, bankId, docId }, detail)
+          if (pending) setUnconfirmedChatTurn(sessionId, pending)
+        }
+        restoreChatMode(detail)
         setSessions((current) => current.map((session) => session.id === sessionId
           ? { ...session, mode: detail.mode } : session))
-        setModeVisible(detail.messages.length === 0)
+        if (detail.pending_confirmation === undefined) {
+          setPendingConfirm(sessionConfirms.current.get(sessionId) ?? null)
+        } else {
+          setSessionConfirm(sessionId, detail.pending_confirmation)
+        }
         setMessages(history)
         // 恢复该会话最近一次产出的题目到预览，继续出题时用于查重
         const batchId = [...detail.messages].reverse().find((m) => m.batch_id)?.batch_id ?? null
@@ -1410,8 +1785,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [loadSourceDocuments, recoverRevisionTurn, rememberRevision, resetChat, revisionTurnStorage, sessionIsCurrent,
-      showToast, updateRevision, user?.role],
+    [loadSourceDocuments, recoverRevisionTurn, rememberRevision, resetChat, restoreChatMode, restoreChatTurnFailures,
+      revisionTurnStorage, sessionIsCurrent, setPendingConfirm, setSessionConfirm, setUnconfirmedChatTurn,
+      showToast, updateRevision, user?.role, userId],
   )
 
   const openSession = useCallback(async (target: ChatSessionSummary) => {
@@ -1513,6 +1889,71 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [sessionIsCurrent, showToast, updateRevision])
 
+  const checkChatStatus = useCallback(async () => {
+    const session = chatSessionRef.current
+    if (!session || !sessionIsCurrent() || sessionLoadingRef.current
+      || chatBusyRef.current || confirmRequestRef.current || chatStatusRequest.current) return
+    const pending = unconfirmedChatTurnsRef.current.get(session.id)
+    if (!pending) return
+    const { turn } = pending
+    const version = chatVersionRef.current
+    const previewVersion = previewVersionRef.current
+    const controller = new AbortController()
+    chatStatusRequest.current = controller
+    setCheckingChatStatus(true)
+    const isCurrent = () => sessionIsCurrent() && version === chatVersionRef.current && chatStatusRequest.current === controller
+      && chatSessionRef.current?.id === session.id && !controller.signal.aborted
+    const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_STATUS_TIMEOUT)])
+    let saved = pending.saved
+    try {
+      const state = await readChatTurnStatus(turn, requestSignal(), !saved)
+      if (!isCurrent()) return
+      const outcome = getChatStatusOutcome(state, '本轮处理已结束，可以重试。')
+      saved = outcome.saved ?? saved
+      if (saved && !pending.saved) {
+        acknowledgeChatMessage(turn, saved, true)
+        setUnconfirmedChatTurn(session.id, { ...pending, saved })
+      }
+      if (state.status === 'running' || !state.execution_finished) {
+        showToast('本轮仍在处理，请稍后查看状态')
+        return
+      }
+      if (state.status === 'done' && !outcome.result) throw new Error('暂时无法读取本轮结果，请再次查看状态')
+
+      const { result } = outcome
+      if (result && !outcome.failure) {
+        const detail = await api.getChatSession(session.id, requestSignal())
+        if (!isCurrent()) return
+        acknowledgeChatMessage(turn, saved, false, true)
+        setMessages(mapChatHistory(detail.messages))
+        restoreChatMode(detail)
+        setSessions(current => current.map(item => item.id === session.id ? { ...item, mode: detail.mode } : item))
+        setSessionConfirm(session.id, detail.pending_confirmation === undefined
+          ? sessionConfirms.current.get(session.id) ?? null : detail.pending_confirmation)
+        if (detail.retryable_requests !== undefined) {
+          restoreChatTurnFailures(session.id, detail)
+        } else if (turn.retryMessageId) {
+          setChatTurnFailure(session.id, turn.retryMessageId, null)
+        }
+        const latestBatch = [...detail.messages].reverse().find(message => message.batch_id)?.batch_id
+        if (result.batch_id === latestBatch) applyChatQuestions(result, previewVersion)
+      } else {
+        applyChatOutcome(turn, saved, result, outcome.failure, true, previewVersion)
+      }
+      setUnconfirmedChatTurn(session.id)
+      void loadSessions()
+    } catch (error: unknown) {
+      if (!isCurrent()) return
+      showToast(error instanceof Error ? error.message : '暂时无法读取发送状态，请稍后再试', 'error')
+    } finally {
+      if (chatStatusRequest.current === controller) {
+        chatStatusRequest.current = null
+        setCheckingChatStatus(false)
+      }
+    }
+  }, [acknowledgeChatMessage, applyChatOutcome, applyChatQuestions, loadSessions, restoreChatMode,
+    restoreChatTurnFailures, sessionIsCurrent, setChatTurnFailure, setSessionConfirm, setUnconfirmedChatTurn, showToast])
+
   /** 新建对话：回到欢迎态；当前会话保留在历史列表中 */
   const startNewChat = useCallback(() => {
     if (!sessionIsCurrent() || pendingChatPause.current || revisionOperation.current
@@ -1531,18 +1972,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       await api.deleteChatSession(sessionId)
       if (!sessionIsCurrent()) return
+      chatFlights.current.get(sessionId)?.controller.abort()
+      sessionConfirms.current.delete(sessionId)
       sessionsRequestVersion.current += 1
       revisionTurnStorage(sessionId, null)
       setSessions((prev) => prev.filter((s) => s.id !== sessionId))
-      setChatDrafts((current) => {
-        const drafts = new Map(current)
-        drafts.delete(sessionDraftKey(sessionId))
-        return drafts
+      updateDraft(sessionDraftKey(sessionId), () => EMPTY_CHAT_DRAFT)
+      setUnconfirmedChatTurn(sessionId)
+      setChatFailures(current => {
+        if (!current.has(sessionId)) return current
+        const next = new Map(current)
+        next.delete(sessionId)
+        return next
       })
       if (chatSessionRef.current?.id === sessionId) resetChat()
       showToast('已删除该对话')
     },
-    [resetChat, revisionTurnStorage, sessionIsCurrent, showToast],
+    [resetChat, revisionTurnStorage, sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateDraft],
   )
 
   const updateQuestion = useCallback(
@@ -2151,9 +2597,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     pendingConfirm,
     confirmBusy,
     confirmOperation,
-    chatImages,
-    addChatImages,
-    removeChatImage,
+    chatAttachments,
+    addChatAttachments,
+    removeChatAttachment,
+    failedChatTurns,
+    chatStatusUnconfirmed,
+    checkingChatStatus,
+    checkChatStatus,
     sendChat,
     pauseChat,
     chatPauseStatus,

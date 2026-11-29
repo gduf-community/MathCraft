@@ -160,3 +160,18 @@ def test_failed_request_and_restart_have_distinct_terminal_states(
     assert client.delete(base, headers=teacher).status_code == 204
     with SessionLocal() as db:
         assert db.query(ChatRequest).count() == 0
+
+
+
+def test_canceled_request_replay_keeps_its_original_mode_and_slots(client, teacher, resources):
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    request_id = str(uuid4())
+    assert client.post(f"{base}/cancel", params={"request_id": request_id},
+                       headers=teacher).status_code == 202
+    original = post_chat(client, teacher, resources, request_id=request_id)
+    assert original.status_code == 200, original.text
+    newer = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "message": "切换至答疑", "switch_only": True, "mode": "qa",
+    })
+    assert newer.status_code == 200 and newer.json()["mode"] == "qa"
+    assert post_chat(client, teacher, resources, request_id=request_id).json() == original.json()

@@ -143,6 +143,7 @@ class Settings(BaseSettings):
     # 存储
     chroma_dir: str = "data/chroma"
     upload_dir: str = "data/uploads"
+    chat_attachment_dir: str = "data/chat_attachments"
     ocr_dir: str = "data/ocr"
     avatar_dir: str = "data/avatars"
     max_upload_mb: int = 200
@@ -175,6 +176,10 @@ class Settings(BaseSettings):
         p = BASE_DIR / self.upload_dir
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    def chat_attachment_path(self) -> Path:
+        """返回对话附件专用的运行时目录。"""
+        return BASE_DIR / self.chat_attachment_dir
 
     def ocr_path(self) -> Path:
         p = BASE_DIR / self.ocr_dir

@@ -98,7 +98,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 }
 ```
 
-出题中的符号计算与精确验算依赖 `SymPy`。出题 JSON 修复依赖 `json-repair`，Word 导出依赖 `python-docx`、`latex2mathml` 和 `mathml2omml`，由上述 `uv sync` 安装。升级时需重新同步依赖；仓库根环境与后端独立环境分别由各自的 `pyproject.toml`、`uv.lock` 管理，使用哪个环境就同步哪个环境。导出在本地生成文档，无需模型调用或安装 Microsoft Word。
+出题中的符号计算与精确验算依赖 `SymPy`。出题 JSON 修复依赖 `json-repair`，对话图片实际格式校验依赖 `Pillow`，Word 导出依赖 `python-docx`、`latex2mathml` 和 `mathml2omml`，由上述 `uv sync` 安装。升级时需重新同步依赖；仓库根环境与后端独立环境分别由各自的 `pyproject.toml`、`uv.lock` 管理，使用哪个环境就同步哪个环境。导出在本地生成文档，无需模型调用或安装 Microsoft Word。
 
 OpenAI 兼容客户端使用 `openai<3`：当前追踪适配基于 `httpx`，不兼容 OpenAI SDK 3.x 的 `httpx2`。已有环境更新后执行 `uv sync` 并重启后端，避免个人模型连接测试在请求发出前报客户端兼容错误。
 
@@ -187,6 +187,8 @@ docker compose down             # 移除容器，保留数据卷
 ```
 
 默认运行数据位于 `backend/data/`，包括 SQLite、上传原件、OCR 结果、头像与 Chroma 索引；Redis 数据另存在 Docker 卷中。日常停止不要给 `down` 添加 `-v`，该参数会删除数据卷。
+
+Agent 对话支持上传 PDF、DOCX、Markdown 和 PNG、JPEG、WebP 图片。历史对话可以下载原件，答疑和出题可引用同一对话的文档。原件默认保存在 `backend/data/chat_attachments/`，可用 `CHAT_ATTACHMENT_DIR` 配置，备份 SQLite 时同步备份该目录。
 
 ### 常见启动问题
 

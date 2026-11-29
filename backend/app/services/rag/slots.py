@@ -186,8 +186,8 @@ def merge_slots(state: dict, extracted: dict) -> dict:
             new.pop("difficulty_note", None)
     if extracted.get("mixed_difficulty") and not new.get("difficulty"):
         new["mixed_difficulty"] = True
-    if v := extracted.get("scope"):
-        new["scope"] = str(v).strip()
+    if scope := str(extracted.get("scope") or "").strip():
+        new["scope"] = scope
     if v := extracted.get("image_note"):
         new["image_note"] = str(v).strip()[:200]
     total = _norm_count(extracted.get("count"))

@@ -2,6 +2,7 @@
 import base64
 import importlib
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -159,6 +160,32 @@ def test_new_normal_message_discards_old_pending_delete(
     assert state.hget(chat._slot_key(session_id), "pending_images") is None
 
 
+def test_history_restores_and_clears_pending_text_mode_switch(
+    client, teacher, chat_context, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "creative", "confidence": "high",
+    })
+    monkeypatch.setattr(slots, "chat_json", Mock(return_value={}))
+    base = f"/api/chat/sessions/{session_id}"
+    request_id = str(uuid4())
+    sent = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": request_id, "message": "创作一道新颖的导数题",
+    })
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["kind"] == "mode_mismatch"
+    assert client.get(base, headers=teacher).json()["pending_mode_switch"] == "creative"
+
+    switched = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "message": "切换模式",
+        "mode": "creative", "switch_only": True,
+    })
+    assert switched.status_code == 200, switched.text
+    assert "接着处理" in switched.json()["reply"]
+    assert client.get(base, headers=teacher).json()["pending_mode_switch"] is None
+
+
 def _data_preview(client, headers, session_id, monkeypatch):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": "data", "confidence": "high",
@@ -167,7 +194,8 @@ def _data_preview(client, headers, session_id, monkeypatch):
         "entity": "papers", "action": "delete",
     })
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=headers,
-                           json={"message": "删除我的试卷", "mode": "data"})
+                           json={"message": "删除我的试卷", "mode": "data",
+                                 "request_id": str(uuid4())})
     assert response.status_code == 200, response.text
     return response.json()["confirm"]["id"]
 
@@ -183,12 +211,17 @@ def test_confirmation_is_bound_to_original_session(
     other = client.post("/api/chat/sessions", headers=teacher,
                         json={"bank_id": bank["id"], "document_id": doc.id}).json()["session_id"]
     body = {"confirm_id": confirm_id, "accepted": True}
+    original_url = f"/api/chat/sessions/{session_id}"
+    other_url = f"/api/chat/sessions/{other}"
+    assert client.get(original_url, headers=teacher).json()["pending_confirmation"]["id"] == confirm_id
+    assert client.get(other_url, headers=teacher).json()["pending_confirmation"] is None
     denied = client.post(f"/api/chat/sessions/{other}/confirm", headers=teacher, json=body)
     assert denied.status_code == 403
     assert denied.json()["detail"]["code"] == "CONFIRM_FORBIDDEN"
     assert not db.get(Paper, paper_id).deleted
     accepted = client.post(f"/api/chat/sessions/{session_id}/confirm", headers=teacher, json=body)
     assert accepted.status_code == 200, accepted.text
+    assert client.get(original_url, headers=teacher).json()["pending_confirmation"] is None
     db.expire_all()
     assert db.get(Paper, paper_id).deleted
 

@@ -1,0 +1,501 @@
+"""Regression coverage for Agent attachment references and model dispatch."""
+
+import json
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.api import chat
+from app.models import ChatMessage, ChatSession, User
+from app.models.chat import ChatAttachment
+from app.models.ops_run import RunErrorCode
+from app.schemas.question import GenerateParams, QuestionType, TypeCount
+from app.services.rag import chat_attachment_context, chat_flow, llm, qa, question_gen, skills, slots
+from conftest import fake_question_chat_stream
+from test_generation_runs import resources as resources
+
+
+def _stored_document(db, session_id, message_id, name, blocks, position=0, *, attachment_id=None):
+    attachment = ChatAttachment(
+        id=attachment_id or name, session_id=session_id, message_id=message_id, position=position,
+        kind="document", filename=name, mime_type="application/pdf", size_bytes=100,
+        storage_path=f"{session_id}/{name}", extracted_blocks_json=blocks, truncated=False,
+    )
+    db.add(attachment)
+    return attachment.id
+
+
+def test_current_previews_and_scoped_on_demand_page_read(client, db, monkeypatch):
+    teacher = db.scalar(select(User).where(User.account == "teacher"))
+    student = db.scalar(select(User).where(User.account == "student"))
+    sessions = [
+        ChatSession(id=id_, user_id=user.id, bank_id="bank", document_id="doc")
+        for id_, user in (("active", teacher), ("other", teacher), ("private", student))
+    ]
+    db.add_all(sessions)
+    db.flush()
+    messages = [
+        ChatMessage(
+            id=id_, session_id=session_id, role="user", content="",
+            created_at=datetime(2026, 11, day, tzinfo=timezone.utc),
+        )
+        for id_, session_id, day in (
+            ("first", "active", 1), ("current", "active", 2), ("future", "active", 3),
+            ("other", "other", 1), ("private", "private", 1),
+        )
+    ]
+    db.add_all(messages)
+    db.flush()
+    for idx in range(4):
+        _stored_document(db, "active", "current", f"current-{idx}.pdf", [
+            {"text": f"PREVIEW-{idx}-" + "导数" * 4000, "page": 1},
+        ], position=idx)
+    historic_id = _stored_document(db, "active", "first", "past.pdf", [
+        {"text": "PAST-FIRST-PAGE", "page": 1},
+        {"text": "PAST-TARGET-PAGE", "page": 2},
+    ])
+    other_id = _stored_document(db, "other", "other", "other.pdf", [
+        {"text": "OTHER-SESSION-CONTENT", "page": 1},
+    ])
+    private_id = _stored_document(db, "private", "private", "private.pdf", [
+        {"text": "OTHER-OWNER-CONTENT", "page": 1},
+    ])
+    _stored_document(db, "active", "future", "future.pdf", [
+        {"text": "FUTURE-CONTENT", "page": 1},
+    ])
+    teacher_id, student_id = teacher.id, student.id
+    db.commit()
+
+    calls = []
+
+    def select_page(messages, **kwargs):
+        catalog = json.loads(messages[-1]["content"])
+        calls.append(catalog)
+        return {"read_chat_attachment": [
+            {"attachment_id": other_id},
+            {"attachment_id": private_id},
+            {"attachment_id": "future.pdf"},
+            {"attachment_id": historic_id, "start_page": 2, "end_page": 2},
+        ]}
+
+    monkeypatch.setattr(llm, "chat_json", select_page)
+    build = chat_attachment_context.build_attachment_context
+    context = build("active", teacher_id, "current", "请参考之前上传的 PDF 第 2 页")
+    assert [item["id"] for item in calls[0]["history"]] == [historic_id]
+    assert all(marker not in str(calls[0]) for marker in ("PAST-", "PREVIEW-", "FUTURE-"))
+    assert len(context) <= chat_attachment_context.MAX_CONTEXT_CHARS
+    assert [context.index(f"PREVIEW-{idx}") for idx in range(4)] == sorted(
+        context.index(f"PREVIEW-{idx}") for idx in range(4)
+    )
+    assert "PAST-TARGET-PAGE" in context and "第 2 页" in context
+    assert all(marker not in context for marker in (
+        "PAST-FIRST-PAGE", "OTHER-SESSION-CONTENT", "OTHER-OWNER-CONTENT", "FUTURE-CONTENT",
+    ))
+    assert build("active", student_id, "current", "请读取附件") == ""
+    resumed = build("active", teacher_id, "current", "参考之前上传的 PDF", include_history=False)
+    assert calls[-1]["history"] == [] and "PAST-TARGET-PAGE" not in resumed
+
+
+def test_explicit_historical_reference_beyond_recent_catalog(client, db, monkeypatch):
+    teacher = db.scalar(select(User).where(User.account == "teacher"))
+    session = ChatSession(id="history", user_id=teacher.id, bank_id="bank", document_id="doc")
+    db.add(session)
+    db.flush()
+    for day in range(1, 28):
+        db.add(ChatMessage(
+            id=f"message-{day}", session_id=session.id, role="user", content="",
+            created_at=datetime(2026, 11, day, tzinfo=timezone.utc),
+        ))
+    db.flush()
+    target_id = "att_archive"
+    target_filename = "归档讲义.PDF"
+    db.add(ChatAttachment(
+        id=target_id, session_id=session.id, message_id="message-1", position=0,
+        kind="document", filename=target_filename, mime_type="application/pdf",
+        size_bytes=100, storage_path="history/att_archive",
+        extracted_blocks_json=[
+            {"text": "ARCHIVE-PREVIEW", "page": 1},
+            {"text": "ARCHIVE-TARGET-PAGE", "page": 2},
+        ],
+    ))
+    for day in range(2, 27):
+        _stored_document(db, session.id, f"message-{day}", f"recent-{day}.pdf", [
+            {"text": "RECENT-CONTENT", "page": 1},
+        ])
+    teacher_id = teacher.id
+    db.commit()
+
+    catalogs = []
+
+    def select_archive(messages, **kwargs):
+        prompt = json.loads(messages[-1]["content"])
+        catalogs.append(prompt["history"])
+        if target_filename.lower() in prompt["message"] or target_id in prompt["message"]:
+            return {"read_chat_attachment": [{"attachment_id": target_id, "start_page": 2}]}
+        return {"read_chat_attachment": []}
+
+    monkeypatch.setattr(llm, "chat_json", select_archive)
+    build = chat_attachment_context.build_attachment_context
+    assert build("history", teacher_id, "message-27", "请解释导数") == ""
+    assert target_id not in {item["id"] for item in catalogs[-1]}
+
+    for reference in (target_filename.lower(), target_id):
+        context = build("history", teacher_id, "message-27", f"请解释 {reference} 的第 2 页")
+        assert len(catalogs[-1]) == 24
+        assert catalogs[-1][0] == {"id": target_id, "filename": target_filename}
+        assert "ARCHIVE-TARGET-PAGE" in context
+        assert "ARCHIVE-PREVIEW" not in context
+
+
+@pytest.mark.parametrize(
+    ("message", "excluded"),
+    [
+        ("不要引用附件 ID att-abc，改用 extra.md 和 include.md", {"att-abc"}),
+        ("不要用 notes.md 和 extra.md，改用 include.md", {"att-abc", "att-extra"}),
+    ],
+)
+def test_attachment_exclusions_survive_selector_outage(client, db, monkeypatch, message, excluded):
+    teacher_id = db.scalar(select(User.id).where(User.account == "teacher"))
+    session_id, message_id = "exclusion", "uploaded"
+    db.add(ChatSession(id=session_id, user_id=teacher_id, bank_id="bank", document_id="doc"))
+    db.flush()
+    db.add(ChatMessage(id=message_id, session_id=session_id, role="user", content=""))
+    db.flush()
+    documents = [
+        ("att-abc", "notes.md", "NOTES-SOURCE"),
+        ("att-extra", "extra.md", "EXTRA-SOURCE"),
+        ("att-included", "include.md", "INCLUDED-SOURCE"),
+    ]
+    for position, (attachment_id, filename, text) in enumerate(documents):
+        _stored_document(
+            db, session_id, message_id, filename, [{"text": text, "page": None}], position,
+            attachment_id=attachment_id,
+        )
+    db.commit()
+
+    def unavailable(messages, **_kwargs):
+        catalog = json.loads(messages[-1]["content"])["history"]
+        assert {item["id"] for item in catalog} == {
+            attachment_id for attachment_id, _, _ in documents
+        } - excluded
+        raise llm.LLMError("test selector outage")
+
+    monkeypatch.setattr(llm, "chat_json", unavailable)
+    context = chat_attachment_context.build_attachment_context(
+        session_id, teacher_id, None, message,
+    )
+    assert "INCLUDED-SOURCE" in context
+    assert "NOTES-SOURCE" not in context
+    assert ("EXTRA-SOURCE" in context) == ("att-extra" not in excluded)
+
+
+def test_qa_sends_documents_with_images_and_reports_answer_model_failure(monkeypatch):
+    image = "data:image/png;base64,Zml4dHVyZQ=="
+    context = skills.ChatContext(
+        db=None, user=None, session=ChatSession(bank_id="bank", document_id="doc"),
+        doc_name="知识库.pdf", message="解释图片和附件中的公式", history=[], slot_state={},
+        existing_stems=None, api_key=None, hyde_text=None, images=[image],
+        progress_cb=lambda *args: None, cancel_check=lambda: False,
+        attachment_context="附件中的公式 grounding marker",
+    )
+    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
+
+    def answer(messages, **kwargs):
+        content = messages[-1]["content"]
+        assert content[0]["type"] == "text"
+        assert "grounding marker" in content[0]["text"]
+        assert content[0]["text"].endswith(f"【问题】{context.message}")
+        assert content[1] == {"type": "image_url", "image_url": {"url": image}}
+        return {"related": True, "answer": "这是附件与图片的共同公式。"}
+
+    monkeypatch.setattr(qa, "chat_json", answer)
+    assert skills.run_qa(context)["reply"] == "这是附件与图片的共同公式。"
+
+    def unavailable(*args, **kwargs):
+        raise llm.LLMError("fixture unavailable")
+
+    monkeypatch.setattr(qa, "chat_json", unavailable)
+    assert skills.run_qa(context)["generation_error"] == RunErrorCode.MODEL_ERROR
+
+
+def test_generation_can_use_attachment_with_no_knowledge_base_hits(monkeypatch):
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", scope="导数", source_mode="new",
+        types=[TypeCount(type=QuestionType.single, count=2)],
+    )
+    planning = []
+    nominations = []
+
+    def plan(messages, **kwargs):
+        planning.append(messages[-1]["content"])
+        return {"points": ["导数定义", "导数与变化率"]}
+
+    def nominate(messages, **kwargs):
+        nominations.append(messages[-1]["content"])
+        return fake_question_chat_stream(messages, **kwargs)
+
+    monkeypatch.setattr(llm, "chat_json", plan)
+    monkeypatch.setattr(llm, "chat_stream", nominate)
+    questions = question_gen.generate_questions(
+        params, "知识库.pdf", scope="导数", retrieve_fn=lambda query: [],
+        attachment_context="附件中的教学内容 grounding marker",
+    )
+    assert len(questions) == len(nominations) == 2
+    assert len(planning) == 1
+    assert all("【对话附件资料】" in prompt and "grounding marker" in prompt
+               for prompt in planning + nominations)
+
+
+@pytest.mark.parametrize("handle_turn", [chat_flow.handle_chat, chat_flow.handle_creative])
+@pytest.mark.parametrize(("request_text", "attachment_context", "prior_scope", "expected_scope"), [
+    ("按附件内容", "根式和基本不等式", "", "附件参考片段覆盖的知识点"),
+    ("根据当前文档", "", "", "当前所选知识库文档覆盖的知识点"),
+    ("按附件内容", "根式和基本不等式", "导数的定义", "导数的定义"),
+    ("请出题", "按附件内容，题目涉及根式", "", None),
+    ("不要按附件内容", "根式和基本不等式", "", None),
+    ("按附件内容", "", "", None),
+])
+def test_document_scope_fallback_is_grounded_in_the_current_user_request(
+    handle_turn, request_text, attachment_context, prior_scope, expected_scope, monkeypatch,
+):
+    user_message = f"{request_text}出 2 道中等难度计算题"
+    generated = []
+
+    def extract_from_user(messages, **kwargs):
+        assert messages[-1]["content"] == f"【当前用户消息】\n{user_message}"
+        return {
+            "scope": "  " if prior_scope else None,
+            "types": [{"type": "compute", "count": 2}],
+            "difficulty": "中",
+        }
+
+    def generate(params, doc_name, **kwargs):
+        generated.append((params, kwargs))
+        return []
+
+    monkeypatch.setattr(slots, "chat_json", extract_from_user)
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+
+    result = handle_turn(
+        "bank", "doc", "教材.pdf", user_message, [],
+        {"scope": prior_scope} if prior_scope else {}, attachment_context=attachment_context,
+    )
+
+    assert result["slot_state"].get("scope", "") == prior_scope
+    if expected_scope is None:
+        assert result["done"] is False
+        assert not generated
+        return
+
+    assert result["done"] is True
+    (params, kwargs), = generated
+    assert params.scope == kwargs["scope"] == expected_scope
+    assert kwargs["attachment_context"] == attachment_context
+    question_type, = params.types
+    assert question_type.type == QuestionType.compute
+    assert question_type.count == (1 if handle_turn is chat_flow.handle_creative else 2)
+    assert params.difficulty.value == "中"
+
+
+@pytest.mark.parametrize("handle_turn", [chat_flow.handle_chat, chat_flow.handle_creative])
+def test_attachment_scope_fallback_keeps_required_difficulty_gate(handle_turn, monkeypatch):
+    monkeypatch.setattr(slots, "chat_json", lambda *args, **kwargs: {
+        "types": [{"type": "compute", "count": 2}],
+    })
+
+    def unexpected_generation(*args, **kwargs):
+        pytest.fail("Missing user-supplied difficulty must prevent generation")
+
+    monkeypatch.setattr(chat_flow, "generate_questions", unexpected_generation)
+    result = handle_turn(
+        "bank", "doc", "教材.pdf", "按附件内容出 2 道计算题", [], {},
+        attachment_context="附件中的例题、题型和难度：计算题，高难度。",
+    )
+    assert result["done"] is False
+    assert "difficulty" not in result["slot_state"]
+
+
+@pytest.mark.parametrize("handle_turn", [chat_flow.handle_chat, chat_flow.handle_creative])
+def test_attachment_scope_survives_clarification_with_validated_references(
+    handle_turn, client, db, monkeypatch,
+):
+    teacher = db.scalar(select(User).where(User.account == "teacher"))
+    student = db.scalar(select(User).where(User.account == "student"))
+    teacher_id, student_id = teacher.id, student.id
+    session = ChatSession(id="clarify", user_id=teacher_id, bank_id="bank", document_id="doc")
+    db.add(session)
+    db.flush()
+    first_message = "按附件内容出 2 道计算题"
+    db.add(ChatMessage(id="request", session_id=session.id, role="user", content=first_message))
+    db.flush()
+    _stored_document(db, session.id, "request", "notes.pdf", [
+        {"text": "ATTACHMENT-GROUNDING " + "根式" * 10_000, "page": 1},
+    ])
+    db.commit()
+
+    def slot_model(messages, **kwargs):
+        prompt = messages[-1]["content"]
+        assert "ATTACHMENT-GROUNDING" not in prompt
+        if prompt.endswith(first_message):
+            return {"types": [{"type": "compute", "count": 2}]}
+        if prompt.endswith("改考导数，中等"):
+            return {"scope": "导数", "difficulty": "中"}
+        assert prompt.endswith("中等")
+        return {"difficulty": "中"}
+
+    generated = []
+
+    def generate(params, doc_name, **kwargs):
+        generated.append((params.scope, kwargs["attachment_context"]))
+        return []
+
+    monkeypatch.setattr(slots, "chat_json", slot_model)
+    monkeypatch.setattr(llm, "chat_json", lambda *args, **kwargs: {"read_chat_attachment": []})
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    resolve = chat_attachment_context.resolve_attachment_context
+    first_context = resolve("clarify", teacher_id, "request", first_message)
+    first = handle_turn(
+        "bank", "doc", "教材.pdf", first_message, [], {}, attachment_context=first_context,
+    )
+    assert first["done"] is False
+    assert not generated
+    saved_slots = json.loads(json.dumps(first["slot_state"]))
+    assert "ATTACHMENT-GROUNDING" not in json.dumps(saved_slots)
+    assert not resolve("clarify", student_id, None, "中等", slot_state=saved_slots).text
+    assert not resolve(
+        "clarify", teacher_id, None, "中等", include_history=False, slot_state=saved_slots,
+    ).text
+
+    history = [{"role": "user", "text": first_message}]
+    followup = resolve("clarify", teacher_id, None, "中等", slot_state=saved_slots)
+    continued = handle_turn(
+        "bank", "doc", "教材.pdf", "中等", history, saved_slots, attachment_context=followup,
+    )
+    assert continued["done"] is True
+    (scope, generator_context), = generated
+    assert scope == "附件参考片段覆盖的知识点"
+    assert "ATTACHMENT-GROUNDING" in generator_context
+    assert len(generator_context) <= chat_attachment_context.MAX_CONTEXT_CHARS
+    assert continued["generation_attachment_context"] == generator_context
+    assert not resolve(
+        "clarify", teacher_id, None, "再继续", slot_state=continued["slot_state"],
+    ).text
+
+    override = resolve("clarify", teacher_id, None, "改考导数，中等", slot_state=saved_slots)
+    overridden = handle_turn(
+        "bank", "doc", "教材.pdf", "改考导数，中等", history, saved_slots,
+        attachment_context=override,
+    )
+    assert overridden["done"] is True
+    assert generated[-1] == ("导数", "")
+    assert overridden["generation_attachment_context"] == ""
+
+
+@pytest.mark.parametrize(
+    ("mode", "followup", "expected_scope", "selector"),
+    [
+        ("generate", "中等", "附件参考片段覆盖的知识点", None),
+        ("creative", "中等", "附件参考片段覆盖的知识点", None),
+        ("generate", "改考导数，中等", "导数", None),
+        (
+            "generate", "不要用附件 notes.md，改考导数，中等，结合 extra.md", "导数",
+            "failure",
+        ),
+        (
+            "generate", "不要用附件 notes.md，改考导数，中等，结合 extra.md", "导数",
+            "select_excluded",
+        ),
+    ],
+)
+def test_attachment_scope_reaches_shortage_refill(
+    client, teacher, resources, monkeypatch, mode, followup, expected_scope, selector,
+):
+    endpoint = f"/api/chat/sessions/{resources['session_id']}/messages"
+    first_message = "按附件内容出 2 道计算题"
+    attachment_text = "SCOPE-REFILL-GROUNDING"
+    other_text = "ADDITIONAL-REFILL-GROUNDING"
+    new_text = "FRESH-REFILL-GROUNDING"
+    monkeypatch.setattr(chat, "detect_intent", lambda *args, **kwargs: {
+        "intent": mode, "confidence": "high",
+    })
+
+    def slot_model(messages, **_kwargs):
+        prompt = messages[-1]["content"]
+        assert attachment_text not in prompt
+        assert other_text not in prompt
+        assert new_text not in prompt
+        if prompt.endswith(first_message):
+            return {"types": [{"type": "compute", "count": 2}]}
+        assert prompt.endswith(followup)
+        if expected_scope == "导数":
+            return {"scope": "导数", "difficulty": "中"}
+        return {"difficulty": "中"}
+
+    initial_calls = []
+    refill_calls = []
+
+    def generate(params, _doc_name, **kwargs):
+        initial_calls.append((params.scope, kwargs["attachment_context"]))
+        return []
+
+    def refill(params, _doc_name, **kwargs):
+        refill_calls.append((params.scope, kwargs["attachment_context"]))
+        return []
+
+    monkeypatch.setattr(slots, "chat_json", slot_model)
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", refill)
+    monkeypatch.setattr(llm, "chat_json", lambda *args, **kwargs: {"read_chat_attachment": []})
+
+    first = client.post(
+        endpoint, headers=teacher,
+        files=[
+            ("files", ("notes.md", attachment_text.encode(), "text/markdown")),
+            ("files", ("extra.md", other_text.encode(), "text/markdown")),
+        ],
+        data={"payload": json.dumps({
+            "request_id": str(uuid4()), "mode": mode, "message": first_message,
+        })},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["done"] is False
+    assert not initial_calls
+    attachments = first.json()["user_message"]["attachments"]
+    note_id, other_id = (item["id"] for item in attachments)
+
+    def select_attachments(messages, **_kwargs):
+        catalog = json.loads(messages[-1]["content"])["history"]
+        assert [item["id"] for item in catalog] == [other_id]
+        if selector == "failure":
+            raise llm.LLMError("test selector failure")
+        return {"read_chat_attachment": [{"attachment_id": id_} for id_ in (note_id, other_id)]}
+
+    if selector:
+        monkeypatch.setattr(llm, "chat_json", select_attachments)
+
+    followup_body = {
+        "request_id": str(uuid4()), "mode": mode, "message": followup,
+    }
+    if selector == "select_excluded":
+        second = client.post(
+            endpoint, headers=teacher,
+            files=[("files", ("new.md", new_text.encode(), "text/markdown"))],
+            data={"payload": json.dumps(followup_body)},
+        )
+    else:
+        second = client.post(endpoint, headers=teacher, json=followup_body)
+    assert second.status_code == 200, second.text
+    (scope, generation_context), = initial_calls
+    assert scope == expected_scope
+    if selector:
+        assert attachment_text not in generation_context
+        assert other_text in generation_context
+        if selector == "select_excluded":
+            assert new_text in generation_context
+    elif expected_scope == "导数":
+        assert generation_context == ""
+    else:
+        assert attachment_text in generation_context
+    assert refill_calls and set(refill_calls) == {(scope, generation_context)}

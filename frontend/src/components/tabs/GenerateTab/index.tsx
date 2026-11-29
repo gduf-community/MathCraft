@@ -1,23 +1,69 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
-import { Bot, Copy, ImagePlus, Loader2, Pencil, RotateCcw } from 'lucide-react'
+import { Bot, Copy, Download, FileText, Image, Loader2, Paperclip, Pencil, RotateCcw } from 'lucide-react'
+import { downloadChatAttachment } from '../../../api/backend'
+import type { ChatAttachment } from '../../../types'
+import { CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
 import { Latex } from '../../../lib/latex'
 import RobotAvatar from './RobotAvatar'
 import ChatInput from './ChatInput'
 import { QuestionRevisionPanel, RevisionQuestion } from './QuestionRevisionPanel'
 
+function MessageAttachment({ sessionId, attachment }: { sessionId: string; attachment: ChatAttachment }) {
+  const { showToast } = useApp()
+  const [downloading, setDownloading] = useState(false)
+  const request = useRef<AbortController | null>(null)
+
+  useEffect(() => () => request.current?.abort(), [])
+
+  const download = async () => {
+    if (request.current) return
+    const controller = new AbortController()
+    request.current = controller
+    setDownloading(true)
+    try {
+      await downloadChatAttachment(sessionId, attachment, AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]))
+    } catch (error: unknown) {
+      if (!controller.signal.aborted) showToast(error instanceof Error ? error.message : '下载附件失败', 'error')
+    } finally {
+      if (!controller.signal.aborted) setDownloading(false)
+      if (request.current === controller) request.current = null
+    }
+  }
+
+  const Icon = attachment.kind === 'image' ? Image : FileText
+  return (
+    <button
+      type="button"
+      aria-label={`下载附件 ${attachment.filename}${attachment.truncated ? '，提取内容已截断' : ''}`}
+      aria-busy={downloading}
+      disabled={downloading}
+      onClick={() => void download()}
+      className="flex min-w-0 max-w-full items-center gap-2 rounded-lg bg-white px-2.5 py-2 text-left text-sm leading-5 text-ink hover:bg-primary-weak focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-70"
+    >
+      <Icon size={16} aria-hidden="true" className="shrink-0 text-primary" />
+      <span className="min-w-0">
+        <span title={attachment.filename} className="block truncate">{attachment.filename}</span>
+        {attachment.truncated && <span className="block text-xs text-ink-2">提取内容已截断</span>}
+      </span>
+      {downloading
+        ? <Loader2 size={14} aria-hidden="true" className="shrink-0 text-ink-2 motion-safe:animate-spin" />
+        : <Download size={14} aria-hidden="true" className="shrink-0 text-ink-2" />}
+    </button>
+  )
+}
+
 /** Agent出题标签页：机器人欢迎态、对话与输入框附着审批；支持图片与文档拖入 */
 export default function GenerateTab() {
   const {
-    messages, botThinking, uploadDocument, profile, retryChat, editChat,
-    showToast, chatProgress, chatStartedAt, addChatImages, pendingConfirm, confirmBusy,
-    sessionLoading, questionsClearing, generating, generationRecoveryError,
-    activeSessionId, questionRevision,
+    messages, botThinking, profile, retryChat, editChat, activeSessionId, failedChatTurns, questionRevision,
+    showToast, chatProgress, chatStartedAt, addChatAttachments, pendingConfirm, confirmBusy,
+    sessionLoading, questionsClearing, generating, generationRecoveryError, chatStatusUnconfirmed,
   } = useApp()
   const showWelcome = !questionRevision && messages.length === 0 && !botThinking
     && pendingConfirm === null && !sessionLoading
-  const interactionBusy = botThinking || sessionLoading || questionsClearing || generating
+  const interactionBusy = botThinking || sessionLoading || questionsClearing || generating || chatStatusUnconfirmed
     || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null
   const [dragOver, setDragOver] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -32,14 +78,11 @@ export default function GenerateTab() {
   const elapsedText = elapsed >= 60 ? `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒` : `${elapsed} 秒`
 
   const onDrop = (e: DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return
     e.preventDefault()
     setDragOver(false)
     if (questionRevision || sessionLoading) return
-    const files = Array.from(e.dataTransfer.files ?? [])
-    const images = files.filter((f) => f.type.startsWith('image/'))
-    const docs = files.filter((f) => !f.type.startsWith('image/'))
-    if (images.length) addChatImages(images)
-    if (docs.length) void uploadDocument(docs[0])
+    addChatAttachments(Array.from(e.dataTransfer.files))
   }
 
   // 用户消息：最新一条有复制、编辑后重发；历史消息只保留复制。AI 回复最新一条保留重新生成。
@@ -70,6 +113,7 @@ export default function GenerateTab() {
     <div
       className="relative flex h-full min-h-0 flex-col"
       onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return
         e.preventDefault()
         if (!questionRevision && !sessionLoading) setDragOver(true)
       }}
@@ -98,7 +142,9 @@ export default function GenerateTab() {
               {questionRevision && !messages.length && !botThinking && (
                 <p className="text-sm text-ink-2">输入你想调整的内容，例如补全解析或修改选项。</p>
               )}
-              {messages.map((m, i) => (
+              {messages.map((m, i) => {
+                const failure = failedChatTurns?.get(m.id)
+                return (
                 <div key={m.id} className={`group flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                   <div className={`flex max-w-[88%] items-start gap-3.5 ${m.role === 'user' ? 'flex-row-reverse' : ''}`}>
                     <span
@@ -116,17 +162,14 @@ export default function GenerateTab() {
                             : 'chat-answer rounded-tl-sm border border-line bg-white text-ink'
                         }`}
                       >
-                        {m.images?.length ? (
-                          <div className="mb-2 flex flex-wrap gap-2">
-                            {m.images.map((src, idx) => (
-                              <img
-                                key={`${i}-${idx}`}
-                                src={src}
-                                alt={`随消息发送的图片 ${idx + 1}`}
-                                className="h-24 w-24 rounded-lg border border-white/40 object-cover"
-                              />
+                        {activeSessionId && m.attachments?.length ? (
+                          <ul aria-label="消息附件" className={`flex flex-wrap gap-2 ${m.text ? 'mb-2' : ''}`}>
+                            {m.attachments.map(attachment => (
+                              <li key={attachment.id} className="min-w-0 max-w-full">
+                                <MessageAttachment sessionId={activeSessionId} attachment={attachment} />
+                              </li>
                             ))}
-                          </div>
+                          </ul>
                         ) : null}
                         {m.role === 'assistant' ? <Latex text={m.text} /> : m.text}
                       </div>
@@ -137,6 +180,19 @@ export default function GenerateTab() {
                           </summary>
                           <div className="border-t border-line px-4 py-3"><RevisionQuestion question={m.revision.question} /></div>
                         </details>
+                      )}
+                      {failure && (
+                        <div className="mt-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs">
+                          <span role="alert" className="text-red-700">{failure.message}</span>
+                          <button
+                            type="button"
+                            disabled={interactionBusy}
+                            onClick={() => retryChat(m.id)}
+                            className="rounded px-2 py-1 font-medium text-primary underline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
+                          >
+                            重试本轮
+                          </button>
+                        </div>
                       )}
                       {m.role === 'user' && (
                         <div className="mt-1 flex justify-end gap-0.5 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
@@ -193,7 +249,8 @@ export default function GenerateTab() {
                     </div>
                   </div>
                 </div>
-              ))}
+                )
+              })}
               {botThinking && (
                 <div className="flex justify-start" role="status" aria-label="正在处理对话请求" aria-live="polite">
                   <div className="flex flex-col gap-2 rounded-2xl rounded-tl-sm border border-line bg-white px-4 py-3">
@@ -227,12 +284,12 @@ export default function GenerateTab() {
 
       {/* 拖拽上传遮罩 */}
       {dragOver && !questionRevision && !sessionLoading && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-primary-light/70 backdrop-blur-[1px]">
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-primary-light/70 backdrop-blur-[1px]">
           <span className="flex h-14 w-14 items-center justify-center rounded-full bg-white text-primary shadow-lg">
-            <ImagePlus size={26} />
+            <Paperclip size={26} aria-hidden="true" />
           </span>
           <p className="text-sm font-semibold text-primary">松开即可添加</p>
-          <p className="text-xs text-ink-2">图片将随下一条消息发送；PDF / DOCX / XLSX / MD 自动入库</p>
+          <p className="text-xs text-ink-2">{CHAT_ATTACHMENT_TYPES_LABEL}，每条消息最多 4 个附件</p>
         </div>
       )}
     </div>

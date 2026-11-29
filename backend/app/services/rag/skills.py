@@ -11,8 +11,10 @@ from typing import Callable
 from sqlalchemy.orm import Session
 
 from app.models import ChatSession, User
+from app.models.ops_run import RunErrorCode
 from app.schemas.question import GenerateParams
 from app.services.generation_cancellation import GenerationCanceled, run_checked
+from app.services.rag.chat_attachment_context import AttachmentContext
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag.modes import MODES, mode_label
 from app.services.rag.question_gen import FailureCB
@@ -37,6 +39,7 @@ class ChatContext:
     cancel_check: Callable[[], bool]
     on_generate: Callable[[GenerateParams], None] | None = None
     on_generation_failure: FailureCB | None = None
+    attachment_context: str | AttachmentContext = ""
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -58,6 +61,7 @@ def run_generate(ctx: ChatContext) -> dict:
         cancel_check=ctx.cancel_check,
         on_generate=ctx.on_generate,
         on_generation_failure=ctx.on_generation_failure,
+        attachment_context=ctx.attachment_context,
     )
 
 
@@ -80,6 +84,7 @@ def run_creative(ctx: ChatContext) -> dict:
         cancel_check=ctx.cancel_check,
         on_generate=ctx.on_generate,
         on_generation_failure=ctx.on_generation_failure,
+        attachment_context=ctx.attachment_context,
     )
 
 
@@ -87,6 +92,11 @@ def run_qa(ctx: ChatContext) -> dict:
     """知识答疑：检索当前文档作答，取消穿透所有降级分支交给运行控制器。"""
     from app.services.rag.llm import LLMError, friendly_error
     from app.services.rag.qa import answer_question
+
+    attachment_context = (
+        ctx.attachment_context.text if isinstance(ctx.attachment_context, AttachmentContext)
+        else ctx.attachment_context
+    )
 
     def check() -> None:
         if ctx.cancel_check():
@@ -98,13 +108,17 @@ def run_qa(ctx: ChatContext) -> dict:
             ctx.session.bank_id, ctx.session.document_id, ctx.message,
             ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
             mode="qa", doc_name=ctx.doc_name, cancel_check=check,
+            images=ctx.images, attachment_context=attachment_context,
         )
     except ChatCanceled:
         raise
     except GenerationCanceled as exc:
         raise ChatCanceled() from exc
     except LLMError as exc:
-        return {"reply": friendly_error(exc), "done": True}
+        result = {"reply": friendly_error(exc), "done": True}
+        if attachment_context or ctx.images:
+            result["generation_error"] = RunErrorCode.MODEL_ERROR
+        return result
     except Exception:  # noqa: BLE001  答疑链路保持整段可用，不把内部异常抛给前端
         return {"reply": "答疑服务异常，请稍后再试。", "done": True}
     return {"reply": reply, "done": True}

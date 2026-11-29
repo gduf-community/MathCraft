@@ -10,7 +10,7 @@ from test_ops_runs_migration import migration_config
 
 
 @pytest.mark.parametrize("previous", [
-    "base", "o0b1c2d34567", "j5f6g7h8i900", "q2d3e4f56789", "r3e4f5a67890",
+    "base", "o0b1c2d34567", "j5f6g7h8i900", "q2d3e4f56789", "r3e4f5a67890", "u6b7c8d90123",
 ])
 def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previous):
     url = f"sqlite:///{(tmp_path / 'branches.sqlite').as_posix()}"
@@ -36,7 +36,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                         "UPDATE user_model_settings SET deepseek_base_url='https://model.invalid' "
                         "WHERE user_id='legacy'"
                     ))
-                if previous == "q2d3e4f56789":
+                if previous in {"q2d3e4f56789", "u6b7c8d90123"}:
                     connection.execute(text(
                         "INSERT INTO chat_sessions "
                         "(id,user_id,bank_id,document_id,created_at,updated_at) VALUES "
@@ -46,16 +46,28 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                         "INSERT INTO chat_requests (session_id,request_id,status) "
                         "VALUES ('s','r','completed')"
                     ))
+                if previous == "u6b7c8d90123":
+                    connection.execute(text(
+                        "UPDATE chat_sessions SET question_revision_json=:preview WHERE id='s'"
+                    ), {"preview": '{"version": 2}'})
+                    connection.execute(text(
+                        "INSERT INTO chat_messages "
+                        "(id,session_id,role,content,created_at,question_revision_json) "
+                        "VALUES ('m','s','assistant','revised','2026-01-01',:preview)"
+                    ), {"preview": '{"version": 1}'})
                 if previous == "j5f6g7h8i900":
                     connection.execute(text(
                         "UPDATE platform_llm_settings SET model='synthetic-model', "
                         "encrypted_key='synthetic-ciphertext-not-a-real-credential' WHERE id=1"
                     ))
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["u6b7c8d90123"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["t5a6b7c89012"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
-        assert {"platform_llm_settings", "generation_tasks", "ops_runs", "chat_requests"} <= tables
+        assert {
+            "platform_llm_settings", "generation_tasks", "ops_runs",
+            "chat_requests", "chat_attachments",
+        } <= tables
         assert "deepseek_base_url" in {
             column["name"] for column in inspector.get_columns("user_model_settings")
         }
@@ -65,7 +77,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["u6b7c8d90123"]
+            )).scalars().all() == ["t5a6b7c89012"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             if previous != "base":
                 assert connection.execute(text(
@@ -75,10 +87,20 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                 assert connection.execute(text(
                     "SELECT deepseek_base_url FROM user_model_settings WHERE user_id='legacy'"
                 )).scalar_one() == expected_url
-            if previous == "q2d3e4f56789":
+            if previous in {"q2d3e4f56789", "u6b7c8d90123"}:
                 assert connection.execute(text(
-                    "SELECT status FROM chat_requests WHERE session_id='s' AND request_id='r'"
-                )).scalar_one() == "completed"
+                    "SELECT status,user_message_id,input_json,error_json,retry_of "
+                    "FROM chat_requests WHERE session_id='s' AND request_id='r'"
+                )).one() == ("completed", None, None, None, None)
+                expected_preview = '{"version": 2}' if previous == "u6b7c8d90123" else None
+                assert connection.execute(text(
+                    "SELECT question_revision_json,pending_user_message_id "
+                    "FROM chat_sessions WHERE id='s'"
+                )).one() == (expected_preview, None)
+            if previous == "u6b7c8d90123":
+                assert connection.execute(text(
+                    "SELECT content,question_revision_json FROM chat_messages WHERE id='m'"
+                )).one() == ("revised", '{"version": 1}')
             if previous == "j5f6g7h8i900":
                 assert connection.execute(text(
                     "SELECT model,encrypted_key FROM platform_llm_settings WHERE id=1"

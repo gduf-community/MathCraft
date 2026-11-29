@@ -160,13 +160,22 @@ export interface QuestionRevision {
   question: Question
 }
 
+export interface ChatAttachment {
+  id: string
+  filename: string
+  kind: 'document' | 'image'
+  mime_type: string
+  size_bytes: number
+  truncated: boolean
+  download_url: string
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
-  /** 随消息发送的图片（data URL），仅在当前会话内存中保留 */
-  images?: string[]
   revision?: QuestionRevision
+  attachments?: ChatAttachment[] | null
 }
 
 export type ChatMode = 'generate' | 'creative' | 'qa' | 'data'

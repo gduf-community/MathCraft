@@ -2,9 +2,11 @@
 
 import io
 import json
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pymupdf
@@ -12,9 +14,12 @@ import pytest
 from fastapi.testclient import TestClient
 from redis import Redis
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile
 
+from app.config import settings
 from app.models import Document
-from app.services import cache, mineru
+from app.services import cache, chat_attachments, mineru
+from app.services.generation_cancellation import GenerationCanceled
 from app.services.rag import vectorstore
 from conftest import create_bank
 
@@ -70,6 +75,7 @@ class _MineruServer:
     """假供应商只模拟 HTTP，不替换真实 OCR 服务和错误分类逻辑。"""
 
     fail_parse: bool = True
+    pending_parse: bool = False
     archive_prefix: str = ""
     requests: list[httpx.Request] = field(default_factory=list)
     submitted: list[str] = field(default_factory=list)
@@ -98,7 +104,9 @@ class _MineruServer:
             f"{_FAKE_BASE_URL}/extract-results/batch/fake-cache-batch"
         ):
             self.poll_count += 1
-            if self.fail_parse:
+            if self.pending_parse:
+                items = [{"file_name": name, "state": "running"} for name in self.submitted]
+            elif self.fail_parse:
                 items = [{
                     "file_name": self.submitted[0], "state": "failed",
                     "err_code": -60007, "err_msg": _FAKE_PROVIDER_TEXT,
@@ -235,6 +243,42 @@ def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
         else:
             assert "Authorization" not in request.headers
     _assert_batch_record(result_dir)
+
+
+@pytest.mark.parametrize(("page_count", "cancel_during_wait"), [(1, False), (1, True), (16, False)])
+def test_chat_scan_cancellation_stops_pending_mineru_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mineru_server: _MineruServer,
+    page_count: int,
+    cancel_during_wait: bool,
+) -> None:
+    """真实扫描附件经假 HTTP 进入 OCR，取消后清理文件并结束本地轮询。"""
+    monkeypatch.setattr(settings, "chat_attachment_dir", str(tmp_path))
+    monkeypatch.setattr(mineru, "MAX_PAGES", 15)
+    monkeypatch.setattr(mineru, "POLL_INTERVAL", 5)
+    mineru_server.pending_parse = True
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        if not cancel_during_wait or sleeps or seconds > 0.5:
+            pytest.fail(f"OCR polling did not stop promptly after cancellation: {seconds=}")
+        sleeps.append(seconds)
+
+    def cancel_check() -> None:
+        if mineru_server.poll_count and (not cancel_during_wait or sleeps):
+            raise GenerationCanceled
+
+    monkeypatch.setattr(mineru, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    scan = UploadFile(io.BytesIO(_make_pdf(page_count)), filename="fake-scan.pdf")
+    with pytest.raises(GenerationCanceled):
+        with chat_attachments.prepare_attachments([scan], _FAKE_TOKEN, cancel_check):
+            pytest.fail("The canceled attachment reached promotion")
+
+    assert mineru_server.poll_count == 1
+    assert len(mineru_server.uploads) == (2 if page_count > 15 else 1)
+    assert mineru_server.downloaded == []
+    assert list((tmp_path / ".staging").iterdir()) == []
 
 
 @pytest.mark.parametrize(

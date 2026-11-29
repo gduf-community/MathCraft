@@ -1,6 +1,9 @@
 /** 真实后端 API 层：统一封装 fetch、token、字段映射。 */
 import type {
   AssembleRecord,
+  ChatAttachment,
+  ChatConfirm,
+  ChatMessage,
   ChatMode,
   ChatReply,
   Difficulty,
@@ -21,7 +24,7 @@ import type {
 import { apiUrl } from './urls'
 import { downloadDocument as downloadPreviewDocument, fetchDocumentText as fetchPreviewText, openPdfDocument as openPdfPreview } from './documentPreview'
 import type { TextDocumentFormat } from './documentPreview'
-import { ApiError, authenticatedOperation, request } from './session'
+import { ApiError, assertCurrentSession, authenticatedOperation, getSessionGeneration, request, sessionFetch } from './session'
 export { ApiError, request, setApiToken } from './session'
 
 export function fileUrl(path: string): string {
@@ -1089,13 +1092,16 @@ export async function listChatSessions(): Promise<ApiChatSessionSummary[]> {
   return data.items
 }
 
-export interface ApiChatMessage {
-  id: string
-  role: 'user' | 'assistant'
-  text: string
+export interface ApiChatMessage extends Omit<ChatMessage, 'revision'> {
   batch_id?: string | null
   created_at?: string
   revision?: ApiQuestionRevision
+}
+
+export interface ApiRetryableChatRequest {
+  user_message_id: string
+  request_id: string
+  message: string
 }
 
 export interface BackendChatDetail {
@@ -1103,6 +1109,9 @@ export interface BackendChatDetail {
   document_id?: string
   mode: ChatMode
   messages: ApiChatMessage[]
+  pending_confirmation?: ChatConfirm | null
+  pending_mode_switch?: ChatMode | null
+  retryable_requests?: ApiRetryableChatRequest[]
   revision?: ApiQuestionRevision
 }
 
@@ -1153,9 +1162,16 @@ export async function resolveQuestionRevision(
   })
 }
 
-export type ChatMessageResult = Omit<ChatReply, 'questions'> & {
+export interface ChatTurnError {
+  code: string
+  message: string
+}
+
+export interface ChatMessageResult extends Omit<ChatReply, 'questions'> {
   questions: ApiQuestion[]
   revision?: ApiQuestionRevision
+  user_message?: ApiChatMessage | null
+  error?: ChatTurnError | null
 }
 
 export interface ChatTurnStatus {
@@ -1163,6 +1179,8 @@ export interface ChatTurnStatus {
   execution_finished: boolean
   batch_id: string | null
   result: ChatMessageResult | null
+  user_message?: ApiChatMessage | null
+  error?: ChatTurnError | null
 }
 
 export type QuestionPreview = Pick<Question, 'type' | 'stem' | 'options'>
@@ -1172,28 +1190,76 @@ export async function sendChatMessage(
   message: string,
   existingQuestions: QuestionPreview[],
   signal?: AbortSignal,
-  images: string[] = [],
+  attachments: readonly File[] | readonly string[] = [],
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
-  revisionVersion?: number,
+  options?: { retryOf?: string; revisionVersion?: number },
 ): Promise<ChatMessageResult> {
-  return request(`/api/chat/sessions/${sessionId}/messages`, {
-    method: 'POST',
-    body: JSON.stringify({
-      message,
-      request_id: requestId,
-      ...(revisionVersion === undefined ? {
+  const { retryOf, revisionVersion } = options ?? {}
+  const files = attachments.filter((attachment) => attachment instanceof File)
+  const images = attachments.filter((attachment) => typeof attachment === 'string')
+  if ((files.length || retryOf) && !requestId) {
+    throw new ApiError('对话附件和重试需要请求标识', 'CHAT_REQUEST_ID_REQUIRED')
+  }
+  const payload = retryOf
+    ? { request_id: requestId, retry_of: retryOf, message: '' }
+    : revisionVersion !== undefined
+      ? { message, request_id: requestId, revision_version: revisionVersion, ...(images.length ? { images } : {}) }
+      : {
+        message,
         existing_questions: existingQuestions.slice(-200).map(({ type, stem, options }) => ({
           type, stem, options,
         })),
         mode,
         switch_only: switchOnly,
+        request_id: requestId,
         ...(images.length ? { images } : {}),
-      } : { revision_version: revisionVersion }),
-    }),
+      }
+  let body: string | FormData = JSON.stringify(payload)
+  if (files.length) {
+    const multipart = new FormData()
+    multipart.append('payload', body)
+    for (const file of files) multipart.append('files', file)
+    body = multipart
+  }
+  return request(`/api/chat/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body,
     signal,
   })
+}
+
+export async function readChatAttachment(
+  sessionId: string, attachment: ChatAttachment, signal: AbortSignal,
+): Promise<Blob> {
+  const path = `/api/chat/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachment.id)}`
+  if (attachment.download_url !== path) throw new ApiError('附件下载地址无效')
+  const started = getSessionGeneration()
+  const response = await sessionFetch(path, { signal, redirect: 'error' })
+  assertCurrentSession(started)
+  if (!response.ok) throw new ApiError(`附件下载失败（HTTP ${response.status}）`, 'CHAT_ATTACHMENT_DOWNLOAD_FAILED', response.status)
+  const blob = await response.blob()
+  signal.throwIfAborted()
+  assertCurrentSession(started)
+  return blob
+}
+
+export async function downloadChatAttachment(
+  sessionId: string, attachment: ChatAttachment, signal: AbortSignal,
+): Promise<void> {
+  const blob = await readChatAttachment(sessionId, attachment, signal)
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = attachment.filename
+  try {
+    document.body.appendChild(link)
+    link.click()
+  } finally {
+    link.remove()
+    URL.revokeObjectURL(url)
+  }
 }
 
 export async function confirmChat(
