@@ -105,7 +105,7 @@ class GenerateCancellationResponse(GenerateProgressResponse):
 
 
 class QuestionUpdateBody(BaseModel):
-    """手动编辑题目，可附带读取时的更新时间以防止覆盖新内容。"""
+    """手动编辑题目。提交完整题面、选项、答案和解析时必须附带更新时间。"""
 
     expected_updated_at: AwareDatetime | None = None
     type: str | None = Field(default=None, pattern="^(single|multiple|judge|blank|compute|essay)$")

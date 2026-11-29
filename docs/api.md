@@ -14,7 +14,7 @@
 
 单 worker 启动恢复将未完成的持久任务及运行中的会话标为 `interrupted`，同一事务将对应仍为 `accepted`/`running` 的台账标为 `unknown`，错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。
 
-对话支持快速出题、创新命题、知识答疑和数据管理四种模式。`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。历史会话未保存模式时返回 `generate`。对话消息携带 request_id 时可按轮次暂停与查询结果；参数化异步出题支持 request_id 幂等受理、按任务取消及执行退出确认；取消中仍占用生成门禁，一键清空的完整语义见[快速出题取消与清空](implementation/快速出题取消与清空.md)。单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。会话详情返回当前 revision，各轮结果保留当时的预览。保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。已保存的题目返回 updated_at。手动编辑可在 PUT /api/questions/{question_id} 中提交读取时的 expected_updated_at。题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`。参见[单题对话修订设计](design/单题对话修订设计.md)。图片与数据操作确认的契约和边界见[四模式对话与主线整合](design/对话四模式与主线整合.md)。
+对话支持快速出题、创新命题、知识答疑和数据管理四种模式。`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。历史会话未保存模式时返回 `generate`。对话消息携带 request_id 时可按轮次暂停与查询结果；参数化异步出题支持 request_id 幂等受理、按任务取消及执行退出确认；取消中仍占用生成门禁，一键清空的完整语义见[快速出题取消与清空](implementation/快速出题取消与清空.md)。单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。会话详情返回当前 revision，各轮结果保留当时的预览。保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的 `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。参见[单题对话修订设计](design/单题对话修订设计.md)。图片与数据操作确认的契约和边界见[四模式对话与主线整合](design/对话四模式与主线整合.md)。
 
 参数化出题完成后，轮询响应的 `review.groups` 按题型和目标难度汇总交付与缺额。旧同步出题默认返回题目数组，设置 `include_review=true` 时返回 `questions` 与 `review`。候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。对话消息和参数化出题可通过 `existing_questions` 提交最多 200 道已展示题目，每项含 `type`、`stem` 和可选的有序 `options`。旧字段 `existing_stems` 继续接受明确排除的题干。参见[出题审核设计](design/出题审核中间件设计.md)。
 

@@ -4370,12 +4370,24 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSavedQuestion"
+                }
               }
             }
           },
           "409": {
             "description": "题目已更新或所属资料暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "完整题卡写入需要原题的更新时间",
             "content": {
               "application/json": {
                 "schema": {
@@ -12412,7 +12424,7 @@
         },
         "type": "object",
         "title": "QuestionUpdateBody",
-        "description": "手动编辑题目，可附带读取时的更新时间以防止覆盖新内容。"
+        "description": "手动编辑题目。提交完整题面、选项、答案和解析时必须附带更新时间。"
       },
       "RagSettingsBody": {
         "properties": {

@@ -187,6 +187,15 @@ def test_revision_uses_latest_draft_and_keeps_each_turn_snapshot(
         },
     )
     assert stale_edit.status_code == 409, stale_edit.text
+
+    legacy_card = client.put(
+        f"/api/questions/{original_question['id']}", headers=teacher,
+        json={
+            **{key: original_question[key] for key in ("stem", "options", "answer", "analysis")},
+            "score": original_question["score"] + 1,
+        },
+    )
+    assert legacy_card.status_code == 428, legacy_card.text
     assert _saved_question(client, teacher, original_question) == saved_question
     reloaded = _json(client.get(session, headers=teacher))
     assert reloaded["revision"] == saved

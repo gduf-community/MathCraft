@@ -9,7 +9,7 @@ from app.deps import get_current_user
 from app.errors import AppError
 from app.models import Bank, Document, Favorite, Question, User
 from app.models.base import as_utc
-from app.schemas.api import BatchDeleteBody, QuestionUpdateBody
+from app.schemas.api import BatchDeleteBody, ChatSavedQuestion, QuestionUpdateBody
 from app.schemas.auth import ErrorResponse
 from app.services.generation import question_to_api
 from app.services.rag_settings import assert_mutations_allowed
@@ -102,7 +102,11 @@ def list_questions(
 
 @router.put(
     "/{question_id}",
-    responses={409: {"model": ErrorResponse, "description": "题目已更新或所属资料暂不可用"}},
+    response_model=ChatSavedQuestion,
+    responses={
+        409: {"model": ErrorResponse, "description": "题目已更新或所属资料暂不可用"},
+        428: {"model": ErrorResponse, "description": "完整题卡写入需要原题的更新时间"},
+    },
 )
 def update_question(
     question_id: str,
@@ -114,6 +118,11 @@ def update_question(
     assert_mutations_allowed(db)
     q = _get_owned_question(question_id, user, db)
     expected = body.expected_updated_at
+    replaces_content = all(
+        value is not None for value in (body.stem, body.options, body.answer, body.analysis)
+    )
+    if replaces_content and expected is None:
+        raise AppError("QUESTION_UPDATE_VERSION_REQUIRED", "请刷新题卡后再保存", 428)
     if expected is not None and expected != as_utc(q.updated_at):
         raise AppError("QUESTION_UPDATE_CONFLICT", "题目已更新，请刷新后重试", 409)
     if body.type is not None:
