@@ -19,6 +19,56 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   }
   const target = {id:'history-A', title:'历史 A', bankId:'bank-A', docId:'doc-bank-A'}
 
+  await providerCase('revision keeps the generation batch, restores accepted previews, and updates only the original on save', async page => {
+    await seed(page)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      const app = window.mergeApp
+      const id = app.questions[0].id
+      const question = {id, type:'single', difficulty:'基础', score:3, stem:'合成题',
+        options:[{label:'A', text:'$x$'}], answer:'A', analysis:'原解析'}
+      const original = {version:0, has_draft:false, question}
+      const draft = {version:1, has_draft:true, question:{...question, analysis:'已审核解析 $x=1$'}}
+      h.backend.createQuestionRevisionSession = () => ({
+        session_id:'revision-A', bank_id:'bank-A', document_id:'doc-bank-A', welcome:'请输入修题要求',
+      })
+      h.backend.getChatSession = () => ({mode:'generate', messages:[], revision:original})
+      h.backend.sendChatMessage = () => h.chatReply({revision:draft, questions:[{id:'unexpected-batch-question'}]})
+      window.mergeApp.setActiveTab('preview')
+      await app.openQuestionRevision(id)
+      h.revisionDraft = draft
+      h.backend.resolveQuestionRevision = () => ({...draft, version:2, has_draft:false})
+    })
+    const preview = page.getByRole('region', {name:'当前修题预览'})
+    await preview.getByText('题库原题 · 第 0 版').waitFor()
+    await page.getByRole('textbox', {name:'修题要求'}).fill('补全解析')
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    await preview.getByText('待保存草稿 · 第 1 版').waitFor()
+    assert.deepEqual(await page.evaluate(() => {
+      const call = window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').at(-1)
+      return {version:call.args[8], questionContext:call.args[2], questions:window.mergeApp.questions.map(q => q.id),
+        selection:window.mergeApp.selectedIds}
+    }), {version:0, questionContext:[], questions:['preview-result'], selection:['preview-result']})
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({mode:'generate', revision:h.revisionDraft, messages:[
+        {id:'past-reply', role:'assistant', text:'已修改', revision:h.revisionDraft},
+      ]})
+      await window.mergeApp.openSession({id:'revision-A', bankId:'bank-A', docId:'doc-bank-A'})
+    })
+    await page.getByText('查看第 1 版修题结果').click()
+    await preview.getByText('已审核解析', {exact:false}).waitFor()
+    await page.locator('details[open]').getByText('已审核解析', {exact:false}).waitFor()
+    await preview.getByRole('button', {name:'保存到原题'}).click()
+    assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'resolveQuestionRevision').length), 0)
+    await page.getByRole('button', {name:'确认保存到原题'}).click()
+    await preview.getByText('题库原题 · 第 2 版').waitFor()
+    assert.deepEqual(await page.evaluate(() => ({
+      current:window.mergeApp.questions.map(q => [q.id, q.analysis]),
+      saved:window.mergeHarness.calls.find(call => call.name === 'resolveQuestionRevision').args.slice(0, 3),
+    })), {current:[['preview-result', '已审核解析 $x=1$']], saved:['revision-A', 'save', 1]})
+  }, 'revision')
+
   await providerCase('switching histories and document selection restores the corresponding text draft', async page => {
     await prepare(page)
     const textbox = page.getByRole('textbox', {name:'出题消息'})

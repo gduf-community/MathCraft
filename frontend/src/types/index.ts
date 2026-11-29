@@ -152,12 +152,19 @@ export interface AssembleRecord {
   answered?: boolean
 }
 
+export interface QuestionRevision {
+  version: number
+  hasDraft: boolean
+  question: Question
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
   /** 随消息发送的图片（data URL），仅在当前会话内存中保留 */
   images?: string[]
+  revision?: QuestionRevision
 }
 
 export type ChatMode = 'generate' | 'creative' | 'qa' | 'data'

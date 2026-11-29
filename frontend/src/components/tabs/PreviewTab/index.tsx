@@ -21,6 +21,8 @@ export default function PreviewTab() {
     diffFilter,
     setDiffFilter,
     deleteSelected,
+    role,
+    openQuestionRevision,
   } = useApp()
   const [assembling, setAssembling] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -134,7 +136,7 @@ export default function PreviewTab() {
       {/* 题目列表：滚轮滚动 */}
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 pb-8 pt-4">
         {filtered.map((q, idx) => (
-          <QuestionCard key={q.id} q={q} index={idx + 1} />
+          <QuestionCard key={q.id} q={q} index={idx + 1} onRevise={role === 'teacher' ? openQuestionRevision : undefined} />
         ))}
         {!filtered.length && <div className="py-16 text-center text-sm text-ink-3">当前筛选条件下没有题目</div>}
       </div>

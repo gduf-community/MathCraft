@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Pencil, Save, Star, Trash2, X } from 'lucide-react'
+import { Pencil, Save, Sparkles, Star, Trash2, X } from 'lucide-react'
 import { useApp } from '../../../store/AppContext'
 import { TYPE_LABELS } from '../../../constants'
 import type { Question } from '../../../types'
@@ -23,10 +23,11 @@ interface Props {
   }
   /** 刷题模式：答案与解析锁定 */
   disableAnswer?: boolean
+  onRevise?: (questionId: string) => void
 }
 
 /** 题目卡片：题号/收藏、题干选项、答案解析折叠区、右侧分值与操作 */
-export default function QuestionCard({ q, index, snapshot, disableAnswer = false }: Props) {
+export default function QuestionCard({ q, index, snapshot, disableAnswer = false, onRevise }: Props) {
   const app = useApp()
   const { selectedIds, toggleSelect, updateQuestion, deleteQuestion, toggleStar } = snapshot ?? app
   const [editing, setEditing] = useState(false)
@@ -230,6 +231,15 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
                 >
                   <Pencil size={13} /> 编辑
                 </button>
+                {onRevise && (
+                  <button
+                    type="button"
+                    onClick={() => onRevise(q.id)}
+                    className="flex min-h-8 items-center gap-1 rounded-full border border-primary/40 bg-primary-weak px-3.5 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-primary-light"
+                  >
+                    <Sparkles size={13} aria-hidden="true" /> AI 修题
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={snapshot?.deleteDisabled}

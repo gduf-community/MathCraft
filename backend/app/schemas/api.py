@@ -141,6 +141,27 @@ class ChatSessionCreateBody(BaseModel):
     document_id: str = Field(min_length=1)
 
 
+class ChatQuestionRevisionCreateBody(BaseModel):
+    """以题目 ID 创建单题修订会话。"""
+
+    question_id: str = Field(min_length=1, max_length=40)
+
+
+class ChatQuestionRevisionVersionBody(BaseModel):
+    """保存和放弃都须匹配当前预览版本。"""
+
+    version: int = Field(ge=0)
+
+
+class ChatQuestionRevisionSessionResponse(BaseModel):
+    """新建修订会话及其原题来源。"""
+
+    session_id: str
+    bank_id: str
+    document_id: str
+    welcome: str
+
+
 class ChatSessionSummaryResponse(BaseModel):
     """侧栏历史会话的展示字段。"""
 
@@ -170,6 +191,7 @@ class ChatHistoryMessageResponse(BaseModel):
     text: str
     batch_id: str | None
     created_at: datetime
+    revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ChatSessionDetailResponse(BaseModel):
@@ -180,10 +202,12 @@ class ChatSessionDetailResponse(BaseModel):
     document_id: str
     mode: Literal["generate", "creative", "qa", "data"]
     messages: list[ChatHistoryMessageResponse]
+    revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ChatMessageBody(BaseModel):
     request_id: UUID | None = None
+    revision_version: int | None = Field(default=None, ge=0)
     message: str = Field(
         max_length=2048, description="消息文本；仅发送图片时可为空，文本与图片不可同时为空",
     )
@@ -266,6 +290,14 @@ class ChatSavedQuestion(BaseModel):
     created_at: datetime
 
 
+class ChatQuestionRevision(BaseModel):
+    """已发布的完整单题预览及会话内版本。"""
+
+    version: int
+    has_draft: bool
+    question: ChatSavedQuestion
+
+
 class ChatMessageResponse(BaseModel):
     """消息接口与状态查询共用的已发布回复。"""
 
@@ -279,6 +311,7 @@ class ChatMessageResponse(BaseModel):
     mode_changed: bool
     suggested_template: Literal["generate", "creative", "qa", "data", "none"] | None
     confirm: ChatOperationPreview | None
+    revision: ChatQuestionRevision | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ChatRequestResponse(BaseModel):

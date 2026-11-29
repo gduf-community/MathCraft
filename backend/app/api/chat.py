@@ -9,20 +9,22 @@ from sqlalchemy import case, or_, select, update
 from sqlalchemy.orm import Query, Session
 
 from app.db import SessionLocal, get_db
-from app.deps import get_current_user, resolve_bank_access
+from app.deps import get_current_user, require_teacher, resolve_bank_access
 from app.errors import AppError
 from app.models import Bank, ChatMessage, ChatRequest, ChatSession, Document, Favorite, OpsRun, User
 from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import (
-    ChatConfirmBody, ChatMessageBody, ChatMessageResponse, ChatRequestResponse,
+    ChatConfirmBody, ChatMessageBody, ChatMessageResponse, ChatQuestionRevision,
+    ChatQuestionRevisionCreateBody, ChatQuestionRevisionSessionResponse,
+    ChatQuestionRevisionVersionBody, ChatRequestResponse,
     ChatSavedQuestion, ChatSessionCreateBody, ChatSessionDetailResponse, ChatSessionListResponse,
     GenerationReviewGroup,
 )
 from app.schemas.auth import ErrorResponse
-from app.schemas.question import GenerateParams, Question
-from app.services import auth, cache, generation, question_review, rag_settings
+from app.schemas.question import GenerateParams, OptionItem, Question
+from app.services import auth, cache, chat_question_revision, generation, question_review, rag_settings
 from app.services.generation import persist_batch
 from app.services.question_dedup import QuestionDeduper
 from app.services.generation_cancellation import run_checked
@@ -32,7 +34,7 @@ from app.services.generation_lifecycle import (
 from app.services.model_settings import get_effective_deepseek_key
 from app.services.ops_runs import RunConflictError
 from app.services.phoenix_tracing import current_run_id, record_question_delivery, trace_run
-from app.services.rag import chat_flow, question_gen
+from app.services.rag import chat_flow, question_gen, question_revision
 from app.services.rag.chat_flow import ChatCanceled, build_result_reply
 from app.services.rag.data_agent import execute_confirmed
 from app.services.rag.intent import detect_intent
@@ -73,7 +75,8 @@ def list_sessions(
     items = []
     for session in rows:
         try:
-            generation.validate_resources(db, user.id, session.bank_id, session.document_id)
+            if chat_question_revision.read_state(db, session, user) is None:
+                generation.validate_resources(db, user.id, session.bank_id, session.document_id)
         except AppError as exc:
             if exc.status_code in (403, 404, 409) or exc.code == "DOCUMENT_NOT_READY":
                 continue
@@ -143,7 +146,7 @@ def _write_progress(session_id: str, run_id: str, percent: int, stage: str) -> N
 
 def _begin_run(
     db: Session, session_id: str, user_id: str, *, auth_version: int | None = None,
-    request_id: str | None = None,
+    request_id: str | None = None, revision_version: int | None = None,
 ) -> ChatSession | ChatRequest:
     """短事务串行化开始/取消/最终提交；提交后才允许执行模型。"""
     if auth_version is None:
@@ -168,6 +171,9 @@ def _begin_run(
     if s.run_status == "running" or unfinished is not None:
         db.rollback()
         raise AppError("CHAT_BUSY", "本对话已有进行中的请求，请等待完成或暂停后重试", 409)
+    if s.question_revision_json is not None:
+        revision = chat_question_revision.RevisionState.model_validate_json(s.question_revision_json)
+        chat_question_revision.require_version(revision, revision_version)
     if request_id is None:
         generation.validate_resources(db, user_id, s.bank_id, s.document_id)
     trace_id = current_run_id()
@@ -315,7 +321,8 @@ def _request_response(
         if request.result_json is not None else None
     )
     if result is not None:
-        resolve_bank_access(db, user, s.bank_id)
+        if chat_question_revision.read_state(db, s, user) is None:
+            resolve_bank_access(db, user, s.bank_id)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
     return ChatRequestResponse(
@@ -355,6 +362,35 @@ def create_session(
             "welcome": WELCOME}
 
 
+@router.post(
+    "/sessions/question-revision", status_code=201,
+    response_model=ChatQuestionRevisionSessionResponse,
+)
+def create_question_revision_session(
+    body: ChatQuestionRevisionCreateBody,
+    user: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+) -> ChatQuestionRevisionSessionResponse:
+    """从有权编辑的原题创建独立的修订会话。"""
+    user_id, auth_version = user.id, user.auth_version
+    db.rollback()
+    auth.assert_version(db, user_id, auth_version)
+    target = chat_question_revision.resolve_target(db, user, body.question_id)
+    state = chat_question_revision.snapshot_original(db, target, 0)
+    session = ChatSession(
+        id=new_id("chat"), user_id=user_id, bank_id=target.bank_id,
+        document_id=target.document_id, slot_state_json="{}",
+        question_revision_json=state.model_dump_json(), last_message_at=utcnow(),
+    )
+    db.add(session)
+    response = ChatQuestionRevisionSessionResponse(
+        session_id=session.id, bank_id=session.bank_id, document_id=session.document_id,
+        welcome="告诉我你想怎样修改这道题。",
+    )
+    db.commit()
+    return response
+
+
 @router.get("/sessions/{session_id}", response_model=ChatSessionDetailResponse)
 def get_session(
     session_id: str,
@@ -362,16 +398,22 @@ def get_session(
     db: Session = Depends(get_db),
 ):
     s = _get_session(session_id, user, db)
-    resolve_bank_access(db, user, s.bank_id)
+    revision = chat_question_revision.read_state(db, s, user)
+    if revision is None:
+        resolve_bank_access(db, user, s.bank_id)
     messages = db.query(ChatMessage).filter(ChatMessage.session_id == s.id).order_by(
         ChatMessage.created_at,
     ).all()
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": _normalize_stored_mode(s.mode),
+        "revision": revision.preview if revision is not None else None,
         "messages": [
             {"id": m.id, "role": m.role, "text": m.content, "batch_id": m.batch_id,
-             "created_at": m.created_at} for m in messages
+             "created_at": m.created_at,
+             "revision": ChatQuestionRevision.model_validate_json(m.question_revision_json)
+             if m.question_revision_json is not None else None}
+            for m in messages
         ],
     }
 
@@ -390,10 +432,16 @@ def send_message(
     user_id, auth_version = user.id, user.auth_version
     s = _get_session(session_id, user, db)
     request_id = str(body.request_id) if body.request_id is not None else None
+    revision = chat_question_revision.read_state(db, s, user)
     if request_id is not None:
         previous = db.get(ChatRequest, (session_id, request_id))
         if previous is not None:
             return _replay_request(db, s, user, previous)
+    if revision is not None:
+        if request_id is None or body.revision_version is None or body.switch_only or not body.message.strip():
+            raise AppError("CHAT_REVISION_INVALID", "请提交修改指令、请求标识和草稿版本", 422)
+    elif body.revision_version is not None:
+        raise AppError("CHAT_REVISION_INVALID", "此会话未绑定待修改的题目", 422)
     run_id = None
     try:
         with conversation_turn(session_id):
@@ -401,6 +449,7 @@ def send_message(
             interrupted_stage = s.run_stage if s.run_status == "interrupted" else ""
             claim = _begin_run(
                 db, session_id, user_id, auth_version=auth_version, request_id=request_id,
+                revision_version=body.revision_version,
             )
             if isinstance(claim, ChatRequest):
                 return _replay_request(db, s, user, claim)
@@ -466,6 +515,9 @@ def _run_message(
         pending_images=json.loads(s.pending_images_json or "[]"),
         auth_version=user.auth_version,
     )
+    if s.question_revision_json is not None:
+        return _run_question_revision(db, user, s, body, state, api_key, run_id)
+
     has_mode = s.mode in MODES
     pending_message = state.pending_message if body.switch_only else None
     if not body.switch_only:
@@ -673,12 +725,51 @@ def _run_message(
     return response
 
 
+def _run_question_revision(
+    db: Session, user: User, session: ChatSession, body: ChatMessageBody,
+    turn: _TurnState, api_key: str, run_id: str,
+) -> ChatMessageResponse:
+    revision = chat_question_revision.read_state(db, session, user)
+    assert revision is not None
+    chat_question_revision.require_version(revision, body.revision_version)
+    session_id, user_id = session.id, user.id
+    bank_id, document_id = session.bank_id, session.document_id
+    previous = revision.preview.question
+    base = Question(
+        id=previous.id, type=previous.type, score=previous.score, difficulty=previous.difficulty,
+        stem=previous.stem, options=[OptionItem.model_validate(item) for item in previous.options],
+        answer=previous.answer, analysis=previous.analysis, knowledgePoint=previous.knowledge_point,
+    )
+    db.rollback()
+
+    def check_canceled() -> None:
+        if _is_canceled(session_id, run_id):
+            raise ChatCanceled
+
+    _write_progress(session_id, run_id, 20, "正在修改并验收题目")
+    candidate, reason = question_revision.revise_question(
+        db, base=base, instruction=body.message, user_id=user_id, bank_id=bank_id,
+        document_id=document_id, api_key=api_key, cancel_check=check_canceled, images=body.images,
+    )
+    check_canceled()
+    result = {
+        "reply": "修改通过审核，可以继续修改或保存到原题。" if candidate is not None
+        else f"本轮修改未通过审核（{reason}），已保留上一份预览。",
+        "slot_state": turn.slots, "questions": [], "done": True,
+    }
+    return _commit_turn(
+        db, session_id, user_id, bank_id, document_id, run_id, body, turn, result,
+        revision_candidate=candidate,
+    )
+
+
 def _commit_turn(
     db: Session, session_id: str, user_id: str, bank_id: str, document_id: str,
     run_id: str, body: ChatMessageBody, state: _TurnState, result: dict, *,
     params: GenerateParams | None = None, hyde_text: str | None = None,
     questions: list[Question] | None = None, run: GenerationRun | None = None,
     failure_code: RunErrorCode | None = None,
+    revision_candidate: Question | None = None,
 ) -> ChatMessageResponse:
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
     db.rollback()
@@ -693,6 +784,17 @@ def _commit_turn(
     if s is None or s.bank_id != bank_id or s.document_id != document_id:
         raise ChatCanceled
     generation.validate_resources(db, user_id, bank_id, document_id)
+    preview = None
+    if body.revision_version is not None:
+        user = db.get(User, user_id)
+        assert user is not None
+        revision = chat_question_revision.read_state(db, s, user)
+        assert revision is not None
+        chat_question_revision.require_version(revision, body.revision_version)
+        if revision_candidate is not None:
+            revision = chat_question_revision.advance(revision, revision_candidate)
+            s.question_revision_json = revision.model_dump_json()
+            preview = revision.preview
     batch_id = None
     if questions and params is not None:
         batch_id = persist_batch(
@@ -701,7 +803,8 @@ def _commit_turn(
         ).id
     db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user", content=body.message))
     db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="assistant",
-                       content=result["reply"], batch_id=batch_id))
+                       content=result["reply"], batch_id=batch_id,
+                       question_revision_json=preview.model_dump_json() if preview else None))
     s.slot_state_json = json.dumps(result["slot_state"], ensure_ascii=False)
     s.mode = state.mode
     s.pending_message = state.pending_message
@@ -714,6 +817,7 @@ def _commit_turn(
         "kind": result.get("kind", "reply"), "mode": state.mode,
         "mode_changed": result.get("mode_changed", False),
         "suggested_template": result.get("suggested_template"), "confirm": result.get("confirm"),
+        "revision": preview,
     })
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
@@ -749,6 +853,54 @@ def _commit_turn(
     if run is not None and run.run_id is not None:
         run.committed()
     return response
+
+
+def _finish_question_revision(
+    db: Session, session_id: str, user: User, version: int, *, save: bool,
+) -> ChatQuestionRevision:
+    user_id, auth_version = user.id, user.auth_version
+    db.rollback()
+    auth.assert_version(db, user_id, auth_version)
+    rag_settings.assert_mutations_allowed(db)
+    db.execute(update(ChatSession).where(
+        ChatSession.id == session_id, ChatSession.user_id == user_id,
+    ).values(run_status=ChatSession.run_status))
+    session = _get_session(session_id, user, db)
+    if session.question_revision_json is None:
+        raise AppError("CHAT_REVISION_NOT_FOUND", "此会话未绑定待修改的题目", 404)
+    unfinished = db.scalar(select(ChatRequest.request_id).where(
+        ChatRequest.session_id == session_id, ChatRequest.execution_finished_at.is_(None),
+    ).limit(1))
+    if session.run_status == "running" or unfinished is not None:
+        raise AppError("CHAT_BUSY", "请等待当前修改完成或暂停", 409)
+    state = chat_question_revision.RevisionState.model_validate_json(session.question_revision_json)
+    target = chat_question_revision.resolve_target(db, user, state.preview.question.id, session)
+    chat_question_revision.require_version(state, version)
+    if save:
+        chat_question_revision.save_original(state, target)
+        db.flush()
+    state = chat_question_revision.snapshot_original(db, target, version + 1)
+    session.question_revision_json = state.model_dump_json()
+    db.commit()
+    return state.preview
+
+
+@router.post("/sessions/{session_id}/question-revision/save", response_model=ChatQuestionRevision)
+def save_question_revision(
+    session_id: str, body: ChatQuestionRevisionVersionBody,
+    user: User = Depends(require_teacher), db: Session = Depends(get_db),
+) -> ChatQuestionRevision:
+    """将教师确认的有效草稿写回原题。"""
+    return _finish_question_revision(db, session_id, user, body.version, save=True)
+
+
+@router.post("/sessions/{session_id}/question-revision/discard", response_model=ChatQuestionRevision)
+def discard_question_revision(
+    session_id: str, body: ChatQuestionRevisionVersionBody,
+    user: User = Depends(require_teacher), db: Session = Depends(get_db),
+) -> ChatQuestionRevision:
+    """放弃未保存的草稿，并重新读取当前原题。"""
+    return _finish_question_revision(db, session_id, user, body.version, save=False)
 
 
 @router.post("/sessions/{session_id}/confirm")

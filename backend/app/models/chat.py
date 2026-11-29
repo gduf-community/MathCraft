@@ -20,6 +20,7 @@ class ChatSession(Base, TimestampMixin):
     mode: Mapped[str | None] = mapped_column(String(16))
     pending_message: Mapped[str | None] = mapped_column(Text)
     pending_images_json: Mapped[str | None] = mapped_column(Text)
+    question_revision_json: Mapped[str | None] = mapped_column(Text)
     run_id: Mapped[str | None] = mapped_column(String(40))
     canceled_run_id: Mapped[str | None] = mapped_column(String(40))
     run_status: Mapped[str] = mapped_column(
@@ -45,6 +46,7 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(8), nullable=False)      # user / assistant
     content: Mapped[str] = mapped_column(Text, nullable=False)
     batch_id: Mapped[Optional[str]] = mapped_column(String(40))
+    question_revision_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

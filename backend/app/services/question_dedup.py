@@ -156,21 +156,20 @@ class _Reference:
     source: MatchSource
 
 
-def _load_corpus(db: Session, user_id: str, bank_id: str) -> list[QuestionIdentity]:
+def _load_corpus(
+    db: Session, user_id: str, bank_id: str, exclude_question_id: str | None = None,
+) -> list[QuestionIdentity]:
     limit = max(1, settings.review_corpus_limit)
     question_fields = (
         QuestionRow.id, QuestionRow.type, QuestionRow.stem, QuestionRow.options_json,
         QuestionRow.answer,
     )
-    favorites = (
+    favorite_query = (
         select(*question_fields)
         .join(Favorite, Favorite.question_id == QuestionRow.id)
         .where(Favorite.user_id == user_id)
-        .order_by(Favorite.created_at.desc(), Favorite.id)
-        .limit(limit)
-        .subquery()
     )
-    papers = (
+    paper_query = (
         select(
             PaperQuestion.id, PaperQuestion.type, PaperQuestion.stem, PaperQuestion.options_json,
             PaperQuestion.answer,
@@ -179,16 +178,20 @@ def _load_corpus(db: Session, user_id: str, bank_id: str) -> list[QuestionIdenti
         .where(
             Paper.owner_id == user_id, Paper.deleted.is_(False), PaperQuestion.removed.is_(False),
         )
-        .order_by(Paper.created_at.desc(), PaperQuestion.id)
-        .limit(limit)
-        .subquery()
     )
+    history_query = select(*question_fields).where(
+        QuestionRow.created_by == user_id, QuestionRow.bank_id == bank_id,
+    )
+    if exclude_question_id:
+        favorite_query = favorite_query.where(QuestionRow.id != exclude_question_id)
+        history_query = history_query.where(QuestionRow.id != exclude_question_id)
+        paper_query = paper_query.where(
+            PaperQuestion.source_question_id.is_distinct_from(exclude_question_id),
+        )
+    favorites = favorite_query.order_by(Favorite.created_at.desc(), Favorite.id).limit(limit).subquery()
+    papers = paper_query.order_by(Paper.created_at.desc(), PaperQuestion.id).limit(limit).subquery()
     history = (
-        select(*question_fields)
-        .where(QuestionRow.created_by == user_id, QuestionRow.bank_id == bank_id)
-        .order_by(QuestionRow.created_at.desc(), QuestionRow.id)
-        .limit(limit)
-        .subquery()
+        history_query.order_by(QuestionRow.created_at.desc(), QuestionRow.id).limit(limit).subquery()
     )
     statement = union_all(select(favorites), select(papers), select(history))
     corpus = []
@@ -235,6 +238,7 @@ class QuestionDeduper:
         api_key: str | None = None,
         cancel_check: Callable[[], None] | None = None,
         *,
+        exclude_question_id: str | None = None,
         embedding: Callable[[list[str]], list[list[float]]] | None = None,
         llm_verdict: Callable[[list[dict[str, str]]], object] | None = None,
         similarity_threshold: float | None = None,
@@ -244,6 +248,7 @@ class QuestionDeduper:
         self._bank_id = bank_id
         self._api_key = api_key
         self._cancel_check = cancel_check
+        self._exclude_question_id = exclude_question_id
         self._embedding = embedding if embedding is not None else embeddings.embed_texts
         self._llm_verdict = llm_verdict if llm_verdict is not None else self._request_verdict
         self._threshold = (
@@ -271,6 +276,7 @@ class QuestionDeduper:
         with db.begin():
             corpus = run_checked(
                 self._cancel_check, _load_corpus, db, self._user_id, self._bank_id,
+                self._exclude_question_id,
             )
         for question in corpus:
             self._index(question, "corpus")

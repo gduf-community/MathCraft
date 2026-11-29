@@ -21,7 +21,8 @@ def test_main_and_ops_revisions_form_one_unambiguous_history() -> None:
             "error", message=r"Revision .* is present more than once", category=UserWarning,
         )
         scripts = ScriptDirectory(str(versions))
-        assert scripts.get_heads() == ["s4f5a6b78901"]
+        assert scripts.get_heads() == ["u6b7c8d90123"]
+        assert scripts.get_revision("u6b7c8d90123").down_revision == "s4f5a6b78901"
         assert scripts.get_revision("s4f5a6b78901").down_revision == (
             "q2d3e4f56789", "r3e4f5a67890",
         )
@@ -83,7 +84,7 @@ class AcidMigrationTests(AuthCommandCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM generation_runs").fetchone(), (0,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("s4f5a6b78901",)])
+                             [("u6b7c8d90123",)])
 
     def test_legacy_ops_revision_requires_reconciliation_before_upgrade(self) -> None:
         """旧 V2 同号数据库不会被新版本图自动识别，也不能覆盖旧台账。"""
@@ -103,6 +104,7 @@ class AcidMigrationTests(AuthCommandCase):
             "q2d3e4f56789_chat_requests.py",
             "r3e4f5a67890_user_deepseek_base_url.py",
             "s4f5a6b78901_merge_chat_and_personal_llm.py",
+            "u6b7c8d90123_chat_question_revision.py",
         ):
             (versions / filename).unlink()
         ops = versions / "n9a0b1c23456_add_ops_runs.py"
@@ -164,7 +166,7 @@ class AcidMigrationTests(AuthCommandCase):
             self.assertEqual(db.execute("SELECT * FROM generation_runs").fetchall(), before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("s4f5a6b78901",)])
+                             [("u6b7c8d90123",)])
 
     def test_upgrade_preserves_answers_and_backfills_snapshot(self) -> None:
         with closing(sqlite3.connect(self.database)) as db:
@@ -213,4 +215,4 @@ class AcidMigrationTests(AuthCommandCase):
         with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("SELECT * FROM attempt_answers").fetchall(), before)
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("s4f5a6b78901",)])
+                             [("u6b7c8d90123",)])

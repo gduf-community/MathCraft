@@ -44,6 +44,7 @@ const bundle = await build({
     import BankViewModal from './src/components/tabs/BankTab/BankViewModal';
     import TopBar from './src/components/layout/TopBar';
     import ChatInput from './src/components/tabs/GenerateTab/ChatInput';
+    import GenerateTab from './src/components/tabs/GenerateTab';
     import TabBar from './src/components/layout/TabBar';
     import HistorySidebar from './src/components/layout/HistorySidebar';
     import ConfirmDialog from './src/components/ui/ConfirmDialog';
@@ -82,7 +83,7 @@ const bundle = await build({
         {h.mode === 'edit' && <BankEditModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'view' && <BankViewModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'records' && <RecordsTab/>}
-        <ChatInput/>
+        {h.mode === 'revision' ? <GenerateTab/> : <ChatInput/>}
         <output data-testid="kbs">{JSON.stringify(app.kbs)}</output>
         <output data-testid="selection">{JSON.stringify({bank:app.selectedKbId, document:app.selectedDocId})}</output>
         <output data-testid="docs">{JSON.stringify(app.docs)}</output>
@@ -179,6 +180,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       mapDocument: doc => ({id:doc.id, kbId:doc.bank_id, name:doc.name,
         status:doc.status, stage:doc.stage, progress:doc.progress, api:doc}),
       mapQuestion: question => question, formatFileSize: bytes => bytes + ' B',
+      mapQuestionRevision: revision => ({version:revision.version, hasDraft:revision.has_draft, question:revision.question}),
       fetchDocumentText: () => { if (h.previewError) throw new Error(h.previewError); return h.preview },
       downloadDocument: () => {}, openPdfDocument: () => {}, viewDocument: () => {},
       createBankWithDocument: () => ({bank:h.apiBank, document:{name:'synthetic.txt', eta_minutes:1}}),

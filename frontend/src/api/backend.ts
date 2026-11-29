@@ -12,6 +12,7 @@ import type {
   OptionItem,
   PaperModule,
   Question,
+  QuestionRevision,
   QuestionType,
   StudySpace,
   TeacherProfile,
@@ -1091,11 +1092,29 @@ export interface ApiChatMessage {
   text: string
   batch_id?: string | null
   created_at?: string
+  revision?: ApiQuestionRevision
 }
 
 export interface BackendChatDetail {
+  bank_id?: string
+  document_id?: string
   mode: ChatMode
   messages: ApiChatMessage[]
+  revision?: ApiQuestionRevision
+}
+
+export interface ApiQuestionRevision {
+  version: number
+  has_draft: boolean
+  question: ApiQuestion
+}
+
+export function mapQuestionRevision(revision: ApiQuestionRevision): QuestionRevision {
+  return {
+    version: revision.version,
+    hasDraft: revision.has_draft,
+    question: mapQuestion(revision.question),
+  }
 }
 
 export async function getChatSession(sessionId: string, signal?: AbortSignal): Promise<BackendChatDetail> {
@@ -1110,7 +1129,31 @@ export async function createChatSession(bankId: string, documentId: string, sign
   })
 }
 
-export type ChatMessageResult = Omit<ChatReply, 'questions'> & { questions: ApiQuestion[] }
+export async function createQuestionRevisionSession(questionId: string, signal?: AbortSignal): Promise<ChatSession> {
+  return request('/api/chat/sessions/question-revision', {
+    method: 'POST',
+    body: JSON.stringify({ question_id: questionId }),
+    signal,
+  })
+}
+
+export async function resolveQuestionRevision(
+  sessionId: string,
+  action: 'save' | 'discard',
+  version: number,
+  signal?: AbortSignal,
+): Promise<ApiQuestionRevision> {
+  return request(`/api/chat/sessions/${sessionId}/question-revision/${action}`, {
+    method: 'POST',
+    body: JSON.stringify({ version }),
+    signal,
+  })
+}
+
+export type ChatMessageResult = Omit<ChatReply, 'questions'> & {
+  questions: ApiQuestion[]
+  revision?: ApiQuestionRevision
+}
 
 export interface ChatTurnStatus {
   status: 'running' | 'canceled' | 'done' | 'failed' | 'interrupted'
@@ -1130,18 +1173,21 @@ export async function sendChatMessage(
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
+  revisionVersion?: number,
 ): Promise<ChatMessageResult> {
   return request(`/api/chat/sessions/${sessionId}/messages`, {
     method: 'POST',
     body: JSON.stringify({
       message,
-      existing_questions: existingQuestions.slice(-200).map(({ type, stem, options }) => ({
-        type, stem, options,
-      })),
-      mode,
-      switch_only: switchOnly,
       request_id: requestId,
-      ...(images.length ? { images } : {}),
+      ...(revisionVersion === undefined ? {
+        existing_questions: existingQuestions.slice(-200).map(({ type, stem, options }) => ({
+          type, stem, options,
+        })),
+        mode,
+        switch_only: switchOnly,
+        ...(images.length ? { images } : {}),
+      } : { revision_version: revisionVersion }),
     }),
     signal,
   })

@@ -20,6 +20,8 @@ export default function FavoritesTab() {
     deleteQuestion,
     updateQuestion,
     showToast,
+    role,
+    openQuestionRevision,
   } = useApp()
   const [activeGroupId, setActiveGroupId] = useState('default')
   // 默认分组 id 由后端返回，首次加载后自动对齐
@@ -261,6 +263,7 @@ export default function FavoritesTab() {
                 key={q.id}
                 q={q}
                 index={idx + 1}
+                onRevise={role === 'teacher' ? openQuestionRevision : undefined}
                 snapshot={snapshotCtx(checked, setChecked, toggleStar, deleteQuestion, updateQuestion, showToast)}
               />
             ))}

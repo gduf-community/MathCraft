@@ -16,8 +16,10 @@ export default function TabBar() {
     role, activeTab, setActiveTab, startNewChat, clearQuestions, botThinking, chatPauseStatus, sessionLoading,
     confirmBusy, pendingConfirm, generating, generationClearing, questionsClearing,
     generationRecoveryError, generationSummary, resetGenerationRecovery, retryGenerationCleanup,
+    questionRevision, revisionBusy,
   } = useApp()
-  const clearDisabled = botThinking || chatPauseStatus != null || sessionLoading || confirmBusy || pendingConfirm !== null
+  const revising = activeTab === 'generate' && questionRevision !== null
+  const clearDisabled = botThinking || chatPauseStatus != null || sessionLoading || confirmBusy || pendingConfirm !== null || revisionBusy
     || generating || generationClearing || questionsClearing || generationRecoveryError !== null
   const [confirmClear, setConfirmClear] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
@@ -37,18 +39,18 @@ export default function TabBar() {
               }`}
             >
               <Icon size={17} />
-              {label}
+              {key === 'generate' && questionRevision ? 'AI 修题' : label}
               {active && <span className="absolute inset-x-1 bottom-0 h-[3px] rounded-t-full bg-primary" />}
             </button>
           )
         })}
-        {generationRecoveryError && (
+        {!revising && generationRecoveryError && (
           <button type="button" onClick={() => setConfirmReset(true)}
             className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-500 hover:bg-red-100">
             重置出题恢复记录
           </button>
         )}
-        {generationClearing && !generationRecoveryError && (
+        {!revising && generationClearing && !generationRecoveryError && (
           <button type="button" onClick={() => setConfirmRecovery(true)}
             className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-500 hover:bg-red-100">
             继续清理历史任务
@@ -57,9 +59,10 @@ export default function TabBar() {
         {activeTab === 'generate' ? (
           <button
             type="button"
+            disabled={revisionBusy || (revising && botThinking)}
             onClick={startNewChat}
             title="开始一次新的对话，当前对话保留在历史记录中"
-            className="ml-auto flex items-center gap-1.5 rounded-lg border border-primary/35 bg-primary-weak px-3 py-1.5 text-xs font-medium text-primary transition-colors hover:border-primary hover:bg-primary hover:text-white"
+            className="ml-auto flex items-center gap-1.5 rounded-lg border border-primary/35 bg-primary-weak px-3 py-1.5 text-xs font-medium text-primary transition-colors hover:border-primary hover:bg-primary hover:text-white disabled:opacity-50"
           >
             <Plus size={13} />
             新建对话
@@ -104,7 +107,7 @@ export default function TabBar() {
           />
         )}
       </div>
-      {role === 'teacher' && generationSummary.length > 0 && (
+      {!revising && role === 'teacher' && generationSummary.length > 0 && (
         <section aria-labelledby="generation-summary-title" className="border-b border-line bg-page px-4 py-3 sm:px-6">
           <h2 id="generation-summary-title" className="text-sm font-semibold text-ink">
             参数化出题结果

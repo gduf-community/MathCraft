@@ -5146,6 +5146,66 @@
         }
       }
     },
+    "/api/chat/sessions/question-revision": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Create Question Revision Session",
+        "description": "从有权编辑的原题创建独立的修订会话。",
+        "operationId": "create_question_revision_session_api_chat_sessions_question_revision_post",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQuestionRevisionCreateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatQuestionRevisionSessionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/chat/sessions/{session_id}": {
       "get": {
         "tags": [
@@ -5315,6 +5375,144 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/question-revision/save": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Save Question Revision",
+        "description": "将教师确认的有效草稿写回原题。",
+        "operationId": "save_question_revision_api_chat_sessions__session_id__question_revision_save_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQuestionRevisionVersionBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatQuestionRevision"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/question-revision/discard": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Discard Question Revision",
+        "description": "放弃未保存的草稿，并重新读取当前原题。",
+        "operationId": "discard_question_revision_api_chat_sessions__session_id__question_revision_discard_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQuestionRevisionVersionBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatQuestionRevision"
                 }
               }
             }
@@ -8839,6 +9037,16 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -8865,6 +9073,18 @@
               }
             ],
             "title": "Request Id"
+          },
+          "revision_version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision Version"
           },
           "message": {
             "type": "string",
@@ -9005,6 +9225,16 @@
                 "type": "null"
               }
             ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9073,6 +9303,89 @@
         ],
         "title": "ChatOperationPreview",
         "description": "已发布的操作确认预览。"
+      },
+      "ChatQuestionRevision": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "has_draft": {
+            "type": "boolean",
+            "title": "Has Draft"
+          },
+          "question": {
+            "$ref": "#/components/schemas/ChatSavedQuestion"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "has_draft",
+          "question"
+        ],
+        "title": "ChatQuestionRevision",
+        "description": "已发布的完整单题预览及会话内版本。"
+      },
+      "ChatQuestionRevisionCreateBody": {
+        "properties": {
+          "question_id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Question Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "question_id"
+        ],
+        "title": "ChatQuestionRevisionCreateBody",
+        "description": "以题目 ID 创建单题修订会话。"
+      },
+      "ChatQuestionRevisionSessionResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "bank_id": {
+            "type": "string",
+            "title": "Bank Id"
+          },
+          "document_id": {
+            "type": "string",
+            "title": "Document Id"
+          },
+          "welcome": {
+            "type": "string",
+            "title": "Welcome"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "bank_id",
+          "document_id",
+          "welcome"
+        ],
+        "title": "ChatQuestionRevisionSessionResponse",
+        "description": "新建修订会话及其原题来源。"
+      },
+      "ChatQuestionRevisionVersionBody": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "title": "ChatQuestionRevisionVersionBody",
+        "description": "保存和放弃都须匹配当前预览版本。"
       },
       "ChatRequestResponse": {
         "properties": {
@@ -9290,6 +9603,16 @@
             },
             "type": "array",
             "title": "Messages"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

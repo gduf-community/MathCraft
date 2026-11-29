@@ -69,21 +69,22 @@ export default function ChatInput() {
     selectedDocId, pauseChat, chatPauseStatus, chatImages, removeChatImage,
     mode, setMode, sessionMode, modeVisible, messages, confirmBusy, pendingConfirm,
     sessionLoading, questionsClearing, generating, generationRecoveryError,
-    modelSettings,
+    modelSettings, questionRevision, revisionBusy,
   } = useApp()
+  const revising = questionRevision !== null
   // 未配置 DeepSeek API Key 时禁止发送；配置读取中不拦截
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
-  const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || generating
-    || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null
+  const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
+    || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
   const canSend = (inputDraft.trim().length > 0 || chatImages.length > 0) && !interactionBusy && deepseekReady
 
   const submit = () => {
     if (!deepseekReady) {
-      showToast('请先在「个人中心 → API 配置」保存 DeepSeek API Key，再发送出题请求')
+      showToast('请先在「个人中心 → API 配置」保存 DeepSeek API Key，再发送消息')
       return
     }
     if (!canSend) return
-    if (!selectedDocId) {
+    if (!revising && !selectedDocId) {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
       return
     }
@@ -105,15 +106,15 @@ export default function ChatInput() {
     <div className="shrink-0 px-6 pb-4">
       <div className="relative">
         {/* 高危操作审批弹窗：附着在输入框上方，确认后才执行 */}
-        {pendingConfirm && <ConfirmOverlay />}
+        {!revising && pendingConfirm && <ConfirmOverlay />}
         {/* 分段控制器嵌在输入框左上边缘，底边压住卡片顶边框 */}
-        {modeVisible && !pendingConfirm && (
+        {!revising && !sessionLoading && modeVisible && !pendingConfirm && (
           <div className="absolute bottom-full left-1 z-10 max-w-[calc(100%_-_0.5rem)]">
             <SegmentedControl value={mode} onChange={onModeChange} disabled={interactionBusy} />
           </div>
         )}
         <div className="rounded-xl bg-white p-2.5 shadow-[0_-2px_16px_rgba(30,90,180,0.05)]">
-        {chatImages.length > 0 && (
+        {!revising && chatImages.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {chatImages.map((src, i) => (
               <div key={`${i}-${src.slice(24, 40)}`} className="group relative h-16 w-16 overflow-hidden rounded-lg border border-line">
@@ -140,7 +141,7 @@ export default function ChatInput() {
           </div>
           <textarea
             rows={2}
-            aria-label="出题消息"
+            aria-label={revising ? '修题要求' : '出题消息'}
             maxLength={2000}
             value={inputDraft}
             onChange={(e) => setInputDraft(e.target.value)}
@@ -150,12 +151,13 @@ export default function ChatInput() {
                 submit()
               }
             }}
-            placeholder={chatImages.length > 0 ? '补充对图片的说明，或直接发送…' : '请输入你的问题，或粘贴相关文档内容...'}
+            placeholder={revising ? '输入对当前题目的修改要求…'
+              : chatImages.length > 0 ? '补充对图片的说明，或直接发送…' : '请输入你的问题，或粘贴相关文档内容...'}
             className="absolute inset-0 block h-full w-full resize-none overflow-y-auto bg-transparent px-1 text-sm leading-6 text-ink outline-none [scrollbar-gutter:stable] placeholder:text-ink-3"
           />
         </div>
         <div className="relative mt-0.5 flex flex-wrap items-center gap-2">
-          <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />
+          {!revising && !sessionLoading && <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />}
           {chatPauseStatus === 'failed' && (
             <div className="flex items-center gap-2 text-xs text-ink-2">
               <span role="status">暂停未确认</span>
