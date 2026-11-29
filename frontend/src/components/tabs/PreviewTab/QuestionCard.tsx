@@ -30,6 +30,7 @@ interface Props {
 export default function QuestionCard({ q, index, snapshot, disableAnswer = false, onRevise }: Props) {
   const app = useApp()
   const { selectedIds, toggleSelect, updateQuestion, deleteQuestion, toggleStar } = snapshot ?? app
+  const revisionSyncing = onRevise !== undefined && app.revisionBusy && app.questionRevision?.question.id === q.id
   const [editing, setEditing] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [draft, setDraft] = useState<Question>(q)
@@ -85,6 +86,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
   }
 
   const changeScore = (v: number) => {
+    if (revisionSyncing) return
     if (editing) patchDraft({ score: v })
     else void updateQuestion({ ...q, score: v })
   }
@@ -209,8 +211,9 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
               <>
                 <button
                   type="button"
+                  disabled={revisionSyncing}
                   onClick={() => void saveEdit()}
-                  className="flex items-center gap-1 rounded-full border border-primary bg-primary px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1a5fe6]"
+                  className="flex items-center gap-1 rounded-full border border-primary bg-primary px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1a5fe6] disabled:opacity-50"
                 >
                   <Save size={13} /> 保存
                 </button>
@@ -226,8 +229,9 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
               <>
                 <button
                   type="button"
+                  disabled={revisionSyncing}
                   onClick={startEdit}
-                  className="flex items-center gap-1 rounded-full border border-primary/40 bg-primary-weak px-3.5 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-primary-light"
+                  className="flex items-center gap-1 rounded-full border border-primary/40 bg-primary-weak px-3.5 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-primary-light disabled:opacity-50"
                 >
                   <Pencil size={13} /> 编辑
                 </button>
@@ -243,7 +247,8 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
                 <button
                   type="button"
                   disabled={snapshot?.deleteDisabled}
-                  title={snapshot?.deleteDisabled ? '请先关闭试卷，并等待当前操作完成后再删除' : undefined}
+                  title={snapshot?.deleteDisabled ? '请先关闭试卷，并等待当前操作完成后再删除'
+                    : onRevise ? '永久删除原题，相关修题记录仅供查看' : undefined}
                   onClick={() => void deleteQuestion(q.id)}
                   className="flex items-center gap-1 rounded-full border border-danger/40 bg-white px-3.5 py-1.5 text-xs font-medium text-danger transition-colors hover:bg-[#fef2f2] disabled:cursor-not-allowed disabled:opacity-50"
                 >

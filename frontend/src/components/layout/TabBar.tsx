@@ -16,10 +16,13 @@ export default function TabBar() {
     role, activeTab, setActiveTab, startNewChat, clearQuestions, botThinking, chatPauseStatus, sessionLoading,
     confirmBusy, pendingConfirm, generating, generationClearing, questionsClearing,
     generationRecoveryError, generationSummary, resetGenerationRecovery, retryGenerationCleanup,
-    questionRevision, revisionBusy,
+    questionRevision, revisionBusy, questions,
   } = useApp()
   const revising = activeTab === 'generate' && questionRevision !== null
-  const clearDisabled = botThinking || chatPauseStatus != null || sessionLoading || confirmBusy || pendingConfirm !== null || revisionBusy
+  const includesRevisionOriginal = questionRevision !== null
+    && questions.some(question => question.id === questionRevision.question.id)
+  const clearDisabled = includesRevisionOriginal || botThinking || chatPauseStatus != null || sessionLoading
+    || confirmBusy || pendingConfirm !== null || revisionBusy
     || generating || generationClearing || questionsClearing || generationRecoveryError !== null
   const [confirmClear, setConfirmClear] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
@@ -72,7 +75,7 @@ export default function TabBar() {
             type="button"
             disabled={clearDisabled}
             onClick={() => setConfirmClear(true)}
-            title="清空题目预览中的全部题目，对话记录不受影响"
+            title={includesRevisionOriginal ? '预览包含当前修题的原题，请先离开该修题会话' : '删除题目预览中的全部原题'}
             className="ml-auto flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-500 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Trash2 size={13} />
@@ -82,7 +85,7 @@ export default function TabBar() {
         {confirmClear && (
           <ConfirmDialog
             title="一键清空"
-            message="将清空「题目预览」中的全部题目，对话记录与其他数据不受影响，操作不可恢复。确定继续吗？"
+            message="将永久删除「题目预览」中的全部原题。相关修题记录仍可查看，已删除的原题无法继续修改。确定继续吗？"
             confirmText="确认清空"
             onConfirm={clearQuestions}
             onClose={() => setConfirmClear(false)}

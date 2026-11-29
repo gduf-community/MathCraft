@@ -1,4 +1,4 @@
-/* global window, localStorage, document */
+/* global window, localStorage, sessionStorage, document */
 import assert from 'node:assert/strict'
 
 export async function runChatHistoryCases({ providerCase, selectBank, settleRender }) {
@@ -19,7 +19,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   }
   const target = {id:'history-A', title:'历史 A', bankId:'bank-A', docId:'doc-bank-A'}
 
-  await providerCase('revision keeps the generation batch, restores accepted previews, and updates only the original on save', async page => {
+  await providerCase('revision protects the active original, retains history, and reconciles a lost save response', async page => {
     await seed(page)
     await page.evaluate(async () => {
       const h = window.mergeHarness
@@ -29,6 +29,8 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
         options:[{label:'A', text:'$x$'}], answer:'A', analysis:'原解析'}
       const original = {version:0, has_draft:false, question}
       const draft = {version:1, has_draft:true, question:{...question, analysis:'已审核解析 $x=1$'}}
+      h.backend.addFavorite = () => {}
+      app.addToFavorites(question, 'favorite-A')
       h.backend.createQuestionRevisionSession = () => ({
         session_id:'revision-A', bank_id:'bank-A', document_id:'doc-bank-A', welcome:'请输入修题要求',
       })
@@ -37,10 +39,20 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       window.mergeApp.setActiveTab('preview')
       await app.openQuestionRevision(id)
       h.revisionDraft = draft
-      h.backend.resolveQuestionRevision = () => ({...draft, version:2, has_draft:false})
+      h.backend.resolveQuestionRevision = () => {
+        h.backend.getChatSession = () => ({mode:'generate', messages:[], revision:{...draft, version:2, has_draft:false}})
+        throw new TypeError('保存响应丢失')
+      }
     })
     const preview = page.getByRole('region', {name:'当前修题预览'})
     await preview.getByText('题库原题 · 第 0 版').waitFor()
+    await page.evaluate(() => window.mergeApp.setActiveTab('preview'))
+    assert.equal(await page.getByRole('button', {name:'一键清空'}).isDisabled(), true)
+    assert.match(await page.evaluate(async () => {
+      try { await window.mergeApp.clearQuestions(); return '' }
+      catch (error) { return error.message }
+    }), /包含当前修题的原题/)
+    await page.evaluate(() => window.mergeApp.setActiveTab('generate'))
     await page.getByRole('textbox', {name:'修题要求'}).fill('补全解析')
     await page.getByRole('button', {name:'发送', exact:true}).click()
     await preview.getByText('待保存草稿 · 第 1 版').waitFor()
@@ -65,8 +77,75 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await preview.getByText('题库原题 · 第 2 版').waitFor()
     assert.deepEqual(await page.evaluate(() => ({
       current:window.mergeApp.questions.map(q => [q.id, q.analysis]),
+      favorites:window.mergeApp.favorites.map(q => [q.id, q.analysis, q.favGroupId]),
       saved:window.mergeHarness.calls.find(call => call.name === 'resolveQuestionRevision').args.slice(0, 3),
-    })), {current:[['preview-result', '已审核解析 $x=1$']], saved:['revision-A', 'save', 1]})
+    })), {current:[['preview-result', '已审核解析 $x=1$']],
+      favorites:[['preview-result', '已审核解析 $x=1$', 'favorite-A']], saved:['revision-A', 'save', 1]})
+  }, 'revision')
+
+  await providerCase('revision transport failure resolves the original request before another send', async page => {
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      const question = {id:'question-A', type:'single', difficulty:'基础', score:3,
+        stem:'合成题', options:[], answer:'A', analysis:'原解析'}
+      const original = {version:0, has_draft:false, question}
+      const draft = {version:1, has_draft:true, question:{...question, analysis:'更新解析'}}
+      h.backend.getChatSession = () => ({mode:'generate', messages:[], revision:original})
+      await window.mergeApp.openSession({id:'revision-A', bankId:'bank-A', docId:'doc-bank-A'})
+      h.backend.sendChatMessage = () => { throw new TypeError('连接中断') }
+      h.held.getChatTurn = true
+      h.recoveredReply = h.chatReply({revision:draft})
+      void window.mergeApp.sendChat('更新解析')
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.getChatTurn?.length === 1 || !window.mergeApp.botThinking)
+    const readTurn = () => page.evaluate(() => {
+      const calls = window.mergeHarness.calls
+      return {
+        requestId:calls.find(call => call.name === 'sendChatMessage')?.args[7],
+        lookups:calls.filter(call => call.name === 'getChatTurn').map(call => call.args[1]),
+        posts:calls.filter(call => call.name === 'sendChatMessage').length,
+        stored:sessionStorage.getItem('mathcraft:question-revision:A:turn:revision-A'),
+        busy:window.mergeApp.botThinking,
+      }
+    })
+    const {requestId} = await readTurn()
+    assert.deepEqual(await readTurn(), {requestId, lookups:[requestId], posts:1, stored:requestId, busy:true})
+    await page.evaluate(() => window.mergeApp.sendChat('这条应等待前一轮'))
+    await page.evaluate(() => window.mergeHarness.pending.getChatTurn.shift().reject(new TypeError('查询中断')))
+    await page.waitForFunction(() => !window.mergeApp.botThinking)
+    await page.evaluate(() => { void window.mergeApp.sendChat('再次尝试时先确认前一轮') })
+    await page.waitForFunction(() => window.mergeHarness.pending.getChatTurn?.length === 1)
+    assert.deepEqual(await readTurn(), {requestId, lookups:[requestId, requestId], posts:1, stored:requestId, busy:true})
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({mode:'generate', revision:h.recoveredReply.revision, messages:[
+        {id:'user-saved', role:'user', text:'更新解析'},
+        {id:'assistant-saved', role:'assistant', text:'修改完成', revision:h.recoveredReply.revision},
+      ]})
+      h.finish('getChatTurn', {status:'done', execution_finished:true, result:h.recoveredReply})
+    })
+    await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeApp.questionRevision?.version === 1)
+    assert.deepEqual(await readTurn(), {requestId, lookups:[requestId, requestId], posts:1, stored:null, busy:false})
+    assert.equal(await page.getByText('查看第 1 版修题结果').count(), 1)
+
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      const second = {...h.recoveredReply.revision, version:2}
+      h.backend.getChatSession = () => ({mode:'generate', revision:second, messages:[
+        {id:'user-saved', role:'user', text:'更新解析'},
+        {id:'assistant-saved', role:'assistant', text:'修改完成', revision:h.recoveredReply.revision},
+        {id:'user-second', role:'user', text:'再次修改'},
+        {id:'assistant-second', role:'assistant', text:'再次修改完成', revision:second},
+      ]})
+      h.backend.cancelChat = () => ({status:'done', execution_finished:true, result:h.recoveredReply})
+      void window.mergeApp.sendChat('再次修改')
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.getChatTurn?.length === 1)
+    await page.getByRole('button', {name:'暂停', exact:true}).click()
+    await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeApp.questionRevision?.version === 2)
+    assert.deepEqual(await page.evaluate(() => window.mergeApp.messages.map(message => message.id)),
+      ['user-saved', 'assistant-saved', 'user-second', 'assistant-second'])
+    assert.equal(await page.getByText('查看第 2 版修题结果').count(), 1)
   }, 'revision')
 
   await providerCase('switching histories and document selection restores the corresponding text draft', async page => {

@@ -146,7 +146,7 @@ export default function PreviewTab() {
       {confirmDelete && (
         <ConfirmDialog
           title="删除题目"
-          message={`确定删除已选的 ${selectedIds.length} 道题目吗？删除后不可恢复。`}
+          message={`确定永久删除已选的 ${selectedIds.length} 道原题吗？相关修题记录仍可查看，已删除的原题无法继续修改。`}
           confirmText="确认删除"
           onConfirm={() => void deleteSelected()}
           onClose={() => setConfirmDelete(false)}

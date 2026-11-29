@@ -222,6 +222,7 @@ export default function FavoritesTab() {
             <button
               type="button"
               disabled={!checked.length}
+              title="永久删除所选原题，相关修题记录仅供查看"
               onClick={() => void batchDelete()}
               className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors ${
                 checked.length
