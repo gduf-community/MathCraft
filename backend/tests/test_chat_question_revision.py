@@ -173,8 +173,21 @@ def test_revision_uses_latest_draft_and_keeps_each_turn_snapshot(
     assert _saved_question(client, teacher, original_question) == original_question
 
     saved = _json(_decision(client, teacher, session, "save", 2))
-    assert saved == {"version": 3, "has_draft": False, "question": second["question"]}
-    assert _saved_question(client, teacher, original_question) == second["question"]
+    revision_timestamp = saved["question"]["updated_at"]
+    assert revision_timestamp != original_question["updated_at"]
+    saved_question = {**second["question"], "updated_at": revision_timestamp}
+    assert saved == {"version": 3, "has_draft": False, "question": saved_question}
+
+    stale_edit = client.put(
+        f"/api/questions/{original_question['id']}", headers=teacher,
+        json={
+            "expected_updated_at": original_question["updated_at"],
+            "stem": "手动编辑旧题面",
+            "analysis": original_question["analysis"],
+        },
+    )
+    assert stale_edit.status_code == 409, stale_edit.text
+    assert _saved_question(client, teacher, original_question) == saved_question
     reloaded = _json(client.get(session, headers=teacher))
     assert reloaded["revision"] == saved
     assert reloaded["messages"] == detail["messages"]
@@ -375,15 +388,21 @@ def test_manual_question_edit_conflicts_with_draft_save(
     _send(client, teacher, session, _turn(FIRST_INSTRUCTION, 0))
     before = _json(client.get(session, headers=teacher))
     manual_analysis = "手工补充：将 $x=2$ 代入导函数 $2x$，得 $4$。"
-    _json(client.put(
+    edited = _json(client.put(
         f"/api/questions/{original_question['id']}", headers=teacher,
-        json={"analysis": manual_analysis},
+        json={
+            "analysis": manual_analysis,
+            "expected_updated_at": original_question["updated_at"],
+        },
     ))
+    assert edited["updated_at"] != original_question["updated_at"]
 
     conflict = _decision(client, teacher, session, "save", 1)
     assert conflict.status_code == 409, conflict.text
     assert _json(client.get(session, headers=teacher)) == before
-    manually_saved = {**original_question, "analysis": manual_analysis}
+    manually_saved = {
+        **original_question, "analysis": manual_analysis, "updated_at": edited["updated_at"],
+    }
     assert _saved_question(client, teacher, original_question) == manually_saved
     discarded = _json(_decision(client, teacher, session, "discard", 1))
     assert discarded == {"version": 2, "has_draft": False, "question": manually_saved}

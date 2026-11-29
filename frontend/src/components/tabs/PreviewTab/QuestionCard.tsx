@@ -15,7 +15,7 @@ interface Props {
   snapshot?: {
     selectedIds: string[]
     toggleSelect: (id: string) => void
-    updateQuestion: (q: Question) => Promise<unknown> | unknown
+    updateQuestion: (q: Question) => Promise<boolean> | void
     deleteQuestion: (id: string) => Promise<unknown> | unknown
     /** 试卷未关闭或删除请求进行中时禁用单题删除。 */
     deleteDisabled?: boolean
@@ -32,6 +32,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
   const { selectedIds, toggleSelect, updateQuestion, deleteQuestion, toggleStar } = snapshot ?? app
   const revisionSyncing = onRevise !== undefined && app.revisionBusy && app.questionRevision?.question.id === q.id
   const [editing, setEditing] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [draft, setDraft] = useState<Question>(q)
   const [starPicking, setStarPicking] = useState(false)
@@ -51,9 +52,18 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
     setEditing(false)
   }
 
+  const saveQuestion = async (question: Question) => {
+    if (saving || revisionSyncing) return false
+    setSaving(true)
+    try {
+      return await updateQuestion(question)
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const saveEdit = async () => {
-    await updateQuestion(draft)
-    setEditing(false)
+    if (await saveQuestion(draft) !== false) setEditing(false)
   }
 
   const selected = selectedIds.includes(q.id)
@@ -88,7 +98,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
   const changeScore = (v: number) => {
     if (revisionSyncing) return
     if (editing) patchDraft({ score: v })
-    else void updateQuestion({ ...q, score: v })
+    else void saveQuestion({ ...q, score: v })
   }
 
   return (
@@ -99,7 +109,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
           : 'border-line'
       }`}
     >
-      <div className="flex gap-3.5">
+      <fieldset disabled={saving} className="flex w-full min-w-0 gap-3.5">
         {/* 左侧：选择框、题号、收藏星标 */}
         <div className="flex flex-col items-center gap-1.5 pt-0.5">
           <input
@@ -205,7 +215,12 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
 
         {/* 右侧：分值（可编辑）+ 编辑/删除 */}
         <div className="flex shrink-0 flex-col items-end gap-2">
-          <ScoreEditor value={editing ? draft.score : q.score} editing={editing} onChange={changeScore} />
+          <ScoreEditor
+            key={editing ? undefined : q.updatedAt}
+            value={editing ? draft.score : q.score}
+            editing={editing}
+            onChange={changeScore}
+          />
           <div className="flex items-center gap-2">
             {editing ? (
               <>
@@ -215,7 +230,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
                   onClick={() => void saveEdit()}
                   className="flex items-center gap-1 rounded-full border border-primary bg-primary px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1a5fe6] disabled:opacity-50"
                 >
-                  <Save size={13} /> 保存
+                  <Save size={13} /> {saving ? '保存中' : '保存'}
                 </button>
                 <button
                   type="button"
@@ -258,7 +273,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
             )}
           </div>
         </div>
-      </div>
+      </fieldset>
 
 
       {/* 收藏分组弹窗：选择收藏到哪个标签页 */}

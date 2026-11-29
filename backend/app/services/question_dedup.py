@@ -18,7 +18,7 @@ from app.config import settings
 from app.models.favorite import Favorite
 from app.models.paper import Paper, PaperQuestion
 from app.models.question import Question as QuestionRow
-from app.schemas.question import ExistingQuestion, Question, QuestionType
+from app.schemas.question import ExistingQuestion, Question, QuestionType, normalize_latex
 from app.services.generation_cancellation import (
     GenerationCanceled,
     cancellation_kwargs,
@@ -220,7 +220,7 @@ def has_exact_saved_duplicate(
         QuestionRow.type == candidate.type.value, QuestionRow.id != candidate.id,
     ))
     for stem, options_json in rows:
-        if normalize_stem(stem) != key[1]:
+        if normalize_stem(normalize_latex(stem)) != key[1]:
             continue
         try:
             other = Question(type=candidate.type, stem=stem, options=json.loads(options_json or "[]"))

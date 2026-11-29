@@ -8,7 +8,9 @@ from app.db import get_db
 from app.deps import get_current_user
 from app.errors import AppError
 from app.models import Bank, Document, Favorite, Question, User
+from app.models.base import as_utc
 from app.schemas.api import BatchDeleteBody, QuestionUpdateBody
+from app.schemas.auth import ErrorResponse
 from app.services.generation import question_to_api
 from app.services.rag_settings import assert_mutations_allowed
 
@@ -98,15 +100,22 @@ def list_questions(
     }
 
 
-@router.put("/{question_id}")
+@router.put(
+    "/{question_id}",
+    responses={409: {"model": ErrorResponse, "description": "题目已更新或所属资料暂不可用"}},
+)
 def update_question(
     question_id: str,
     body: QuestionUpdateBody,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """保存手动编辑，并在同一写入门禁内检查原题时间戳。"""
     assert_mutations_allowed(db)
     q = _get_owned_question(question_id, user, db)
+    expected = body.expected_updated_at
+    if expected is not None and expected != as_utc(q.updated_at):
+        raise AppError("QUESTION_UPDATE_CONFLICT", "题目已更新，请刷新后重试", 409)
     if body.type is not None:
         q.type = body.type
     if body.score is not None:

@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from app.schemas.question import Difficulty, ExistingQuestion, Question, QuestionType
 
@@ -105,6 +105,9 @@ class GenerateCancellationResponse(GenerateProgressResponse):
 
 
 class QuestionUpdateBody(BaseModel):
+    """手动编辑题目，可附带读取时的更新时间以防止覆盖新内容。"""
+
+    expected_updated_at: AwareDatetime | None = None
     type: str | None = Field(default=None, pattern="^(single|multiple|judge|blank|compute|essay)$")
     score: int | None = Field(default=None, ge=1, le=100)
     difficulty: str | None = Field(default=None, pattern="^(低|中|高|地狱)$")
@@ -288,6 +291,7 @@ class ChatSavedQuestion(BaseModel):
     document_id: str
     batch_id: str
     created_at: datetime
+    updated_at: AwareDatetime | None = None
 
 
 class ChatQuestionRevision(BaseModel):

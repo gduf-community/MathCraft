@@ -163,7 +163,7 @@ interface AppState {
   setTypeFilter: (t: QuestionType | 'all') => void
   diffFilter: Difficulty | 'all'
   setDiffFilter: (d: Difficulty | 'all') => void
-  updateQuestion: (q: Question) => Promise<void>
+  updateQuestion: (q: Question) => Promise<boolean>
   deleteQuestion: (id: string) => Promise<void>
   toggleStar: (id: string) => Promise<void>
 
@@ -1549,15 +1549,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (q: Question) => {
       if (revisionOperation.current && revisionRef.current?.question.id === q.id) {
         showToast('原题正在同步，请等待修题操作完成后再编辑', 'error')
-        return
+        return false
       }
       try {
         const saved = api.mapQuestion(await api.updateQuestionApi(q))
         setQuestions((prev) => prev.map((item) => (item.id === saved.id ? saved : item)))
         setFavorites((prev) => prev.map((item) => (item.id === saved.id ? saved : item)))
         showToast('修改已保存')
+        return true
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '保存失败')
+        showToast(err instanceof Error ? err.message : '保存失败', 'error')
+        return false
       }
     },
     [showToast],

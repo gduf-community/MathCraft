@@ -4326,6 +4326,7 @@
           "questions"
         ],
         "summary": "Update Question",
+        "description": "保存手动编辑，并在同一写入门禁内检查原题时间戳。",
         "operationId": "update_question_api_questions__question_id__put",
         "parameters": [
           {
@@ -4370,6 +4371,16 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "题目已更新或所属资料暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
               }
             }
           },
@@ -9547,6 +9558,18 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
           }
         },
         "type": "object",
@@ -12276,6 +12299,18 @@
       },
       "QuestionUpdateBody": {
         "properties": {
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Updated At"
+          },
           "type": {
             "anyOf": [
               {
@@ -12376,7 +12411,8 @@
           }
         },
         "type": "object",
-        "title": "QuestionUpdateBody"
+        "title": "QuestionUpdateBody",
+        "description": "手动编辑题目，可附带读取时的更新时间以防止覆盖新内容。"
       },
       "RagSettingsBody": {
         "properties": {

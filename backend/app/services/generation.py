@@ -16,7 +16,7 @@ from app.deps import resolve_bank_access
 from app.errors import AppError
 from app.models import Document, GenerationBatch, OpsRun, Question, User
 from app.models.chat import ChatRequest, ChatSession
-from app.models.base import new_id, utcnow
+from app.models.base import as_utc, new_id, utcnow
 from app.models.generation_task import GenerationTask
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.schemas.api import GenerateStartBody, GenerationReviewStats
@@ -409,6 +409,7 @@ def question_to_api(
         "document_id": row.document_id,
         "batch_id": row.batch_id,
         "created_at": row.created_at,
+        "updated_at": as_utc(row.updated_at).isoformat().replace("+00:00", "Z"),
     }
 
 

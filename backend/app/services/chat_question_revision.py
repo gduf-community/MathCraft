@@ -1,14 +1,14 @@
 """单题修订快照、访问校验与保存。"""
 
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.errors import AppError
 from app.models import ChatSession, Favorite, User
-from app.models.base import utcnow
+from app.models.base import as_utc, utcnow
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import ChatQuestionRevision, ChatSavedQuestion
 from app.schemas.question import OptionItem, Question
@@ -40,11 +40,6 @@ def resolve_target(
     return question
 
 
-def _updated_at(question: SavedQuestion) -> datetime:
-    value = question.updated_at
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
 def snapshot_original(db: Session, question: SavedQuestion, version: int) -> RevisionState:
     """以原题为基准创建或刷新修订会话。"""
     document = generation.validate_resources(
@@ -58,7 +53,7 @@ def snapshot_original(db: Session, question: SavedQuestion, version: int) -> Rev
         favorite_group_id=favorite.group_id if favorite else None, doc_name=document.name,
     ))
     return RevisionState(
-        original_updated_at=_updated_at(question),
+        original_updated_at=as_utc(question.updated_at),
         preview=ChatQuestionRevision(version=version, has_draft=False, question=snapshot),
     )
 
@@ -112,7 +107,7 @@ def save_original(db: Session, state: RevisionState, original: SavedQuestion) ->
     """在资料写入门禁内发布当前候选，并拒绝覆盖更新过的原题。"""
     if not state.preview.has_draft:
         raise AppError("CHAT_REVISION_NO_DRAFT", "当前没有待保存的草稿", 409)
-    if state.original_updated_at != _updated_at(original):
+    if state.original_updated_at != as_utc(original.updated_at):
         raise AppError("CHAT_REVISION_ORIGINAL_CHANGED", "原题已更新，草稿已保留", 409)
     draft = state.preview.question
     old_options = json.loads(original.options_json or "[]")

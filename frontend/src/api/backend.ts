@@ -394,6 +394,7 @@ export interface GenerateBody {
 
 export interface ApiQuestion {
   id: string
+  updated_at?: string | null
   paper_question_id?: string
   source_question_id?: string | null
   type: QuestionType
@@ -428,6 +429,7 @@ export interface ApiQuestion {
 export function mapQuestion(q: ApiQuestion): Question {
   return {
     id: q.paper_question_id ?? q.id,
+    updatedAt: q.updated_at ?? undefined,
     no: q.no,
     type: q.type,
     score: q.score,
@@ -522,6 +524,7 @@ export async function updateQuestionApi(q: Question): Promise<ApiQuestion> {
   return request<ApiQuestion>(`/api/questions/${q.id}`, {
     method: 'PUT',
     body: JSON.stringify({
+      expected_updated_at: q.updatedAt,
       type: q.type,
       score: q.score,
       difficulty: q.difficulty,

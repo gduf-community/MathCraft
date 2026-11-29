@@ -12,6 +12,8 @@ export interface OptionItem {
 
 export interface Question {
   id: string
+  /** 接口返回的原始更新时间，用于校验手动编辑版本。 */
+  updatedAt?: string
   /** 试卷快照中的原始题号；题库题目没有题号。 */
   no?: number
   type: QuestionType

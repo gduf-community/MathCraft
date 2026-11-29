@@ -295,16 +295,14 @@ function snapshotCtx(
   setChecked: (v: string[]) => void,
   toggleStar: (id: string) => Promise<void>,
   deleteQuestion: (id: string) => Promise<void>,
-  updateQuestion: (q: Question) => Promise<void>,
+  updateQuestion: (q: Question) => Promise<boolean>,
   showToast: (msg: string) => void,
 ) {
   return {
     selectedIds: checked,
     toggleSelect: (id: string) =>
       setChecked(checked.includes(id) ? checked.filter((v) => v !== id) : [...checked, id]),
-    updateQuestion: (q: Question) => {
-      void updateQuestion(q)
-    },
+    updateQuestion,
     deleteQuestion: (id: string) => {
       void deleteQuestion(id)
       setChecked(checked.filter((v) => v !== id))
