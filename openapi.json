@@ -5448,6 +5448,16 @@
               }
             }
           },
+          "409": {
+            "description": "原题或草稿版本已变化、题目重复，或当前轮次未结束",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5513,6 +5523,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ChatQuestionRevision"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "草稿版本已变化或当前轮次未结束",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

@@ -181,6 +181,26 @@ def test_revision_uses_latest_draft_and_keeps_each_turn_snapshot(
     assert _send(client, teacher, session, first_body) == first_result
 
 
+def test_original_deletion_preserves_revision_history(
+    client, teacher, original_question, revision_session,
+):
+    body = _turn(FIRST_INSTRUCTION, 0)
+    result = _send(client, teacher, revision_session, body)
+    removed = client.delete(f"/api/questions/{original_question['id']}", headers=teacher)
+    assert removed.status_code == 204, removed.text
+
+    history = _json(client.get(revision_session, headers=teacher))
+    assert history["revision"] == result["revision"]
+    assert history["messages"][-1]["revision"] == result["revision"]
+    assert _poll(client, teacher, revision_session, body)["result"] == result
+    assert _send(client, teacher, revision_session, body) == result
+    assert _decision(client, teacher, revision_session, "save", 1).status_code == 404
+    next_turn = client.post(
+        f"{revision_session}/messages", headers=teacher, json=_turn(SECOND_INSTRUCTION, 1),
+    )
+    assert next_turn.status_code == 404
+
+
 def test_question_and_session_require_authentication_and_ownership(
     client, teacher, student, original_question, revision_session, auth, db,
 ):

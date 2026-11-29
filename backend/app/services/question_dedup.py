@@ -208,6 +208,29 @@ def _load_corpus(
     return corpus
 
 
+def has_exact_saved_duplicate(
+    db: Session, candidate: Question, user_id: str, bank_id: str,
+) -> bool:
+    """Recheck exact identity against saved questions inside the revision save transaction."""
+    key = question_key(candidate)
+    if key is None:
+        return False
+    rows = db.execute(select(QuestionRow.stem, QuestionRow.options_json).where(
+        QuestionRow.created_by == user_id, QuestionRow.bank_id == bank_id,
+        QuestionRow.type == candidate.type.value, QuestionRow.id != candidate.id,
+    ))
+    for stem, options_json in rows:
+        if normalize_stem(stem) != key[1]:
+            continue
+        try:
+            other = Question(type=candidate.type, stem=stem, options=json.loads(options_json or "[]"))
+        except ValueError:
+            continue
+        if question_key(other) == key:
+            return True
+    return False
+
+
 def _question_payload(question: QuestionIdentity) -> dict[str, object]:
     return {
         "type": question.type.value,

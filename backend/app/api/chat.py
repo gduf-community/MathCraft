@@ -75,7 +75,7 @@ def list_sessions(
     items = []
     for session in rows:
         try:
-            if chat_question_revision.read_state(db, session, user) is None:
+            if chat_question_revision.read_state(db, session, user, history=True) is None:
                 generation.validate_resources(db, user.id, session.bank_id, session.document_id)
         except AppError as exc:
             if exc.status_code in (403, 404, 409) or exc.code == "DOCUMENT_NOT_READY":
@@ -321,7 +321,7 @@ def _request_response(
         if request.result_json is not None else None
     )
     if result is not None:
-        if chat_question_revision.read_state(db, s, user) is None:
+        if chat_question_revision.read_state(db, s, user, history=True) is None:
             resolve_bank_access(db, user, s.bank_id)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
@@ -398,12 +398,28 @@ def get_session(
     db: Session = Depends(get_db),
 ):
     s = _get_session(session_id, user, db)
-    revision = chat_question_revision.read_state(db, s, user)
-    if revision is None:
+    revision = None
+    if s.question_revision_json is not None:
+        rows = db.execute(
+            select(ChatSession, ChatMessage)
+            .outerjoin(ChatMessage, ChatMessage.session_id == ChatSession.id)
+            .where(ChatSession.id == session_id, ChatSession.user_id == user.id)
+            .order_by(ChatMessage.created_at, ChatMessage.id)
+            .execution_options(populate_existing=True)
+        ).all()
+        if not rows:
+            raise AppError("CHAT_SESSION_NOT_FOUND", "对话不存在", 404)
+        s = rows[0][0]
+        messages = [message for _, message in rows if message is not None]
+        # 冻结同一条 SQL 语句中的会话与消息，后续权限查询不会刷新历史行。
+        for message in messages:
+            db.expunge(message)
+        revision = chat_question_revision.read_state(db, s, user, history=True)
+    else:
         resolve_bank_access(db, user, s.bank_id)
-    messages = db.query(ChatMessage).filter(ChatMessage.session_id == s.id).order_by(
-        ChatMessage.created_at,
-    ).all()
+        messages = db.query(ChatMessage).filter(ChatMessage.session_id == s.id).order_by(
+            ChatMessage.created_at,
+        ).all()
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": _normalize_stored_mode(s.mode),
@@ -432,11 +448,11 @@ def send_message(
     user_id, auth_version = user.id, user.auth_version
     s = _get_session(session_id, user, db)
     request_id = str(body.request_id) if body.request_id is not None else None
-    revision = chat_question_revision.read_state(db, s, user)
     if request_id is not None:
         previous = db.get(ChatRequest, (session_id, request_id))
         if previous is not None:
             return _replay_request(db, s, user, previous)
+    revision = chat_question_revision.read_state(db, s, user)
     if revision is not None:
         if request_id is None or body.revision_version is None or body.switch_only or not body.message.strip():
             raise AppError("CHAT_REVISION_INVALID", "请提交修改指令、请求标识和草稿版本", 422)
@@ -735,7 +751,7 @@ def _run_question_revision(
     session_id, user_id = session.id, user.id
     bank_id, document_id = session.bank_id, session.document_id
     previous = revision.preview.question
-    base = Question(
+    base = Question.model_construct(
         id=previous.id, type=previous.type, score=previous.score, difficulty=previous.difficulty,
         stem=previous.stem, options=[OptionItem.model_validate(item) for item in previous.options],
         answer=previous.answer, analysis=previous.analysis, knowledgePoint=previous.knowledge_point,
@@ -877,7 +893,7 @@ def _finish_question_revision(
     target = chat_question_revision.resolve_target(db, user, state.preview.question.id, session)
     chat_question_revision.require_version(state, version)
     if save:
-        chat_question_revision.save_original(state, target)
+        chat_question_revision.save_original(db, state, target)
         db.flush()
     state = chat_question_revision.snapshot_original(db, target, version + 1)
     session.question_revision_json = state.model_dump_json()
@@ -885,7 +901,10 @@ def _finish_question_revision(
     return state.preview
 
 
-@router.post("/sessions/{session_id}/question-revision/save", response_model=ChatQuestionRevision)
+@router.post(
+    "/sessions/{session_id}/question-revision/save", response_model=ChatQuestionRevision,
+    responses={409: {"model": ErrorResponse, "description": "原题或草稿版本已变化、题目重复，或当前轮次未结束"}},
+)
 def save_question_revision(
     session_id: str, body: ChatQuestionRevisionVersionBody,
     user: User = Depends(require_teacher), db: Session = Depends(get_db),
@@ -894,7 +913,10 @@ def save_question_revision(
     return _finish_question_revision(db, session_id, user, body.version, save=True)
 
 
-@router.post("/sessions/{session_id}/question-revision/discard", response_model=ChatQuestionRevision)
+@router.post(
+    "/sessions/{session_id}/question-revision/discard", response_model=ChatQuestionRevision,
+    responses={409: {"model": ErrorResponse, "description": "草稿版本已变化或当前轮次未结束"}},
+)
 def discard_question_revision(
     session_id: str, body: ChatQuestionRevisionVersionBody,
     user: User = Depends(require_teacher), db: Session = Depends(get_db),

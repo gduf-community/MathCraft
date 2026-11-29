@@ -11,8 +11,9 @@ from app.models import ChatSession, Favorite, User
 from app.models.base import utcnow
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import ChatQuestionRevision, ChatSavedQuestion
-from app.schemas.question import Question
+from app.schemas.question import OptionItem, Question
 from app.services import generation
+from app.services.question_dedup import has_exact_saved_duplicate, question_key
 
 
 class RevisionState(BaseModel):
@@ -62,12 +63,21 @@ def snapshot_original(db: Session, question: SavedQuestion, version: int) -> Rev
     )
 
 
-def read_state(db: Session, session: ChatSession, user: User) -> RevisionState | None:
-    """读取修订状态前复核原题，避免权限撤销后暴露历史预览。"""
+def read_state(
+    db: Session, session: ChatSession, user: User, *, history: bool = False,
+) -> RevisionState | None:
+    """复核访问权限。原题删除后，历史快照仍可由当前题库成员读取。"""
     if session.question_revision_json is None:
         return None
     state = RevisionState.model_validate_json(session.question_revision_json)
-    resolve_target(db, user, state.preview.question.id, session)
+    try:
+        resolve_target(db, user, state.preview.question.id, session)
+    except AppError as error:
+        if not history or error.code != "QUESTION_NOT_FOUND":
+            raise
+        if db.get(SavedQuestion, state.preview.question.id) is not None:
+            raise
+        generation.validate_resources(db, user.id, session.bank_id, session.document_id)
     return state
 
 
@@ -82,7 +92,11 @@ def advance(state: RevisionState, candidate: Question) -> RevisionState:
     preview = state.preview
     question = preview.question.model_copy(update={
         "stem": candidate.stem,
-        "options": [option.model_dump() for option in candidate.options],
+        "options": (
+            preview.question.options
+            if candidate.options == [OptionItem.model_validate(item) for item in preview.question.options]
+            else [option.model_dump() for option in candidate.options]
+        ),
         "answer": candidate.answer,
         "analysis": candidate.analysis,
         "difficulty_score": round(candidate.difficultyScore, 2),
@@ -94,15 +108,24 @@ def advance(state: RevisionState, candidate: Question) -> RevisionState:
     )
 
 
-def save_original(state: RevisionState, original: SavedQuestion) -> None:
+def save_original(db: Session, state: RevisionState, original: SavedQuestion) -> None:
     """在资料写入门禁内发布当前候选，并拒绝覆盖更新过的原题。"""
     if not state.preview.has_draft:
         raise AppError("CHAT_REVISION_NO_DRAFT", "当前没有待保存的草稿", 409)
     if state.original_updated_at != _updated_at(original):
         raise AppError("CHAT_REVISION_ORIGINAL_CHANGED", "原题已更新，草稿已保留", 409)
     draft = state.preview.question
+    old_options = json.loads(original.options_json or "[]")
     options_json = json.dumps(draft.options, ensure_ascii=False) if draft.options else None
-    if original.stem != draft.stem or json.loads(original.options_json or "[]") != draft.options:
+    if original.stem != draft.stem or old_options != draft.options:
+        previous = Question(type=draft.type, stem=original.stem, options=old_options)
+        candidate = Question.model_validate({
+            "id": original.id, "type": draft.type, "stem": draft.stem, "options": draft.options,
+        })
+        if question_key(candidate) != question_key(previous) and has_exact_saved_duplicate(
+            db, candidate, original.created_by, original.bank_id,
+        ):
+            raise AppError("CHAT_REVISION_DUPLICATE", "题库中已有相同题目，草稿已保留", 409)
         original.blueprint_json = None
     original.stem = draft.stem
     original.options_json = options_json

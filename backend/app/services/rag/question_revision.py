@@ -14,7 +14,7 @@ from app.schemas.question import OptionItem, Question
 from app.services import question_review
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.question_dedup import QuestionDeduper
-from app.services.rag import llm
+from app.services.rag import embeddings, llm
 
 logger = logging.getLogger(__name__)
 
@@ -151,9 +151,15 @@ def revise_question(
     if finding is not None:
         return None, finding.reason
 
+    def embed_with_cancellation(texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for batch in embeddings.text_batches(texts):
+            vectors.extend(run_checked(cancel_check, embeddings.embed_texts, batch))
+        return vectors
+
     deduper = QuestionDeduper(
         db, user_id, bank_id, api_key=api_key, cancel_check=cancel_check,
-        exclude_question_id=base.id,
+        exclude_question_id=base.id, embedding=embed_with_cancellation,
     )
     try:
         duplicate = run_checked(cancel_check, deduper.check, candidate)
