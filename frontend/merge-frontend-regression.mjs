@@ -69,7 +69,10 @@ const bundle = await build({
     import RecordsTab from './src/components/tabs/RecordsTab';
     function Harness() {
       const app = useApp(), h = window.mergeHarness;
-      useEffect(() => { window.mergeApp = app; }, [app]);
+      useEffect(() => {
+        window.mergeApp = app;
+        if (!h.requireSourceChoice && app.selectedDocId && !app.chatSourceMode) app.setChatSourceMode('variant_data');
+      }, [app, h]);
       const callbacks = {onClose: () => h.closed++, onChanged: deletedId => {
         h.changed++;
         h.changedDocumentIds.push(deletedId ?? null);
@@ -135,7 +138,8 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
     window.clearInterval = id => h.timers.delete(id)
     h.tick = delay => { for (const timer of [...h.timers.values()]) if (timer.delay === delay) timer.action() }
     h.doc = id => ({id:'doc-' + id, bank_id:id, name:id + '.txt', format:'TXT', size_bytes:12,
-      status:'ready', progress:100, is_scanned:false, chunk_count:1, created_at:'2026-11-10'})
+      status:'ready', progress:100, is_scanned:false, chunk_count:1, created_at:'2026-11-10',
+      original_status:'ready', simplified_status:'ready'})
     h.sessionFetch = async (path, init) => {
       h.calls.push({name:'sessionFetch', args:[path, init]})
       init?.signal?.throwIfAborted()
@@ -179,13 +183,16 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       getPaperApi: id => h.paperRows.find(paper => paper.id === id), mapPaper: paper => paper,
       listNotifications: () => ({items:h.notifications, unread_count:h.notifications.length}),
       listDocuments: id => h.documents[id] ?? [h.doc(id)], listBankMembers: () => [],
-      getDocument: (bankId, docId) => ({...h.doc(bankId), id:docId, name:h.uploadName ?? 'same.txt'}),
+      getDocument: (bankId, docId) => h.documents[bankId]?.find(doc => doc.id === docId)
+        ?? {...h.doc(bankId), id:docId, name:h.uploadName ?? 'same.txt'},
       deleteDocument: (bankId, docId) => {
         h.documents[bankId] = (h.documents[bankId] ?? [h.doc(bankId)]).filter(doc => doc.id !== docId)
       },
       mapBankToKnowledgeBase: bank => ({id:bank.id, name:bank.name}),
       mapDocument: doc => ({id:doc.id, kbId:doc.bank_id, name:doc.name,
-        status:doc.status, stage:doc.stage, progress:doc.progress, api:doc}),
+        status:doc.status, stage:doc.stage, progress:doc.progress, api:doc,
+        sourceAvailability:{original:doc.original_status === 'ready', simplified:doc.simplified_status === 'ready',
+          originalError:doc.original_error, simplifiedError:doc.simplified_error}}),
       mapQuestion: question => question, formatFileSize: bytes => bytes + ' B',
       mapQuestionRevision: revision => ({version:revision.version, hasDraft:revision.has_draft, question:revision.question}),
       fetchDocumentText: () => { if (h.previewError) throw new Error(h.previewError); return h.preview },
@@ -248,7 +255,7 @@ async function settleRender(page) {
 async function prepareConfirmation(page, entity, action = 'delete') {
   await selectBank(page)
   await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-  await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+  await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
   await page.evaluate(async ({entity, action}) => {
     const h = window.mergeHarness
     h.backend.sendChatMessage = () => h.chatReply({mode:'data', confirm:{
@@ -282,7 +289,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await drafts.getByRole('button', {name:'移除附件 example.docx'}).click()
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
@@ -309,6 +316,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     assert.equal(sent.headers, undefined)
     assert.match(sent.payload.request_id, /^[0-9a-f-]{36}$/)
     assert.equal(sent.payload.message, '')
+    assert.equal(sent.payload.source_mode, 'variant_data')
     assert.deepEqual(sent.files, [['notes.md', '# Synthetic notes'], ['paste.png', 'png'], ['scan.pdf', 'pdf']])
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.some(call => call.name === 'uploadDocument')), false)
     await page.evaluate(() => window.mergeApp.openSession({
@@ -321,6 +329,58 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     assert.equal(await readFile(await downloaded.path(), 'utf8'), '# Synthetic notes')
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(call => call.name === 'sessionFetch').args[0]),
       '/api/chat/sessions/session-A/attachments/0')
+  }, 'attachments')
+
+  await providerCase('published original remains selectable during reparse and shortage actions follow the server message', async page => {
+    const shortage = {scope:'第一章', groups:[], choices:['original_only', 'fill_with_variants']}
+    await page.evaluate(shortage => {
+      const h = window.mergeHarness
+      h.requireSourceChoice = true
+      h.documents['bank-A'] = [{...h.doc('bank-A'), status:'parsing', simplified_status:'unavailable',
+        simplified_error:'合成简化稿不可用原因'}]
+      h.backend.sendChatMessage = (_session, message) => message === '申请原题'
+        ? h.chatReply({reply:'合成实时缺额', assistant_message_id:'live-shortage', original_shortage:shortage})
+        : h.chatReply({reply:'合成交付完成', assistant_message_id:'confirmed'})
+    }, shortage)
+    await selectBank(page)
+    await page.getByRole('button', {name:'题库选择'}).click()
+    await page.getByRole('button', {name:/bank-A[.]txt/}).click()
+    const source = page.getByLabel('出题来源')
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    await page.getByRole('textbox', {name:'出题消息'}).fill('申请原题')
+    assert.equal(await send.isDisabled(), true)
+    await source.selectOption('variant_data')
+    await page.getByText('简化稿不可用：合成简化稿不可用原因', {exact:true}).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await source.selectOption('original')
+    await send.click()
+    const confirm = page.getByRole('button', {name:'仅使用可用原题'})
+    await confirm.waitFor()
+    assert.equal(await page.evaluate(() => window.mergeApp.pendingOriginalShortageMessageId), 'live-shortage')
+    assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(call => call.name === 'sendChatMessage').args[8].sourceMode), 'original')
+    await page.evaluate(async shortage => {
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({
+        mode:'generate', bank_id:'bank-A', document_id:'doc-bank-A',
+        pending_original_shortage_message_id:'pending-shortage',
+        messages:[
+          {id:'old-shortage', role:'assistant', text:'合成旧缺额', original_shortage:{...shortage, scope:'旧范围'}},
+          {id:'pending-shortage', role:'assistant', text:'合成待确认缺额', original_shortage:shortage},
+          {id:'later-reply', role:'assistant', text:'合成稍后回复'},
+        ],
+      })
+      await window.mergeApp.openSession({id:'session-A', title:'历史', bankId:'bank-A', docId:'doc-bank-A'})
+    }, shortage)
+    await page.getByText('范围：旧范围').waitFor()
+    await page.getByText('合成稍后回复', {exact:true}).waitFor()
+    assert.equal(await confirm.count(), 1)
+    await confirm.click()
+    await page.getByText('合成交付完成', {exact:true}).waitFor()
+    assert.equal(await confirm.count(), 0)
+    const calls = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage'))
+    assert.equal(calls[1].args[1], '只交付可用原题')
+    assert.equal(calls[1].args[8].sourceMode, 'original')
+    assert.notEqual(calls[0].args[7], calls[1].args[7])
   }, 'attachments')
 
   await providerCase('late send only clears the committed snapshot in its bound session', async page => {
@@ -1034,7 +1094,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     })
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.held.listBanks = true
@@ -1077,7 +1137,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     })
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.held.listDocuments = true
@@ -1105,7 +1165,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
         !window.document.querySelector('button[title="删除文档"]').disabled)
       await selectBank(deletion)
       await deletion.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-      await deletion.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+      await deletion.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
       await deletion.evaluate(() => {
         const h = window.mergeHarness
         h.held.listDocuments = true
@@ -1160,7 +1220,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await providerCase('refreshKbs clears deleted document cache and selection without waiting for polling', async page => {
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     await page.evaluate(() => window.mergeApp.refreshKbs())
     assert.equal(await page.evaluate(() => window.mergeApp.selectedDocId), 'doc-bank-A', '仍存在的文档应保持选择')
     await page.evaluate(() => {
@@ -1177,7 +1237,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await providerCase('refreshKbs clears selected bank, docs and selection when the bank is deleted', async page => {
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     const before = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'listDocuments').length)
     await page.evaluate(() => {
       window.mergeHarness.banks = []
@@ -1468,7 +1528,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
         })
         await selectBank(page)
         await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-        await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+        await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
         await page.evaluate(phase => {
           const h = window.mergeHarness
           h.held[phase] = true
@@ -1648,7 +1708,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await providerCase(`late confirmation after ${action} cannot restore messages or change a newer confirmation`, async page => {
       await selectBank(page)
       await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
       await page.evaluate(async () => {
         const h = window.mergeHarness
         h.backend.sendChatMessage = () => h.chatReply({mode:'data', confirm:{
@@ -1699,7 +1759,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await providerCase('successful confirmation is consumed once and an older finally cannot unlock a newer confirmation', async page => {
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
     await page.evaluate(async () => {
       const h = window.mergeHarness
       h.nextConfirm = 'first'
@@ -1740,7 +1800,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await providerCase(`chat response after ${action} cannot restore mode, confirmation, questions or polling state`, async page => {
       await selectBank(page)
       await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
       await page.evaluate(() => {
         window.mergeHarness.held.sendChatMessage = true
         void window.mergeApp.sendChat('旧请求')
@@ -1776,7 +1836,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   if (!(process.argv.includes('--chat-only') || process.argv.includes('--generation-only'))) {
   const chat = await mount('context')
   await chat.evaluate(() => { window.mergeApp.selectKb('bank-A'); window.mergeApp.selectDoc('doc-bank-A') })
-  await chat.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
+  await chat.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A' && window.mergeApp.chatSourceMode === 'variant_data')
   await chat.evaluate(() => { window.mergeHarness.held.sendChatMessage = true; void window.mergeApp.sendChat('第一次') })
   await chat.waitForFunction(() => window.mergeHarness.pending.sendChatMessage?.length === 1)
   await chat.evaluate(() => window.mergeApp.pauseChat())

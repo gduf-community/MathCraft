@@ -291,10 +291,11 @@ def test_scanned_pdf_concurrent_users_keep_summary_keys_isolated(
 
 
 
-def test_legacy_scan_reprocess_without_pdf_preserves_simplified(
-    client, teacher, db, simplify_probe,
+@pytest.mark.parametrize("damage", [False, True], ids=["verified-cache", "damaged-cache"])
+def test_scan_reprocess_without_pdf(
+    client, teacher, db, simplify_probe, damage,
 ):
-    """旧扫描简化稿的原 PDF 丢失后，原文搜索和下载应继续显示缺失。"""
+    """缺少 PDF 时仅复用经验证的全文，原件下载仍以文件存在为准。"""
     _save_deepseek_key(client, teacher, "fake-legacy-scan-key")
     bank_id, document_id = _upload_scan(client, teacher)
     document = db.get(Document, document_id)
@@ -303,20 +304,82 @@ def test_legacy_scan_reprocess_without_pdf_preserves_simplified(
     document.original_version = None
     db.commit()
     (settings.upload_path() / bank_id / f"{document_id}.pdf").unlink()
+    if damage:
+        (settings.ocr_path() / document_id / "full.md").write_text("损坏全文", encoding="utf-8")
     url = f"/api/banks/{bank_id}/documents/{document_id}"
     assert client.post(f"{url}/reprocess", headers=teacher).status_code == 202
 
     updated = client.get(url, headers=teacher).json()
-    assert updated["original_status"] == "unavailable"
-    assert "原始 PDF" in updated["original_error"]
-    assert updated["simplified_version"] == version
+    assert updated["original_status"] == ("unavailable" if damage else "ready")
+    assert (updated["simplified_version"] == version) is damage
+    assert ("原始 PDF" in (updated["original_error"] or "")) is damage
     assert updated["simplified_status"] == "ready"
     assert client.get(f"{url}/download?source=original", headers=teacher).status_code == 404
     assert client.get(f"{url}/download?source=simplified", headers=teacher).status_code == 200
     query = {"source": "original", "query": document_id, "mode": "sparse"}
     results = client.post(f"/api/banks/{bank_id}/search", headers=teacher, json=query)
     assert results.status_code == 200
-    assert results.json()["results"] == []
+    hits = results.json()["results"]
+    assert bool(hits) is not damage
+    assert all(hit["doc_name"] == "scan.pdf" for hit in hits)
+    assert simplify_probe.ocr_documents == [document_id]
+
+
+def test_incomplete_reprocess_keeps_simplified_version(
+    client, teacher, db, simplify_probe, monkeypatch, caplog,
+):
+    """一个分段补写后仍为占位时，旧简化正文与原文回链仍可读。"""
+    from app.services.rag import retrieval
+
+    _save_deepseek_key(client, teacher, "fake-invalid-summary-key")
+    bank_id, document_id = _upload_scan(client, teacher)
+    url = f"/api/banks/{bank_id}/documents/{document_id}"
+    before = client.get(url, headers=teacher).json()
+    simplified_version = before["simplified_version"]
+    original_version = before["original_version"]
+    assert retrieval.get_published_source_version(
+        db, bank_id, document_id, source="simplified",
+    ) == simplified_version
+    old_simplified = retrieval.ordered_blocks(
+        bank_id, document_id, source="simplified", source_version=simplified_version,
+    )
+    assert old_simplified[0]["original_source_version"] == original_version
+    assert old_simplified[0]["original_paragraph_end"] >= old_simplified[0]["original_paragraph_start"]
+    original = retrieval.ordered_blocks(
+        bank_id, document_id, source="original", source_version=original_version,
+    )
+    assert old_simplified[0]["original_paragraph_end"] in {row["paragraph"] for row in original}
+    response = client.get(f"{url}/download?source=simplified", headers=teacher)
+    assert response.status_code == 200
+
+    (settings.upload_path() / bank_id / f"{document_id}_simplified.manifest.json").unlink()
+    monkeypatch.setattr(knowledge_simplify, "_summarize_batch", lambda *args, **kwargs: (
+        "### 第2节 定义\n\n#### 差商极限\n\n（本节内容未能生成，请重新解析后查看）", {},
+    ))
+    assert client.post(f"{url}/reprocess", headers=teacher).status_code == 202
+    after = client.get(url, headers=teacher).json()
+    assert after["original_version"] != original_version
+    assert after["simplified_version"] == simplified_version
+    assert after["simplified_error"]
+    assert client.get(f"{url}/download?source=simplified", headers=teacher).content == response.content
+    assert retrieval.ordered_blocks(
+        bank_id, document_id, source="simplified", source_version=simplified_version,
+    ) == old_simplified
+    assert "attempts=2 type=EmptyContent" in caplog.text
+
+
+def test_ocr_sibling_headings_give_exercise_original_location():
+    """同层级章、节、习题标题形成可用于原题取材的路径。"""
+    from app.services.documents import _ordered_markdown_chunks
+
+    chunks = _ordered_markdown_chunks(
+        "# 目录\n\n# 第一章 函数\n\n# 第一节 单调性 …… 3\n\n"
+        "# 第一章 函数\n\n# 第一节 单调性\n\n导数为正时函数递增。\n\n"
+        "# 习题一\n\n1. 判断函数是否递增。", {"1. 判断函数是否递增。": 8}, ocr=True,
+    )
+    assert [chunk.meta["paragraph"] for chunk in chunks] == [4, 5, 6, 7, 8]
+    assert chunks[-1].meta["section"] == "第一章 函数 / 第一节 单调性 / 习题一"
+    assert chunks[-1].meta["page"] == 8
 
 
 def test_simplify_missing_section_retry_keeps_personal_key(simplify_probe):
@@ -350,14 +413,14 @@ def test_simplify_uses_body_after_chapter_heading(
     early = "第一节 基本概念"
     interrupted = "第六节 线性方程"
     later = "第七节 常系数方程"
-    missing = "第八节 缺失小节"
+    final_section = "第八节 初值问题"
     next_section = "第一节 向量运算"
     source = fr"""{contents_title}## {chapter}
 ### {early}
 {directory_note}
 ### {interrupted}
 ### {later}
-### {missing} …… 9
+### {final_section} …… 9
 ## {next_chapter}
 ### {next_section} …… 11
 
@@ -375,9 +438,10 @@ def test_simplify_uses_body_after_chapter_heading(
 ### \* 第七节
 常系数方程
 特征方程标记说明计算。
-### {missing}
+### {final_section}
 {chapter}
 — 37 —
+初值条件标记说明唯一性。
 
 ## {next_chapter}
 ### {next_section}
@@ -385,14 +449,14 @@ def test_simplify_uses_body_after_chapter_heading(
 """
     toc = {"chapters": [
         {"title": chapter, "sections": [{"title": title} for title in
-                                        (early, interrupted, later, missing)]},
+                                        (early, interrupted, later, final_section)]},
         {"title": next_chapter, "sections": [{"title": next_section}]},
     ]}
     expected = {
         early: ("微分关系标记", "微分比率标记"),
         interrupted: ("线性叠加标记", "通解结构标记"),
         later: ("特征方程标记",),
-        missing: (),
+        final_section: ("初值条件标记",),
         next_section: ("向量运算标记",),
     }
     markers = tuple(marker for section_markers in expected.values() for marker in section_markers)
@@ -422,9 +486,7 @@ def test_simplify_uses_body_after_chapter_heading(
         "····" not in block and "……" not in block and "同济大学高等数学" not in block
         for block in prompts.values()
     )
-    assert "本节未定位到正文" in prompts[missing]
-    assert markdown.count("（本节未检索到原文片段）") == 1
-    assert f"### {missing}\n\n（本节未检索到原文片段）" in markdown
+    assert f"### {final_section}\n\n初值条件标记" in markdown
 
 
 def test_upload_markdown_and_ready(client, teacher):
@@ -572,8 +634,10 @@ def test_scanned_pdf_uses_mineru(client, teacher, monkeypatch):
         mineru._publish_markdown(result_dir, "# OCR 结果\n\n导数的定义与求导法则。", identity)
         return md.read_text(encoding="utf-8"), result_dir
 
-    def fake_simplify(markdown, source_name="教材", on_progress=None, *, api_key=None):
-        return ("# 《scan》知识点简化版\n\n## 第一章 函数与极限\n\n"
+    def fake_simplify(markdown, source_name="教材", on_progress=None, *,
+                      api_key=None, source_ranges=None):
+        source_ranges[5] = (2, 2)
+        return ("# 《scan》知识点简化版\n\n---\n\n## 第一章 函数与极限\n\n"
                 "### 第一节 映射与函数\n\n映射由定义域、目标集和对应法则确定。\n"), {}
 
     monkeypatch.setattr(mineru, "extract_pdf", fake_extract)

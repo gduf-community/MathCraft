@@ -89,9 +89,13 @@ export interface KnowledgeBase {
 /** 文档入库状态，与后端文档契约一致。 */
 export type DocumentStatus = 'uploaded' | 'parsing' | 'ocr' | 'chunking' | 'embedding' | 'ready' | 'failed' | 'deleting'
 
+export type DocumentSourceMode = 'original' | 'variant_data'
+
 export interface DocumentSourceAvailability {
   simplified?: boolean
   original?: boolean
+  originalError?: string | null
+  simplifiedError?: string | null
 }
 
 export interface KbDocument {

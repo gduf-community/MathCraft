@@ -1,5 +1,6 @@
 """通过真实 PDF 与 HTTP 假传输验证 MinerU 分片缓存、错误字段和脱敏出口。"""
 
+import hashlib
 import io
 import json
 import time
@@ -290,6 +291,38 @@ def test_historical_ocr_cache_reuses_markdown_without_unbound_page_numbers(
     )
     assert mineru.markdown_page_lookup(source, result_dir, 2) == {}
     assert mineru_server.requests == []
+
+
+@pytest.mark.parametrize("damage", ["none", "range", "hash", "full", "upload_hash"])
+def test_missing_pdf_requires_validated_full_content_and_parts(tmp_path, monkeypatch, damage):
+    """只有完整分片范围、源身份及正文哈希一致时才可离线恢复。"""
+    monkeypatch.setattr(mineru, "MAX_PAGES", 15)
+    source = tmp_path / "scan.pdf"
+    source.write_bytes(_make_pdf(16))
+    result_dir = tmp_path / "ocr"
+    identity = mineru._cache_identity(source, 16)
+    first, second = "第一片：函数定义。", "第二片：求函数的导数。"
+    mineru._publish_markdown(
+        result_dir / "part_00", first,
+        identity | {"page_start": 0, "page_end": 15, "part_index": 0},
+    )
+    second_dir = result_dir / "part_01"
+    sidecar = "[{\"type\":\"text\",\"text\":\"第二片：求函数的导数。\",\"page_idx\":0}]".encode()
+    second_dir.mkdir()
+    (second_dir / "structured.json").write_bytes(sidecar)
+    mineru._publish_markdown(
+        second_dir, second,
+        identity | {"page_start": 14 if damage == "range" else 15, "page_end": 16, "part_index": 1},
+        structured_content={"path": "structured.json", "sha256": hashlib.sha256(sidecar).hexdigest()},
+    )
+    full = f"{first}\n\n{second}"
+    mineru._publish_markdown(result_dir, "不同全文" if damage == "full" else full, identity)
+    if damage == "hash":
+        (second_dir / "full.md").write_text("第二片：求函数的积分。", encoding="utf-8")
+    source.unlink()
+    upload_hash = "0" * 64 if damage == "upload_hash" else identity["source_sha256"]
+    cached = mineru.read_cached_without_pdf(result_dir, page_count=16, source_sha256=upload_hash)
+    assert cached == ((full, 16, {second: 16}) if damage == "none" else None)
 
 
 @pytest.mark.parametrize(("page_count", "cancel_during_wait"), [(1, False), (1, True), (16, False)])

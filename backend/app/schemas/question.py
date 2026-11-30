@@ -209,6 +209,9 @@ class GenerateParams(BaseModel):
     # original=书中原题 variant_data=改数据 variant_context=改背景 new=全新题
     source_mode: str = "variant_data"
     original_shortage_choice: OriginalShortageChoice | None = None
+    source_version: str | None = None
+    original_version: str | None = None
+    simplified_version: str | None = None
     variants_only: bool = Field(default=False, exclude=True)
     original_refill: bool = Field(default=False, exclude=True)
     # 知识点或章节范围，用于检索与命题约束

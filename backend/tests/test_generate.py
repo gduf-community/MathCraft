@@ -188,6 +188,38 @@ def test_sync_generation_non_member(client, teacher, student):
     assert resp.json()["detail"]["code"] == "BANK_NOT_FOUND"
 
 
+def test_sync_shortage_confirmation_is_bound_to_the_original_parameters(
+    client, teacher, monkeypatch,
+):
+    bank, doc = _setup(client, teacher)
+    body = _body(bank, doc, source_mode="original")
+    calls = []
+
+    def generate(*_args, **_kwargs):
+        calls.append("generated")
+        raise question_gen.NeedConfirmError.from_groups(body["scope"], [
+            OriginalAvailability(type=QuestionType.single, difficulty=Difficulty.mid,
+                                 requested=2, available=0, reasons={"库存不足": 2}, items=[]),
+        ])
+
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
+    first = client.post("/api/generate", json=body, headers=teacher)
+    assert first.status_code == 422, first.text
+    reference = first.json()["detail"]["original_shortage_request_id"]
+    continuation = dict(body, original_shortage_choice="original_only",
+                        original_shortage_request_id=reference)
+    mismatched = client.post(
+        "/api/generate", json=dict(continuation, scope="another"), headers=teacher,
+    )
+    assert mismatched.status_code == 409
+    approved = client.post("/api/generate", json=continuation, headers=teacher)
+    assert approved.status_code == 200, approved.text
+    assert approved.json() == []
+    replayed = client.post("/api/generate", json=continuation, headers=teacher)
+    assert replayed.status_code == 409
+    assert calls == ["generated"]
+
+
 @pytest.mark.parametrize("error_type", [RuntimeError, llm.LLMError])
 def test_generation_progress_redacts_non_sdk_errors(
     client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,

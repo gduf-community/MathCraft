@@ -143,12 +143,17 @@ def search(
     query_embedding: list[float],
     top_k: int,
     doc_id: str | None = None,
+    *,
+    source_version: str | None = None,
 ) -> list[dict]:
     """查询文档切片；不存在的集合返回空列表，存储故障上抛。"""
     col = get_collection(bank_id, create=False)
     if col is None:
         return []
     where: Where | None = {"doc_id": doc_id} if doc_id else None
+    if source_version is not None:
+        version_filter: Where = {"source_version": source_version}
+        where = {"$and": [where, version_filter]} if where is not None else version_filter
     with _operation("query"):
         res = col.query(query_embeddings=[query_embedding], n_results=top_k, where=where)
         metadata, documents, distances = res["metadatas"], res["documents"], res["distances"]

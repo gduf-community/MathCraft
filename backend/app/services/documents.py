@@ -68,7 +68,7 @@ def estimate_eta_minutes(filename: str, content: bytes) -> int:
 
 
 SIMPLIFIED_SUFFIX = "_知识点简化版"
-SIMPLIFIED_MANIFEST_VERSION = 3
+SIMPLIFIED_MANIFEST_VERSION = 4
 _PARSE_ERROR = "文档处理失败，请检查文件格式与内容后重新解析；仍失败请联系管理员"
 _SIMPLIFY_ERROR = "简化知识点文档生成失败，请检查文档结构或模型服务后重新解析"
 
@@ -97,8 +97,16 @@ def original_upload_path(doc: Document) -> dict[str, str] | None:
         rel = p.relative_to(BASE_DIR).as_posix()
     except ValueError:
         rel = p.as_posix()
-    stem = Path(doc.name).stem.replace(SIMPLIFIED_SUFFIX, "")
-    return {"rel": rel, "name": f"{stem}.pdf"}
+    return {"rel": rel, "name": original_document_name(doc)}
+
+
+def original_document_name(doc: Document) -> str:
+    """返回上传时的文件名，兼容旧扫描件只记录简化稿文件名的情况。"""
+    if doc.original_name:
+        return doc.original_name
+    if is_scanned_artifact(doc):
+        return f"{Path(doc.name).stem.removesuffix(SIMPLIFIED_SUFFIX)}.pdf"
+    return doc.name
 
 
 def queue_upload(
@@ -142,6 +150,8 @@ def queue_upload(
         id=doc_id,
         bank_id=bank_id,
         name=filename or f"{doc_id}{suffix}",
+        original_name=filename or f"{doc_id}{suffix}",
+        original_sha256=hashlib.sha256(content).hexdigest() if suffix == ".pdf" else None,
         format=UPLOAD_FORMATS[suffix],
         size_bytes=len(content),
         storage_path=rel_path,
@@ -318,39 +328,80 @@ def _ocr_markdown(
             token, file_path, result_dir, progress,
             cancel_check=lambda: _require_ingestion(db, document_id),
         )
-    _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
-               text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
     return markdown, result_dir
 
 
+_OCR_CHAPTER = re.compile(r"^第\s*[\d零〇一二三四五六七八九十百]+\s*[章篇]")
+_OCR_SECTION = re.compile(
+    r"^(?:第\s*[\d零〇一二三四五六七八九十百]+\s*节|§\s*\d|"
+    r"\d+(?:[.．]\d+)+(?:\s|[^\d.．]))"
+)
+_OCR_EXERCISES = re.compile(r"^(?:总?习题|练习|思考题|复习题|自测题|参考答案|答案与提示)")
+
+
+def _ocr_heading_level(level: int, title: str, headings: list[tuple[int, str]]) -> int:
+    """用章、节和习题语义恢复 MinerU 同级标题的层次。"""
+    if _OCR_CHAPTER.match(title):
+        return 1
+    if _OCR_SECTION.match(title):
+        return 2
+    if _OCR_EXERCISES.match(title):
+        return 3
+    if headings and headings[0][0] == 1 and _OCR_CHAPTER.match(headings[0][1]):
+        return max(3, level)
+    return level
+
+
 def _ordered_markdown_chunks(
-    markdown: str, pages: dict[str, int] | None = None,
+    markdown: str, pages: dict[str, int] | None = None, *, ocr: bool = False,
 ) -> list[Chunk]:
     """按 Markdown 正文顺序保存段落和标题，只有明确对应的段落补充页码。"""
     chunks: list[Chunk] = []
     headings: list[tuple[int, str]] = []
-    paragraph = 0
     chunk_type = "general"
-    blocks = re.split(r"\n[ \t]*\n", markdown.strip())
+    in_contents = False
+    blocks = knowledge_simplify.markdown_paragraphs(markdown)
     occurrences = Counter(" ".join(block.split()) for block in blocks)
-    for block in blocks:
-        if not block.strip():
-            continue
-        lines = block.strip().splitlines()
+    chapter_bodies: set[int] = set()
+    if ocr:
+        has_body = False
+        for index in range(len(blocks) - 1, -1, -1):
+            block = blocks[index]
+            has_body |= knowledge_simplify.has_effective_content(block)
+            heading = HEADING.match(block.partition("\n")[0])
+            if heading and (
+                _OCR_CHAPTER.match(heading[2]) or len(heading[1]) <= 2
+                and not (_OCR_SECTION.match(heading[2]) or _OCR_EXERCISES.match(heading[2]))
+            ):
+                if has_body:
+                    chapter_bodies.add(index + 1)
+                has_body = False
+    for paragraph, block in enumerate(blocks, 1):
+        lines = block.splitlines()
         if heading := HEADING.match(lines[0]):
             level, title = len(heading[1]), heading[2].strip()
+            if ocr:
+                if knowledge_simplify.is_contents_title(title):
+                    in_contents = True
+                    continue
+                level = _ocr_heading_level(level, title, headings)
+                if in_contents:
+                    if paragraph not in chapter_bodies:
+                        continue
+                    in_contents = False
             headings = [(depth, text) for depth, text in headings if depth < level]
             headings.append((level, title))
             chunk_type = "general"
+        if in_contents:
+            continue
         if ANSWER_START.match(lines[0]):
             chunk_type = "answer"
         elif SECTION_NO.match(lines[0]) or SOURCE_QUESTION_NO.match(lines[0]):
             chunk_type = "question"
-        paragraph += 1
         key = " ".join(block.split())
         page = pages.get(key) if pages and occurrences[key] == 1 else None
         meta = {
-            "section": " > ".join(title for _, title in headings),
+            "section": (" / " if ocr else " > ").join(title for _, title in headings),
             "paragraph": paragraph,
             "page": page,
             "chunk_type": chunk_type,
@@ -362,7 +413,7 @@ def _ordered_markdown_chunks(
 def _publish_source(
     db: Session, doc: Document, chunks: list[Chunk], source: RetrievalSource,
     *, shared: bool = False, artifact: str | None = None,
-) -> None:
+) -> str:
     if not chunks:
         raise ValueError("index source has no chunks")
     version = new_id("src")
@@ -374,6 +425,11 @@ def _publish_source(
             has_simplified=shared or source == "simplified",
             section=chunk.meta.get("section", ""),
             page=chunk.meta.get("page"), paragraph=chunk.meta.get("paragraph"),
+            original_source_version=chunk.meta.get("original_source_version"),
+            original_paragraph_start=chunk.meta.get("original_paragraph_start"),
+            original_paragraph_end=chunk.meta.get("original_paragraph_end"),
+            original_page_start=chunk.meta.get("original_page_start"),
+            original_page_end=chunk.meta.get("original_page_end"),
             chunk_type=chunk.meta.get("chunk_type", "general"),
             text=chunk.text, tokens=tokenize(chunk.text), char_count=len(chunk.text),
         )
@@ -383,8 +439,7 @@ def _publish_source(
     if source == "simplified" or shared:
         display_name = doc.name
     else:
-        original = original_upload_path(doc)
-        display_name = original["name"] if original else doc.name
+        display_name = original_document_name(doc)
 
     model = current_snapshot().config.embedding_model
     _set_stage(db, doc, "embedding", f"正在向量化（{model}，共 {len(chunks)} 块）",
@@ -413,7 +468,7 @@ def _publish_source(
                 doc.storage_path = path.relative_to(BASE_DIR).as_posix()
             except ValueError:
                 doc.storage_path = path.as_posix()
-            base_name = Path(doc.name).stem.removesuffix(SIMPLIFIED_SUFFIX)
+            base_name = Path(original_document_name(doc)).stem
             doc.name = f"{base_name}{SIMPLIFIED_SUFFIX}.md"
             doc.format = "MD"
             doc.size_bytes = path.stat().st_size
@@ -437,6 +492,7 @@ def _publish_source(
             ),
         ).scalar() or 0
         db.commit()
+        return version
     except Exception:
         db.rollback()
         if artifact_path is not None:
@@ -452,11 +508,88 @@ def _publish_source(
         raise
 
 
+def _simplified_chunks(
+    markdown: str, ranges: dict[int, tuple[int, int]],
+    original: list[Chunk], original_version: str | None, paragraph_count: int,
+) -> list[Chunk]:
+    """为简化正文附加原文段落范围及可验证的物理页码。"""
+    pages = {chunk.meta["paragraph"]: chunk.meta.get("page") for chunk in original}
+    effective = {
+        chunk.meta["paragraph"] for chunk in original
+        if knowledge_simplify.has_effective_content(chunk.text)
+    }
+    chunks = _ordered_markdown_chunks(markdown)
+    body = False
+    result = []
+    for chunk in chunks:
+        if chunk.text == "---":
+            body = True
+            continue
+        paragraph = chunk.meta["paragraph"]
+        location = ranges.get(paragraph)
+        if location is None:
+            if body and knowledge_simplify.has_effective_content(chunk.text):
+                raise knowledge_simplify.SimplifyContentError("summary source range missing")
+            continue
+        start, end = location
+        if not (
+            body and 1 <= start <= end <= paragraph_count
+            and any(i in effective for i in range(start, end + 1))
+        ):
+            raise knowledge_simplify.SimplifyContentError("summary source range invalid")
+        located_pages = [
+            page for i in range(start, end + 1) if isinstance(page := pages.get(i), int)
+        ]
+        if len(located_pages) == end - start + 1:
+            chunk.meta["original_page_start"] = min(located_pages)
+            chunk.meta["original_page_end"] = max(located_pages)
+        chunk.meta.update(
+            original_source_version=original_version,
+            original_paragraph_start=start, original_paragraph_end=end,
+        )
+        result.append(chunk)
+    if not result or len(result) != len(ranges) or not any(
+        knowledge_simplify.has_effective_content(chunk.text) for chunk in result
+    ):
+        raise knowledge_simplify.SimplifyContentError("summary contains no linked content")
+    return result
+
+
+def _cached_simplified(
+    folder: Path, identity: dict[str, object], manifest_name: str,
+) -> tuple[str, dict[int, tuple[int, int]]] | None:
+    cached = mineru._read_markdown_cache(folder, identity, manifest_name=manifest_name)
+    if cached is None:
+        return None
+    markdown, _, manifest = cached
+    ranges = manifest.get("paragraph_ranges")
+    if (
+        not isinstance(ranges, dict)
+        or mineru.paragraph_ranges_hash(ranges) != manifest.get("paragraph_ranges_sha256")
+    ):
+        return None
+    result: dict[int, tuple[int, int]] = {}
+    for paragraph, bounds in ranges.items():
+        if (
+            not re.fullmatch(r"[1-9]\d{0,8}", paragraph)
+            or not isinstance(bounds, list) or len(bounds) != 2
+            or any(type(bound) is not int for bound in bounds)
+        ):
+            return None
+        result[int(paragraph)] = bounds[0], bounds[1]
+    return markdown, result
+
+
 def _publish_scanned_sources(
     db: Session, doc: Document, markdown: str, pages: dict[str, int], deepseek_api_key: str | None,
 ) -> None:
+    original = _ordered_markdown_chunks(markdown, pages, ocr=True)
+    paragraph_count = len(knowledge_simplify.markdown_paragraphs(markdown))
+    original_version = None
     try:
-        _publish_source(db, doc, _ordered_markdown_chunks(markdown, pages), "original")
+        if not any(knowledge_simplify.has_effective_content(chunk.text) for chunk in original):
+            raise knowledge_simplify.SimplifyContentError("OCR contains no effective content")
+        original_version = _publish_source(db, doc, original, "original")
     except _IngestionStopped:
         raise
     except Exception as exc:
@@ -472,32 +605,37 @@ def _publish_scanned_sources(
             "version": SIMPLIFIED_MANIFEST_VERSION, "kind": "knowledge_simplified",
             "ocr_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         }
-        cached = mineru._read_cached_markdown(
-            simplified_path.parent, identity, manifest_name=manifest_name,
-        )
+        cached = _cached_simplified(simplified_path.parent, identity, manifest_name)
+        if cached is not None:
+            try:
+                simplified, ranges = cached
+                chunks = _simplified_chunks(
+                    simplified, ranges, original, original_version, paragraph_count,
+                )
+            except knowledge_simplify.SimplifyContentError:
+                logger.warning("Simplified cache rejected document=%s type=InvalidSourceRange",
+                               doc.id)
+                cached = None
         if cached is None:
             def progress(done: int, total: int) -> None:
                 _set_stage(db, doc, "chunking", f"正在概括知识点（{done}/{total} 章）",
                            65 + int(10 * done / max(1, total)))
 
-            original_file = original_upload_path(doc)
-            name = original_file["name"] if original_file else doc.name
+            ranges = {}
             simplified, _ = knowledge_simplify.build_simplified_markdown(
-                markdown, name, progress, api_key=deepseek_api_key,
+                markdown, original_document_name(doc), progress, api_key=deepseek_api_key,
+                source_ranges=ranges,
             )
-            if not simplified.strip():
-                raise ValueError("empty simplified artifact")
+            chunks = _simplified_chunks(
+                simplified, ranges, original, original_version, paragraph_count,
+            )
             _require_ingestion(db, doc.id, lock=True)
             mineru._publish_markdown(
                 simplified_path.parent, simplified, identity, relative=Path(simplified_path.name),
-                manifest_name=manifest_name,
+                manifest_name=manifest_name, paragraph_ranges=ranges,
             )
             db.commit()
-        else:
-            simplified = cached[0]
-        _publish_source(
-            db, doc, _ordered_markdown_chunks(simplified), "simplified", artifact=simplified,
-        )
+        _publish_source(db, doc, chunks, "simplified", artifact=simplified)
     except _IngestionStopped:
         raise
     except Exception as exc:
@@ -556,27 +694,49 @@ def run_ingestion(
         try:
             _require_ingestion(db, document_id)
             original = original_upload_path(doc)
-            if original is None and is_scanned_artifact(doc):
-                message = "原始 PDF 已不存在，无法验证并重新解析 OCR 原文"
-                doc.original_error = message
-                _fail(db, doc, message)
-                return
             file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
-            if not file_path.is_file():
+            missing_pdf = (original is None and is_scanned_artifact(doc)) or (
+                file_path.suffix.lower() == ".pdf" and not file_path.is_file()
+                and (doc.is_scanned or doc.text_source == "ocr")
+            )
+            if missing_pdf:
+                ocr_root = settings.ocr_path().resolve()
+                result_dir = ocr_root / doc.id
+                cached = None
+                if result_dir.resolve() == result_dir and result_dir.parent == ocr_root:
+                    cached = mineru.read_cached_without_pdf(
+                        result_dir, page_count=doc.page_count, source_sha256=doc.original_sha256,
+                    )
+                if cached is None:
+                    message = "原始 PDF 已不存在，且没有通过校验的全文 OCR 缓存"
+                    doc.original_error = message
+                    doc.simplified_error = message
+                    _fail(db, doc, message)
+                    return
+                markdown, doc.page_count, pages = cached
+                doc.is_scanned = True
+            elif not file_path.is_file():
                 message = "源文件不存在"
                 doc.original_error = message
                 doc.simplified_error = message
                 _fail(db, doc, message)
                 return
 
-            if file_path.suffix.lower() == ".pdf":
+            elif file_path.suffix.lower() == ".pdf":
                 doc.is_scanned, doc.page_count = mineru.detect_scanned_pdf(file_path)
             else:
                 doc.is_scanned, doc.page_count = False, None
             if doc.is_scanned:
-                markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
-                                                     mineru_token)
-                pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
+                if not missing_pdf:
+                    markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
+                                                         mineru_token)
+                    pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
+                    if doc.original_sha256 is None:
+                        with file_path.open("rb") as pdf:
+                            doc.original_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
+                doc.original_name = original_document_name(doc)
+                _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
+                           text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
                 _publish_scanned_sources(db, doc, markdown, pages, deepseek_api_key)
             else:
                 _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",

@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -28,6 +28,10 @@ SECTION_SLICE_LIMIT = 20000
 
 class SimplifyServiceError(RuntimeError):
     """LLM 服务不可用（余额不足 / 鉴权失败 / 超时等），调用方应标记失败而非静默降级。"""
+
+
+class SimplifyContentError(ValueError):
+    """源小节或简化分段缺少有效内容。"""
 
 
 def _ws_regex(keyword: str) -> re.Pattern:
@@ -117,14 +121,18 @@ def _chat_text(messages: list[dict], max_tokens: int = 8192, max_retries: int = 
         except openai.APIStatusError as exc:
             status = exc.status_code
             if status < 500 and status != 429:
-                raise SimplifyServiceError(f"DeepSeek 服务拒绝（HTTP {status}）：{exc}") from exc
+                logger.warning("DeepSeek summary request rejected attempts=%d type=%s status=%d",
+                               attempt + 1, type(exc).__name__, status)
+                raise SimplifyServiceError(f"DeepSeek 服务拒绝（HTTP {status}）") from exc
             last = exc
         except (openai.APIConnectionError, openai.APITimeoutError) as exc:
             last = exc
         except Exception as exc:  # noqa: BLE001
             last = exc
         time.sleep(8 * (attempt + 1))
-    raise SimplifyServiceError(f"DeepSeek 调用失败：{last}")
+    logger.warning("DeepSeek summary requests exhausted attempts=%d type=%s",
+                   max_retries + 1, type(last).__name__)
+    raise SimplifyServiceError("DeepSeek 调用失败") from last
 
 
 def _chat_json(messages: list[dict], max_tokens: int = 16384,
@@ -294,6 +302,72 @@ _HEADING_DECORATION = re.compile(r"^(?:\\?[*＊_·]+\s*)+")
 _TOC_PAGE_LEADER = re.compile(r"[.．·…⋯。]{2,}\s*\d+\s*$")
 _PAGE_FOLIO = re.compile(r"[\s\d.．·…⋯。*_=—–－\-]+")
 _OCR_LINE = re.compile(r"[^\n]+")
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+_CONTENTS_TITLE = re.compile(r"^(?:目\s*[录錄]|table of contents|contents)(?:\s*[:：])?$", re.I)
+_PLACEHOLDER = re.compile(
+    r"未(?:能)?(?:定位|检索|找到|生成|识别|提取|提供)|暂无|没有(?:对应|检索到|可用|相关)"
+    r"|内容缺失|待(?:补充|完善|生成)|请重新解析|^\s*(?:todo|tbd|n/a)\b",
+    re.I,
+)
+_NAVIGATION_ENTRY = re.compile(
+    r"^(?:[-*+]\s+)?(?:第\s*[\d一二三四五六七八九十百]+\s*[章节篇]|§\s*\d+|\d+(?:[.．]\d+)+)"
+    r"\s*\S.{0,65}\s+\d{1,4}$"
+)
+_BARE_NUMBERED_TITLE = re.compile(
+    r"^(?:[-*+]\s+)?\**第\s*[\d零〇一二三四五六七八九十百]+\s*[章节篇]"
+    r"[^。；，：？！=]{0,60}$"
+)
+
+
+def markdown_paragraphs(markdown: str) -> list[str]:
+    """返回与原文检索共用的一基段落序列。"""
+    return [block.strip() for block in _PARAGRAPH_BREAK.split(markdown.strip()) if block.strip()]
+
+
+def is_contents_title(title: str) -> bool:
+    """匹配 OCR 标记的目录标题。"""
+    return bool(_CONTENTS_TITLE.fullmatch(title.strip()))
+
+
+def _is_body_line(line: str) -> bool:
+    text = re.sub(r"</?[^>]+>|!\[[^\]]*\]\([^)]*\)", "", line).strip()
+    if (not text or text.startswith(("#", "<!--", "![")) or _PAGE_FOLIO.fullmatch(text)
+            or _TOC_PAGE_LEADER.search(text) or _NAVIGATION_ENTRY.match(text)
+            or is_contents_title(text) or _PLACEHOLDER.search(text)
+            or _BARE_NUMBERED_TITLE.fullmatch(text)
+            or re.fullmatch(r"(?:[-*+]\s+)?\[[^]]+\]\(#[^)]+\)", text)):
+        return False
+    return bool(re.search(r"[A-Za-z\u3400-\u9fff]|[=<>≤≥∈∑∫√]", text))
+
+
+def has_effective_content(markdown: str) -> bool:
+    """确认正文至少含一条有效文本或公式，过滤目录条目与占位文案。"""
+    return any(_is_body_line(line) for line in markdown.splitlines())
+
+
+def _validated_sections(markdown: str, expected: list[dict]) -> dict[str, str]:
+    """逐节验证指定分段的结果，过滤目录页和正文中的占位段落。"""
+    headings = list(re.finditer(r"^###[ \t]+([^\n]+)", markdown, flags=re.M))
+    if any(is_contents_title(heading[1]) for heading in headings):
+        return {}
+    keys = {_norm_title(_clean_heading(section["title"])) for section in expected}
+    result: dict[str, str] = {}
+    for index, heading in enumerate(headings):
+        key = _norm_title(_clean_heading(heading[1]))
+        if key not in keys:
+            continue
+        stop = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        paragraphs = []
+        for paragraph in markdown_paragraphs(markdown[heading.end():stop]):
+            lines = paragraph.splitlines()
+            if any(_PLACEHOLDER.search(line) for line in lines):
+                continue
+            if has_effective_content(paragraph) or all(line.startswith("#### ") for line in lines):
+                paragraphs.append(paragraph)
+        body = "\n\n".join(paragraphs)
+        if has_effective_content(body):
+            result[key] = body
+    return result
 
 
 class _TitleSpan(NamedTuple):
@@ -343,8 +417,7 @@ def _has_section_body(
         end = min(end, section_starts[following])
     for line in _OCR_LINE.finditer(corpus, span.end, end):
         text = line[0].strip()
-        if (text and line.start() not in chapter_starts and not text.startswith("#")
-                and not _TOC_PAGE_LEADER.search(text) and not _PAGE_FOLIO.fullmatch(text)):
+        if line.start() not in chapter_starts and _is_body_line(text):
             return True
     return False
 
@@ -510,7 +583,7 @@ def _section_parts(section: dict, corpus: str) -> list[dict]:
         parts.append({**section, "_slice": [start, stop]})
         start = stop
     parts.append({**section, "_slice": [start, end]})
-    return parts
+    return [part for part in parts if has_effective_content(corpus[slice(*part["_slice"])])]
 
 
 def _plan_batches(chapter: dict, corpus: str) -> list[list[dict]]:
@@ -560,32 +633,6 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
     return sanitize_chapter(md), usage
 
 
-def _assemble_chapter(chapter: dict, batch_mds: list[str]) -> str:
-    """按原书顺序组装小节，并忽略目录外的模型输出。"""
-    sections: dict[str, list[str]] = {}
-    for md in batch_mds:
-        headings = list(re.finditer(r"^###[ \t]+([^\n]+)", md, flags=re.M))
-        for index, heading in enumerate(headings):
-            stop = headings[index + 1].start() if index + 1 < len(headings) else len(md)
-            title = _norm_title(_clean_heading(heading.group(1)))
-            body = md[heading.end():stop].strip()
-            if title and body:
-                sections.setdefault(title, []).append(body)
-
-    output = []
-    for section in chapter.get("sections") or []:
-        title = _clean_heading(section.get("title") or "")
-        if not title:
-            continue
-        if not section.get("_slice"):
-            body = "（本节未检索到原文片段）"
-        else:
-            paragraphs = sections.get(_norm_title(title), [])
-            body = "\n\n".join(dict.fromkeys(paragraphs)) or "（本节内容未能生成，请重新解析后查看）"
-        output.append(f"### {title}\n\n{body}")
-    return "\n\n".join(output)
-
-
 def json_dumps_chapter(chapter: dict) -> str:
     return json.dumps(
         {"title": chapter["title"],
@@ -596,14 +643,23 @@ def json_dumps_chapter(chapter: dict) -> str:
 
 def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
                               on_progress: Callable[[int, int], None] | None = None,
-                              *, api_key: str | None = None) -> tuple[str, dict]:
+                              *, api_key: str | None = None,
+                              source_ranges: dict[int, tuple[int, int]] | None = None,
+                              ) -> tuple[str, dict]:
     """完整简化流程：清洗 → 提目录 → 按节定位 → 按章概括 → 组装。
 
     返回 (简化文档 Markdown, LLM 用量统计)。目录提取失败或 LLM 服务不可用时抛异常，
     由调用方决定失败或回退策略。on_progress(已完成章数, 总章数) 用于汇报概括进度。
     api_key 为本次操作者的有效凭据，显式传入并发子任务；为空时沿用服务端默认。
     """
-    corpus = "\n" + clean_ocr_text(ocr_markdown)
+    original_paragraphs = markdown_paragraphs(ocr_markdown)
+    cleaned = [clean_ocr_text(paragraph) for paragraph in original_paragraphs]
+    starts: list[int] = []
+    offset = 1
+    for paragraph in cleaned:
+        starts.append(offset)
+        offset += len(paragraph) + 2
+    corpus = "\n" + "\n\n".join(cleaned)
     toc, usage = _parse_toc(corpus[:TOC_HEAD_CHARS], api_key=api_key)
     chapters = toc.get("chapters") or []
     if not chapters:
@@ -615,20 +671,35 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     tasks: list[tuple[int, int, dict, list[dict]]] = []
     chapter_totals = [0] * len(chapters)
     for ci, chapter in enumerate(chapters):
+        if not chapter["sections"]:
+            raise SimplifyContentError("chapter contains no sections")
+        for si, section in enumerate(chapter["sections"]):
+            bounds = section.get("_slice")
+            if not bounds or not has_effective_content(corpus[slice(*bounds)]):
+                logger.warning(
+                    "Simplification rejected chapter=%d section=%d attempts=0 type=MissingSource",
+                    ci + 1, si + 1,
+                )
+                raise SimplifyContentError("section source has no effective content")
         for bi, batch in enumerate(_plan_batches(chapter, corpus)):
             tasks.append((ci, bi, chapter, batch))
             chapter_totals[ci] += 1
 
-    batch_results: dict[int, dict[int, str]] = {i: {} for i in range(len(chapters))}
+    batch_results: dict[tuple[int, int], dict[str, str]] = {}
     chapter_done = [0] * len(chapters)
     done_chapters = 0
     with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
-        futures = {pool.submit(_summarize_batch, ch, batch, corpus, api_key=api_key): (ci, bi)
+        futures = {pool.submit(_summarize_batch, ch, batch, corpus, api_key=api_key): (ci, bi, batch)
                    for ci, bi, ch, batch in tasks}
         for fut in as_completed(futures):
-            ci, bi = futures[fut]
-            md, u = fut.result()
-            batch_results[ci][bi] = md
+            ci, bi, batch = futures[fut]
+            try:
+                md, u = fut.result()
+            except SimplifyServiceError as exc:
+                logger.warning("Simplification failed chapter=%d batch=%d attempts=1 type=%s",
+                               ci + 1, bi + 1, type(exc).__name__)
+                raise
+            batch_results[ci, bi] = _validated_sections(md, batch)
             usage = _add_usage(usage, u)
             chapter_done[ci] += 1
             if chapter_done[ci] == chapter_totals[ci]:
@@ -636,27 +707,31 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
                 if on_progress is not None:
                     on_progress(done_chapters, len(chapters))
 
+    segments: dict[tuple[int, str], list[tuple[str, tuple[int, int]]]] = {}
     for ci, bi, chapter, batch in tasks:
-        batch_md = batch_results[ci][bi]
-        written = {
-            _norm_title(match.group(1))
-            for match in re.finditer(r"^###[ \t]+(.+)$", batch_md, flags=re.M)
-        }
-        for section in batch:
-            title = section["title"]
-            if not section.get("_slice") or _norm_title(title) in written:
-                continue
-            try:
-                md, u = _summarize_batch(chapter, [section], corpus, api_key=api_key)
-                batch_results[ci][bi] += "\n\n" + md
+        for pi, section in enumerate(batch):
+            title = _norm_title(_clean_heading(section["title"]))
+            body = batch_results[ci, bi].get(title)
+            if not body:
+                try:
+                    md, u = _summarize_batch(chapter, [section], corpus, api_key=api_key)
+                except SimplifyServiceError as exc:
+                    logger.warning(
+                        "Simplification failed chapter=%d batch=%d segment=%d attempts=2 type=%s",
+                        ci + 1, bi + 1, pi + 1, type(exc).__name__,
+                    )
+                    raise
+                body = _validated_sections(md, [section]).get(title)
                 usage = _add_usage(usage, u)
-            except SimplifyServiceError:
-                logger.warning("补写小节失败，服务不可用")
-
-    chapter_docs = []
-    for ci, chapter in enumerate(chapters):
-        batch_mds = [md for _bi, md in sorted(batch_results[ci].items())]
-        chapter_docs.append(f"## {chapter['title']}\n\n{_assemble_chapter(chapter, batch_mds)}")
+            if not body:
+                logger.warning(
+                    "Simplification rejected chapter=%d batch=%d segment=%d attempts=2 type=EmptyContent",
+                    ci + 1, bi + 1, pi + 1,
+                )
+                raise SimplifyContentError("section segment has no effective summary")
+            start, end = section["_slice"]
+            bounds = (max(1, bisect_right(starts, start)), bisect_left(starts, end))
+            segments.setdefault((ci, title), []).append((body, bounds))
 
     lines = [f"# 《{Path(source_name).stem}》知识点简化版", "",
              "> 根据 OCR 正文按原书章、节自动归纳。"
@@ -668,8 +743,17 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
         for s in c.get("sections") or []:
             st = (s.get("title") or "").strip().lstrip("*- ").strip()
             lines.append(f"  - {st}")
-    lines.append("")
-    lines.append("---")
-    for doc in chapter_docs:
-        lines.append(doc)
-    return "\n".join(lines) + "\n", usage
+    paragraphs = markdown_paragraphs("\n".join(lines))
+    paragraphs.append("---")
+    ranges: dict[int, tuple[int, int]] = {}
+    for ci, chapter in enumerate(chapters):
+        paragraphs.append(f"## {chapter['title']}")
+        for section in chapter["sections"]:
+            paragraphs.append(f"### {section['title']}")
+            for body, bounds in segments[ci, _norm_title(_clean_heading(section["title"]))]:
+                for paragraph in markdown_paragraphs(body):
+                    paragraphs.append(paragraph)
+                    ranges[len(paragraphs)] = bounds
+    if source_ranges is not None:
+        source_ranges.update(ranges)
+    return "\n\n".join(paragraphs) + "\n", usage

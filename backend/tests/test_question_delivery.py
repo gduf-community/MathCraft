@@ -83,6 +83,7 @@ def test_original_shortage_during_refill_preserves_other_group_delivery():
     difficulty = Difficulty.mid
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-doc", difficulty=difficulty, source_mode="original",
+        original_shortage_choice="original_only",
         types=[
             TypeCount(type=QuestionType.single, count=2),
             TypeCount(type=QuestionType.blank, count=1),
@@ -90,6 +91,7 @@ def test_original_shortage_during_refill_preserves_other_group_delivery():
     )
     initial = _candidate("首轮单选题", QuestionType.single, difficulty)
     blank = _candidate("材料填空题", QuestionType.blank, difficulty)
+    initial.classification = blank.classification = "original"
     refill_requests = []
 
     def generate(refill_params, stems, progress, on_failure):
@@ -115,6 +117,29 @@ def test_original_shortage_during_refill_preserves_other_group_delivery():
             rejections={}, generation_events={"首轮候选产出不足": 1},
         ),
     }
+
+
+def test_variant_failure_keeps_original_found_in_same_refill(monkeypatch):
+    monkeypatch.setattr("app.services.question_delivery.MAX_REFILL_ROUNDS", 1)
+    kind, tier = QuestionType.single, Difficulty.mid
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", source_mode="original",
+        original_shortage_choice="fill_with_variants",
+        types=[TypeCount(type=kind, difficulty=tier, count=2)],
+    )
+    original = _candidate("补取的材料原题", kind, tier)
+    original.classification = "original"
+
+    def generate(pending, *_args):
+        if pending.variants_only:
+            raise ValueError("合成变式生成失败")
+        return [original]
+
+    delivered, _, groups = review_with_refill([], params, 2, [], _accept, generate)
+
+    assert delivered == [original]
+    assert groups[0].missing == 1
+    assert groups[0].generation_events["生成未返回可用候选题"] == 1
 
 
 def _accept(

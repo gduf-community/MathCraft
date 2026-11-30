@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.schemas.question import GenerateParams, Question, TypeCount
+from app.services import question_review
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats
 from app.services.rag import chat_flow, question_gen
@@ -17,6 +18,17 @@ def _block(index, text, *, page=None, paragraph=None, source="original"):
         "document_id": "doc", "doc_name": "教材.pdf", "source_version": "src-1",
         "page": page, "paragraph": paragraph, "text": text,
     }
+
+
+def _deliver(pool, params, review=None, *, preapproved_originals=None):
+    return review_with_refill(
+        pool, params, sum(item.count for item in params.types), None,
+        review or (lambda questions, *_args: (questions, ReviewStats())),
+        lambda pending, stems, progress, on_failure: question_gen.generate_questions(
+            pending, "教材.pdf", existing_stems=stems,
+        ),
+        preapproved_originals=preapproved_originals,
+    )
 
 
 def test_original_uses_ordered_source_preserves_options_and_reports_scoped_partials(monkeypatch):
@@ -33,9 +45,10 @@ def test_original_uses_ordered_source_preserves_options_and_reports_scoped_parti
         kb_id="bank", doc_id="doc", scope="第1章", source_mode="original",
         types=[TypeCount(type="single", count=2)],
     )
-    with pytest.raises(question_gen.NeedConfirmError) as caught:
-        question_gen.generate_questions(params, "教材.pdf")
+    candidates = question_gen.generate_questions(params, "教材.pdf")
     ordered.assert_called_once_with("bank", "doc", source="original")
+    with pytest.raises(question_gen.NeedConfirmError) as caught:
+        _deliver(candidates, params)
     shortage = caught.value.shortage
     assert shortage is not None
     group, = shortage.groups
@@ -69,14 +82,83 @@ def test_source_location_and_missing_option_are_required(monkeypatch):
         kb_id="bank", doc_id="doc", source_mode="original",
         types=[TypeCount(type="blank", count=1), TypeCount(type="single", count=1)],
     )
+    candidates = question_gen.generate_questions(params, "教材.pdf")
     with pytest.raises(question_gen.NeedConfirmError) as caught:
-        question_gen.generate_questions(params, "教材.pdf")
+        _deliver(candidates, params)
     assert caught.value.shortage is not None
     blank, single = caught.value.shortage.groups
     assert blank.available == 1
     assert blank.items[0].provenance.paragraph == 1
     assert single.available == 0
     assert single.reasons == {"原题选项缺失或顺序无法核对": 1, "缺少原文页码或章节段落": 1}
+
+
+def test_numbered_proof_keeps_subquestions_and_discards_solution():
+    blocks = [
+        _block(0, "# 第一章 数列\n## 1.1 证明题\n第1题 设 $a_n>0$。\n"
+                  "（1）证明 $a_n$ 单调。\n（2）证明 $a_n$ 有界。", page=3),
+        _block(1, "证明：以下是教材解答。\n（1）先取极限。\n"
+                  "第2题\n证明：任意有限集合均为可数集。\n", page=4),
+    ]
+    first, second = extract_source_exercises(
+        blocks, "第1章", lambda: None, complete_document=True,
+    )
+    assert first.stem.endswith("（1）证明 $a_n$ 单调。\n（2）证明 $a_n$ 有界。")
+    assert second.stem == "证明：任意有限集合均为可数集。"
+    assert all(item.item.reason is None for item in (first, second))
+
+
+def test_choice_labels_inside_formulas_and_incomplete_option_math():
+    blocks = [_block(0, "# 选择题\n1. 设 $x=1$，选择正确式子。\n"
+                     r"A. $\text{B. }x=1$ B. $x=2$" "\n"
+                     "2. 选择正确式子。\nA. $x=1$ " r"B. $\frac{1}{2$",
+                     page=3)]
+    first, second = extract_source_exercises(blocks, "", lambda: None, complete_document=True)
+    assert [(option.label, option.text) for option in first.options] == [
+        ("A", r"$\text{B. }x=1$"), ("B", "$x=2$"),
+    ]
+    assert first.item.reason is None
+    assert second.item.reason == "题面公式不完整"
+
+
+def test_confirm_reuses_only_approved_originals_from_same_scope(monkeypatch):
+    ordered = Mock(return_value=[
+        _block(0, "# 第一章 加法\n1. 计算 $1+2$。\n2. 计算 $3+4$。", page=2),
+    ])
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", scope="第一章", source_mode="original",
+        source_version="src-1", types=[TypeCount(type="compute", count=2)],
+    )
+    candidates = question_gen.generate_questions(params, "教材.pdf")
+    ordered.assert_called_once_with("bank", "doc", source="original", source_version="src-1")
+
+    def review(questions, *_args):
+        first, rejected = questions
+        return [first.model_copy(update={"answer": "3", "analysis": "两数之和为 3。"})], ReviewStats(
+            rejections={(first.type, first.difficulty): {"难度不符": 1}},
+            candidate_rejections={rejected.id: "难度不符"},
+        )
+
+    with pytest.raises(question_gen.NeedConfirmError) as caught:
+        _deliver(candidates, params, review)
+    approved, = caught.value.approved_questions
+    group, = caught.value.shortage.groups
+    assert group.available == 1
+    assert {item.question_number: item.reason for item in group.items} == {"1": None, "2": "难度不符"}
+    assert approved.id == candidates[0].id
+    assert [q.id for q in question_gen.generate_questions(params, "教材.pdf")] == [
+        q.id for q in candidates
+    ]
+    confirmed = params.model_copy(update={"original_shortage_choice": "original_only"})
+    review_again = Mock(side_effect=AssertionError("approved originals should not be re-reviewed"))
+    result, _, groups = _deliver([], confirmed, review_again, preapproved_originals=[approved])
+    assert result == [approved] and groups[0].missing == 1
+    for update in ({"scope": "第二章"}, {"kb_id": "other"}, {"source_version": "src-2"}):
+        changed = confirmed.model_copy(update=update)
+        result, _, groups = _deliver([], changed, review_again, preapproved_originals=[approved])
+        assert result == [] and groups[0].missing == 2
+    review_again.assert_not_called()
 
 
 def test_variant_refill_requires_explicit_confirmation_and_only_fills_deficit(monkeypatch):
@@ -152,3 +234,60 @@ def test_generated_question_classification_requires_verified_source_relation(
     )
     assert question.classification == classification
     assert question.provenance == (source.item.provenance if related else None)
+
+
+def test_variant_choice_options_survive_review_and_repair_rechecks_source(monkeypatch):
+    source, = extract_source_exercises([
+        _block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1),
+    ], "", lambda: None, complete_document=True)
+    tc = TypeCount(type="single", count=1)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", source_mode="variant_data", types=[tc],
+    )
+    monkeypatch.setattr(question_gen.llm, "chat_stream", lambda *_args, **_kwargs: iter([
+        json.dumps({"questions": [{
+            "type": "single", "stem": source.stem,
+            "options": [{"label": "A", "text": "$2+2=4$"}, {"label": "B", "text": "$2+2=6$"}],
+        }]}),
+    ]))
+    verdict = Mock(return_value={"is_variant": True})
+    monkeypatch.setattr(question_gen.llm, "chat_json", verdict)
+    candidate, = question_gen._gen_batch(
+        tc, params, "教材.pdf", "", 1, [], False, None, [], "", variant_source=source,
+    )
+    comparison = json.loads(verdict.call_args.args[0][-1]["content"])
+    assert comparison["candidate"]["options"][0]["text"] == "$2+2=4$"
+    assert candidate.options[0].text == "$2+2=4$"
+
+    monkeypatch.setattr(
+        question_review, "_check_candidate",
+        Mock(side_effect=[question_review._Finding("解析不成立", "需要修订"), None]),
+    )
+    repaired = candidate.model_copy(update={"stem": "改考其他知识点。"})
+    monkeypatch.setattr(question_review, "_repair", Mock(return_value=repaired))
+    verdict.return_value = {"is_variant": False}
+    result = question_review._review_candidate(candidate, params, None, None)
+    assert result.question.classification == "innovative"
+    assert result.question.provenance is None
+
+
+def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch):
+    original = Mock(return_value=[_block(0, "1. 计算 $1+2$。", page=2)])
+    simplified = Mock(return_value=[{"text": "加法规则"}])
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", original)
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", simplified)
+    monkeypatch.setattr(question_gen, "_plan_points", lambda *args, **kwargs: [])
+    nominate = Mock(return_value=[Question(type="compute", stem="计算 $2+3$。")])
+    monkeypatch.setattr(question_gen, "_gen_batch", nominate)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", scope="全文", source_mode="variant_data", variants_only=True,
+        source_version="summary-1", original_version="src-1", simplified_version="summary-1",
+        types=[TypeCount(type="compute", count=1)],
+    )
+
+    question, = question_gen.generate_questions(params, "教材.pdf")
+
+    original.assert_called_once_with("bank", "doc", source="original", source_version="src-1")
+    assert simplified.call_args.kwargs == {"source": "simplified", "source_version": "summary-1"}
+    assert nominate.call_args.kwargs["variant_source"].item.provenance.source_version == "src-1"
+    assert question.stem == "计算 $2+3$。"

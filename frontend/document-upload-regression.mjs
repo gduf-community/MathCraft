@@ -110,8 +110,9 @@ async function mount(mode = 'create', memberRole = 'creator', documents = []) {
       downloadDocument:() => {},
       openPdfDocument:() => {},
       reprocessDocument:(_id, docId) => {
-        h.apiDocs = h.apiDocs.map(doc => doc.id === docId
-          ? {...doc, status:'parsing', stage:'重新排队', progress:0, error_message:null} : doc)
+        const queued = {status:'parsing', stage:'重新排队', progress:0}
+        h.apiDocs = h.apiDocs.map(doc => doc.id === docId ? {...doc, ...queued, error_message:null} : doc)
+        return queued
       },
     }
     h.invoke = async (name, args) => {
@@ -348,7 +349,9 @@ function fixture(id, format = 'TXT', status = 'ready') {
   }
 
   for (const mode of ['edit', 'view']) {
-    const documents = [fixture('failed', 'PDF', 'failed'), fixture('plain', 'TXT'), fixture('markdown', 'MD'), fixture('word', 'DOCX'), fixture('sheet', 'XLSX')]
+    const partial = {...fixture('markdown', 'MD'), original_status:'ready',
+      simplified_status:'unavailable', simplified_error:'合成简化稿解析错误'}
+    const documents = [fixture('failed', 'PDF', 'failed'), fixture('plain', 'TXT'), partial, fixture('word', 'DOCX'), fixture('sheet', 'XLSX')]
     const page = await mount(mode, 'creator', documents)
     const mapped = await page.evaluate(async () => (await window.uploadApi.getBankDetail('synthetic-bank')).docs[0])
     assert.equal(mapped.errorMessage, documents[0].error_message)
@@ -383,20 +386,27 @@ function fixture(id, format = 'TXT', status = 'ready') {
     }
     assert.equal(await page.evaluate(() => window.uploadHarness.calls.filter(call => call.name === 'downloadDocument').length), 2)
     await page.evaluate(() => { window.uploadHarness.failures.reprocessDocument = '合成重试失败' })
-    await page.getByRole('button', {name:'重新解析', exact:true}).click()
+    const reprocessFailed = row('failed').getByRole('button', {name:'重新解析', exact:true})
+    await reprocessFailed.click()
     await toast(page, 'error', '合成重试失败')
-    await page.getByRole('button', {name:'重新解析', exact:true}).click()
+    await reprocessFailed.click()
     await toast(page, 'success', '重新排队')
     await page.getByText('重新排队 0%', {exact:true}).waitFor()
     assert.equal(await page.evaluate(() => window.uploadHarness.changed), 1)
+    const readyRow = row('markdown')
+    await readyRow.getByText('合成简化稿解析错误').waitFor()
+    await readyRow.getByRole('button', {name:'重新解析', exact:true}).click()
+    await readyRow.getByText('重新排队 0%', {exact:true}).waitFor()
+    await readyRow.getByText('原文段落可用', {exact:true}).waitFor()
+    assert.equal(await readyRow.getByRole('button', {name:'重新解析', exact:true}).count(), 0)
     await row('plain').getByRole('button', {name:'删除文档'}).click()
-    await page.waitForFunction(() => window.uploadHarness.changed === 2)
+    await page.waitForFunction(() => window.uploadHarness.changed === 3)
     assert.equal(await row('plain').count(), 0)
     passed.push(`${mode}：真实 mapDoc 映射、可访问错误展开/文本选择、重试/删除回调、PDF 代理及失败红色、MD/TXT 格式、Office 下载`)
     await page.close()
   }
 
-  const readonly = await mount('view', 'readonly', [fixture('readonly-failed', 'TXT', 'failed')])
+  const readonly = await mount('view', 'readonly', [fixture('readonly-failed', 'TXT', 'failed'), fixture('readonly-ready')])
   assert.equal(await readonly.locator('input[type=file]').count(), 0)
   assert.equal(await readonly.getByRole('button', {name:'重新解析', exact:true}).count(), 0)
   assert.equal(await readonly.getByRole('button', {name:'删除文档'}).count(), 0)

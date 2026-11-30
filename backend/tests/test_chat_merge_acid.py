@@ -31,7 +31,7 @@ def _question(stem: str, kind: str = "single") -> Question:
     )
 
 
-def test_refill_uses_per_type_deficits_and_only_selected_comparisons():
+def test_refill_uses_per_type_deficits_and_excludes_attempted_originals():
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-doc", source_mode="original", scope="导数",
         types=[TypeCount(type=QuestionType.single, count=2),
@@ -39,6 +39,9 @@ def test_refill_uses_per_type_deficits_and_only_selected_comparisons():
     )
     calls, percents = [], []
     reviewed = []
+
+    def original(stem, kind="single"):
+        return _question(stem, kind).model_copy(update={"classification": "original"})
 
     def review(pool, review_params, stems):
         reviewed.append(({item.type: item.count for item in review_params.types}, list(stems)))
@@ -49,13 +52,13 @@ def test_refill_uses_per_type_deficits_and_only_selected_comparisons():
         for percent in (0, 50, 100):
             progress(percent, "补齐")
         if len(calls) == 1:
-            return [_question("首题")]
+            return [original("首题")]
         if len(calls) == 2:
-            return [_question("填空补题", "blank")]
-        return [_question("单选补题"), _question("多余单选")]
+            return [original("填空补题", "blank")]
+        return [original("单选补题"), original("多余单选")]
 
     accepted, stats, groups = review_with_refill(
-        [_question("首题"), _question("多余填空", "blank")], params, 3, ["已有题"],
+        [original("首题"), original("多余填空", "blank")], params, 3, ["已有题"],
         lambda pool, p, stems: review(
             [q for q in pool if q.stem != "多余填空"], p, stems,
         ), generate, progress_cb=lambda percent, stage: percents.append(percent),
@@ -78,7 +81,9 @@ def test_refill_uses_per_type_deficits_and_only_selected_comparisons():
     ]
     assert all(call[0].source_mode == "original" for call in calls)
     assert calls[-1][1] == ["已有题"]
-    assert {question.stem for question in calls[-1][0].existing_questions} == {"首题", "填空补题"}
+    assert {question.stem for question in calls[-1][0].existing_questions} == {
+        "首题", "多余填空", "填空补题",
+    }
     assert calls[-1][0].refill_reasons == ("重复题目",)
     assert reviewed[-1][0] == {QuestionType.single: 1}
     assert stats.duplicates == 4 and stats.repaired == 6 and stats.solved == 4
@@ -299,6 +304,10 @@ def test_initial_original_shortage_keeps_need_confirm_classification(
     history = client.get(f"/api/chat/sessions/{resources['session_id']}", headers=teacher)
     assert history.status_code == 200, history.text
     assert history.json()["original_shortage"] == response.json()["original_shortage"]
+    assistant_id = response.json()["assistant_message_id"]
+    assert history.json()["pending_original_shortage_message_id"] == assistant_id
+    assert history.json()["messages"][-1]["id"] == assistant_id
+    assert history.json()["messages"][-1]["original_shortage"] == response.json()["original_shortage"]
     with SessionLocal() as db:
         ledger = db.scalar(select(OpsRun))
         assert ledger.status == "failed" and ledger.error_code == "NEED_CONFIRM"

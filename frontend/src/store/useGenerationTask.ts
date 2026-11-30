@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from '../api/backend'
+import { documentSourceIssue, mapDocumentSourceAvailability } from '../api/documentSourceAvailability'
 import { DIFFICULTIES, TYPE_ORDER } from '../constants'
 import type { OriginalShortage, OriginalShortageChoice } from '../types'
 
@@ -18,7 +19,7 @@ interface PendingGeneration {
 export interface GenerationShortage {
   requestId: string
   shortage: OriginalShortage
-  canChoose: boolean
+  confirmationId: string | null
 }
 
 class GenerationRecoveryError extends Error {}
@@ -30,6 +31,10 @@ const retryable = (error: unknown) => error instanceof TypeError
   || (error instanceof api.ApiError && (error.status === 0 || error.status >= 500))
 const rejected = (error: unknown) => error instanceof api.ApiError
   && error.status >= 400 && error.status < 500
+
+function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -51,7 +56,11 @@ function requestBody(value: unknown): api.GenerateBody | null {
   }
   if (value.scope !== undefined && typeof value.scope !== 'string') return null
   if (value.doc_name !== undefined && typeof value.doc_name !== 'string') return null
-  if (value.source_mode !== undefined && typeof value.source_mode !== 'string') return null
+  const source = value.source_mode
+  if (source !== undefined && source !== 'original' && source !== 'variant_data'
+    && source !== 'variant_context' && source !== 'new') return null
+  const confirmationId = value.original_shortage_request_id
+  if (confirmationId !== undefined && !isRequestId(confirmationId)) return null
   const choice = value.original_shortage_choice
   if (choice !== undefined && choice !== 'original_only' && choice !== 'fill_with_variants') return null
   if (value.existing_stems !== undefined && (!Array.isArray(value.existing_stems)
@@ -73,7 +82,8 @@ function requestBody(value: unknown): api.GenerateBody | null {
     }
   }
   return { bank_id: value.bank_id, document_id: value.document_id, types, difficulty,
-    scope: value.scope, source_mode: value.source_mode, original_shortage_choice: choice, doc_name: value.doc_name,
+    scope: value.scope, source_mode: source, original_shortage_choice: choice,
+    original_shortage_request_id: confirmationId, doc_name: value.doc_name,
     existing_stems: value.existing_stems,
     existing_questions: value.existing_questions === undefined ? undefined : existingQuestions }
 }
@@ -86,8 +96,7 @@ function readPending(userId: string): PendingGeneration | null {
     throw new GenerationRecoveryError('本机出题恢复记录已损坏，请使用“重置出题恢复记录”恢复')
   }
   if (!value || typeof value !== 'object' || !('requestId' in value)
-    || typeof value.requestId !== 'string'
-    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.requestId)
+    || !isRequestId(value.requestId)
     || !('taskId' in value)
     || !(value.taskId === null || typeof value.taskId === 'string')
     || !('finished' in value) || typeof value.finished !== 'boolean'
@@ -123,11 +132,12 @@ export function useGenerationTask(
   const [generationShortage, setGenerationShortage] = useState<GenerationShortage | null>(null)
   const showResult = useCallback((operation: PendingGeneration, state: api.GenerateProgress) => {
     const shortage = state.error?.original_shortage
+    const confirmationId = state.error?.original_shortage_request_id
     setGenerationSummary(state.review?.groups ?? [])
     setGenerationShortage(shortage ? {
       requestId: operation.requestId,
       shortage,
-      canChoose: operation.body?.source_mode === 'original',
+      confirmationId: operation.body?.source_mode === 'original' && isRequestId(confirmationId) ? confirmationId : null,
     } : null)
   }, [])
   const assertActive = useCallback(() => {
@@ -158,7 +168,9 @@ export function useGenerationTask(
           throw new GenerationRecoveryError('旧出题记录缺少请求参数，无法补发，请使用“重置出题恢复记录”恢复')
         }
         try {
-          const started = await api.startGeneration({ ...operation.body, request_id: operation.requestId })
+          const started = await api.startGeneration({
+            ...operation.body, source_mode: operation.body.source_mode ?? 'variant_data', request_id: operation.requestId,
+          })
           assertActive()
           if (pending.current !== operation) return null
           operation.taskId = started.task_id
@@ -295,10 +307,26 @@ export function useGenerationTask(
       || (pending.current && (!pending.current.finished || pending.current.clearing))) {
       throw new Error('上次出题或清理尚未结束，请等待完成')
     }
+    const previous = pending.current
     const stored = readPending(userId)
     if (stored && (!stored.finished || stored.clearing)) throw new Error('存在尚未结束的出题，请刷新恢复进度')
     const persistedBody = requestBody(body)
     if (!persistedBody) throw new Error('出题参数无效，请重新选择资料和题型')
+    if (!retry) {
+      const source = persistedBody.source_mode
+      if (source !== 'original' && source !== 'variant_data') throw new Error('请选择原文段落或简化稿')
+      const document = await api.getDocument(persistedBody.bank_id, persistedBody.document_id)
+      assertActive()
+      const current = readPending(userId)
+      if (pending.current !== previous || clearFlight.current
+        || current?.requestId !== stored?.requestId || current?.clearing) {
+        throw new Error('出题或清理状态已更新，请重新发起出题')
+      }
+      const issue = documentSourceIssue({
+        status: document.status, sourceAvailability: mapDocumentSourceAvailability(document),
+      }, source)
+      if (issue) throw new Error(issue)
+    }
     const operation: PendingGeneration = { requestId: crypto.randomUUID(), taskId: null,
       rejected: false, finished: false, clearing: false, questionIds: [], sessionId: null,
       body: persistedBody, cleanupCaptured: false }
@@ -350,7 +378,7 @@ export function useGenerationTask(
 
   const chooseGenerationShortage = useCallback(async (requestId: string, choice: OriginalShortageChoice) => {
     const operation = pending.current
-    if (!generationShortage || generationShortage.requestId !== requestId
+    if (!generationShortage?.confirmationId || generationShortage.requestId !== requestId
       || !generationShortage.shortage.choices.includes(choice)
       || operation?.requestId !== requestId || operation.body?.source_mode !== 'original'
       || !operation.finished || operation.clearing || !userId) return null
@@ -358,7 +386,10 @@ export function useGenerationTask(
       throw new Error('上次出题已在其他页面更新，请刷新后查看')
     }
     return start(
-      { ...operation.body, original_shortage_choice: choice },
+      {
+        ...operation.body, original_shortage_choice: choice,
+        original_shortage_request_id: generationShortage.confirmationId,
+      },
       { operation, notice: generationShortage },
     )
   }, [generationShortage, start, userId])

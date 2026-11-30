@@ -7,10 +7,11 @@
 import re
 
 from sqlalchemy import bindparam, text as sql_text
+from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal
-from app.models.bank import RetrievalSource
+from app.models.bank import LEGACY_SOURCE_VERSION, RetrievalSource
 from app.services.rag_runtime import with_snapshot
 from app.services.rag import embeddings, fts, rerank, vectorstore
 from app.services.rag.chunking import ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO
@@ -36,11 +37,29 @@ def _rrf_fuse(dense_hits: list[dict], sparse_hits: list[tuple[str, float]]) -> l
 
 _CHUNK_SELECT = (
     "SELECT c.id AS chunk_id, c.text, COALESCE(c.chunk_type, 'general') AS chunk_type, "
-    "COALESCE(c.section, '') AS section, c.document_id, d.name AS doc_name, "
-    "c.chunk_index, c.source_version, c.page, c.paragraph, :source AS source "
+    "COALESCE(c.section, '') AS section, c.document_id, "
+    "CASE WHEN :source = 'original' THEN COALESCE(d.original_name, d.name) "
+    "ELSE d.name END AS doc_name, "
+    "c.chunk_index, c.source_version, c.page, c.paragraph, :source AS source, "
+    "c.original_source_version, c.original_paragraph_start, c.original_paragraph_end, "
+    "c.original_page_start, c.original_page_end "
     "FROM document_chunks c JOIN documents d ON d.id = c.document_id "
     "AND d.bank_id = c.bank_id WHERE c.bank_id = :bank_id AND "
 )
+
+
+def get_published_source_version(
+    db: Session, bank_id: str, document_id: str, *, source: RetrievalSource,
+) -> str | None:
+    """返回同库资料当前可读版本，适用于受理时固定出题来源。"""
+    query = (
+        "SELECT c.source_version FROM document_chunks c JOIN documents d ON d.id = c.document_id"
+        " AND d.bank_id = c.bank_id WHERE c.bank_id = :bank_id AND c.document_id = :document_id"
+        " AND " + fts.source_visibility(source, None) + " LIMIT 1"
+    )
+    return db.execute(sql_text(query), {
+        "bank_id": bank_id, "document_id": document_id,
+    }).scalar_one_or_none()
 
 
 def _fetch_chunks(
@@ -67,8 +86,10 @@ def _fetch_chunks(
 
 def ordered_blocks(
     bank_id: str, document_id: str, *, source: RetrievalSource, version: str | None = None,
+    source_version: str | None = None,
 ) -> list[dict]:
     """按文档顺序返回来源切片，供组装相邻段落或固定版本阅读。"""
+    version = source_version if source_version is not None else version
     query = _CHUNK_SELECT + fts.source_visibility(source, version)
     query += " AND c.document_id = :document_id ORDER BY c.chunk_index"
     with SessionLocal() as db:
@@ -93,7 +114,9 @@ def _has_source_overlap(current_text: str, next_text: str) -> bool:
     return False
 
 
-def annotate_source_boundaries(hits: list[dict], bank_id: str) -> list[dict]:
+def annotate_source_boundaries(
+    hits: list[dict], bank_id: str, *, source_version: str | None = None,
+) -> list[dict]:
     """按已发布的同库切片顺序，为每条召回结果标注末题边界。"""
     annotated = [dict(hit, source_boundary=False) for hit in hits]
     chunk_ids = list(dict.fromkeys(
@@ -102,8 +125,8 @@ def annotate_source_boundaries(hits: list[dict], bank_id: str) -> list[dict]:
     if not chunk_ids:
         return annotated
 
-    simplified = fts.source_visibility("simplified", None)
-    original = fts.source_visibility("original", None)
+    simplified = fts.source_visibility("simplified", source_version)
+    original = fts.source_visibility("original", source_version)
     query = sql_text(
         "SELECT c.id, c.document_id, c.text, c.chunk_type, n.chunk_index AS next_index, "
         "CASE WHEN n.bank_id = c.bank_id THEN n.text END AS next_text "
@@ -123,7 +146,9 @@ def annotate_source_boundaries(hits: list[dict], bank_id: str) -> list[dict]:
     with SessionLocal() as db:
         for start in range(0, len(chunk_ids), _CHUNK_LOOKUP_BATCH_SIZE):
             batch = chunk_ids[start:start + _CHUNK_LOOKUP_BATCH_SIZE]
-            rows = db.execute(query, {"chunk_ids": batch, "bank_id": bank_id})
+            rows = db.execute(query, {
+                "chunk_ids": batch, "bank_id": bank_id, "version": source_version,
+            })
             for chunk_id, document_id, text, chunk_type, next_index, next_text in rows:
                 if next_index is None:
                     boundaries[chunk_id] = (document_id, text)
@@ -158,12 +183,16 @@ def dense_search(
     *,
     source: RetrievalSource = "simplified",
     version: str | None = None,
+    source_version: str | None = None,
 ) -> list[dict]:
     """校验 SQL 发布状态并补召回，避免未发布或孤立向量占用 top_k。"""
+    version = source_version if source_version is not None else version
+    vector_filter = {"source_version": version} if version not in (None, LEGACY_SOURCE_VERSION) else {}
     candidate_k = top_k
     while True:
         candidates = vectorstore.search(
             bank_id, query_embedding, top_k=candidate_k, doc_id=document_id,
+            **vector_filter,
         )
         visible = _fetch_chunks(
             [hit["chunk_id"] for hit in candidates], bank_id, document_id,
@@ -191,8 +220,10 @@ def hybrid_retrieve(
     skip_rerank: bool = False,
     source: RetrievalSource = "simplified",
     version: str | None = None,
+    source_version: str | None = None,
 ) -> dict:
     """仅召回指定来源的已发布切片；默认执行重排，skip_rerank 显式跳过重排服务调用。"""
+    version = source_version if source_version is not None else version
     dense_k = dense_top_k or settings.dense_top_k
     sparse_k = sparse_top_k or settings.sparse_top_k
     fused_k = fused_top_k or settings.fused_top_k
@@ -254,11 +285,12 @@ def hybrid_retrieve(
 def retrieve_for_generation(
     bank_id: str, query: str, document_id: str | None, hyde_text: str | None, *,
     source: RetrievalSource = "simplified", version: str | None = None,
+    source_version: str | None = None,
 ) -> list[dict]:
     """返回特定来源的重排结果。"""
     result = hybrid_retrieve(
         bank_id, query, document_id=document_id, hyde_text=hyde_text,
-        source=source, version=version,
+        source=source, version=version, source_version=source_version,
     )
     return result["reranked"]
 
@@ -266,8 +298,10 @@ def retrieve_for_generation(
 def sparse_search(
     bank_id: str, query: str, top_k: int, document_id: str | None = None, *,
     source: RetrievalSource = "simplified", version: str | None = None,
+    source_version: str | None = None,
 ) -> list[dict]:
     """为 BM25 命中补充已发布切片的出处。"""
+    version = source_version if source_version is not None else version
     sparse_hits = fts.search(
         bank_id, query, top_k, document_id, source=source, version=version,
     )

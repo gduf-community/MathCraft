@@ -119,11 +119,13 @@ export function ChatSourcePicker({ disabled }: { disabled: boolean }) {
                 const status = doc.status ?? 'ready'
                 const ready = status === 'ready'
                 const failed = status === 'failed'
+                const hasPublishedSource = doc.sourceAvailability?.original || doc.sourceAvailability?.simplified
+                const selectable = status !== 'deleting' && (ready || hasPublishedSource)
                 return (
                   <li key={doc.id}>
                     <button
                       type="button"
-                      disabled={!ready}
+                      disabled={!selectable}
                       aria-pressed={selected}
                       onClick={() => {
                         selectDoc(doc.id)
@@ -140,7 +142,8 @@ export function ChatSourcePicker({ disabled }: { disabled: boolean }) {
                       {selected && <Check size={14} aria-hidden="true" className="shrink-0 text-primary" />}
                       {!ready && (
                         <span className={`shrink-0 text-xs ${failed ? 'text-red-600' : 'text-ink-2'}`}>
-                          {failed ? '入库失败' : `${DOC_STATUS_LABELS[status] ?? '处理中'} ${doc.progress ?? 0}%`}
+                          {failed ? '入库失败' : status === 'deleting' ? '删除中'
+                          : `${DOC_STATUS_LABELS[status] ?? '处理中'} ${doc.progress ?? 0}%`}
                         </span>
                       )}
                     </button>

@@ -43,12 +43,20 @@ def _match_expr(query: str) -> str | None:
 
 def source_visibility(source: RetrievalSource, version: str | None) -> str:
     """SQL 谓词使用固定的 c/d 别名，版本参数由调用者绑定。"""
-    columns = {"original": "original", "simplified": "simplified"}
-    field = columns[source]
+    field = {"original": "original", "simplified": "simplified"}[source]
+    active = (
+        f"d.status != 'deleting' AND c.has_{field} = 1 AND EXISTS ("
+        "SELECT 1 FROM banks b WHERE b.id = d.bank_id AND b.status = 'active')"
+    )
+    if source == "original":
+        active += (
+            " AND (c.source_version != 'legacy' OR c.page IS NOT NULL"
+            " OR c.paragraph IS NOT NULL OR (d.is_scanned = 0 AND COALESCE(d.text_source, '') != 'ocr'))"
+        )
     if version is not None:
-        return f"d.status != 'deleting' AND c.has_{field} = 1 AND c.source_version = :version"
+        return active + " AND c.source_version = :version"
     return (
-        f"d.status != 'deleting' AND c.has_{field} = 1 AND ("
+        active + " AND ("
         f"c.source_version = d.{field}_version OR ("
         "c.source_version = 'legacy' AND d.status = 'ready' "
         "AND d.original_version IS NULL AND d.simplified_version IS NULL))"

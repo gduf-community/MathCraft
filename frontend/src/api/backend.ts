@@ -7,6 +7,7 @@ import type {
   ChatMode,
   ChatReply,
   Difficulty,
+  DocumentSourceMode,
   DocumentStatus,
   ExamWindow,
   FavoriteGroup,
@@ -285,6 +286,8 @@ export interface ApiDocument {
   chunk_count: number
   original_status?: 'ready' | 'unavailable'
   simplified_status?: 'ready' | 'unavailable'
+  original_error?: string | null
+  simplified_error?: string | null
   ocr_status?: string | null
   error_message?: string | null
   created_at: string
@@ -361,8 +364,10 @@ export async function uploadDocument(
   }))
 }
 
-export async function reprocessDocument(bankId: string, docId: string): Promise<void> {
-  await request<void>(`/api/banks/${bankId}/documents/${docId}/reprocess`, { method: 'POST' })
+export type DocumentReprocessResult = Pick<ApiDocument, 'status' | 'stage' | 'progress'>
+
+export async function reprocessDocument(bankId: string, docId: string): Promise<DocumentReprocessResult> {
+  return request(`/api/banks/${bankId}/documents/${docId}/reprocess`, { method: 'POST' })
 }
 
 export async function deleteDocument(bankId: string, docId: string): Promise<void> {
@@ -398,9 +403,10 @@ export interface GenerateBody {
   types: { type: QuestionType; count: number; difficulty?: Difficulty | null }[]
   difficulty: Difficulty
   scope?: string
-  source_mode?: string
+  source_mode?: DocumentSourceMode | 'variant_context' | 'new'
   doc_name?: string
   original_shortage_choice?: OriginalShortageChoice
+  original_shortage_request_id?: string
   existing_stems?: string[]
   existing_questions?: QuestionPreview[]
 }
@@ -504,6 +510,7 @@ export interface GenerateProgress {
     available?: number
     requested?: number
     original_shortage?: OriginalShortage | null
+    original_shortage_request_id?: string | null
   } | null
 }
 
@@ -1130,7 +1137,7 @@ export interface BackendChatDetail {
   document_id?: string
   mode: ChatMode
   messages: ApiChatMessage[]
-  original_shortage?: OriginalShortage | null
+  pending_original_shortage_message_id?: string | null
   pending_confirmation?: ChatConfirm | null
   pending_mode_switch?: ChatMode | null
   retryable_requests?: ApiRetryableChatRequest[]
@@ -1190,6 +1197,7 @@ export interface ChatTurnError {
 }
 
 export interface ChatMessageResult extends Omit<ChatReply, 'questions'> {
+  assistant_message_id?: string | null
   questions: ApiQuestion[]
   revision?: ApiQuestionRevision
   user_message?: ApiChatMessage | null
@@ -1216,9 +1224,9 @@ export async function sendChatMessage(
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
-  options?: { retryOf?: string; revisionVersion?: number },
+  options?: { retryOf?: string; revisionVersion?: number; sourceMode?: DocumentSourceMode },
 ): Promise<ChatMessageResult> {
-  const { retryOf, revisionVersion } = options ?? {}
+  const { retryOf, revisionVersion, sourceMode } = options ?? {}
   const files = attachments.filter((attachment) => attachment instanceof File)
   const images = attachments.filter((attachment) => typeof attachment === 'string')
   if ((files.length || retryOf) && !requestId) {
@@ -1235,6 +1243,7 @@ export async function sendChatMessage(
         })),
         mode,
         switch_only: switchOnly,
+        source_mode: sourceMode,
         request_id: requestId,
         ...(images.length ? { images } : {}),
       }

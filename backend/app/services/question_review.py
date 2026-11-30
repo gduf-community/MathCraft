@@ -26,8 +26,16 @@ from app.services.generation_cancellation import (
     check_cancellation,
     run_checked,
 )
-from app.services.rag import embeddings, llm
+from app.services.rag import embeddings, llm, retrieval
+from app.services.rag.original_source import (
+    complete_choice_options,
+    extract_source_exercises,
+    is_source_edit,
+    matches_original,
+    same_question_content,
+)
 from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EXPLAIN_SYSTEM
+from app.services.rag.question_gen import SourcedVariant, is_source_variant
 from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, solve_symbolic, verify_symbolic
 from app.services.rag_runtime import with_snapshot
@@ -243,6 +251,7 @@ class ReviewStats:
     regenerated: int = 0
     solved: int = 0
     rejections: dict[tuple[QuestionType, Difficulty], Counter[str]] = field(default_factory=dict)
+    candidate_rejections: dict[str, str] = field(default_factory=dict)
 
     def summary(self) -> str:
         parts = []
@@ -1409,6 +1418,47 @@ def _accept_candidate(
     return None
 
 
+def _review_source_classification(
+    question: Question, candidate: Question, params: GenerateParams, api_key: str | None,
+    cancel_check: Callable[[], None] | None,
+) -> str | None:
+    provenance = question.provenance
+    requires_variant = params.variants_only or params.source_mode == "original"
+    if (
+        question.classification != "variant" or provenance is None
+        or provenance.source_role != "original" or provenance.document_id != params.doc_id
+    ):
+        candidate.classification, candidate.provenance = "innovative", None
+        return "无法核对变式出处" if requires_variant else None
+    if candidate.type in (QuestionType.single, QuestionType.multiple) and not complete_choice_options(
+        candidate.options,
+    ):
+        return "变式选项缺失或不完整"
+    if not same_question_content(question.stem, question.options, candidate.stem, candidate.options):
+        if isinstance(question, SourcedVariant):
+            exercise = question._source_exercise
+        else:
+            blocks = run_checked(
+                cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
+                source="original", source_version=provenance.source_version,
+            )
+            exercises = extract_source_exercises(
+                blocks, params.scope, lambda: check_cancellation(cancel_check),
+                complete_document=True,
+            )
+            exercise = next(
+                (item for item in exercises if item.item.reason is None
+                 and item.item.provenance == provenance), None,
+            )
+        if exercise is not None and matches_original(candidate, exercise):
+            return "变式与原题相同"
+        if exercise is None or not is_source_variant(candidate, exercise, api_key, cancel_check):
+            candidate.classification, candidate.provenance = "innovative", None
+            return "无法核对变式出处" if requires_variant else None
+    candidate.classification, candidate.provenance = "variant", provenance
+    return None
+
+
 def _review_candidate(
     question: Question, params: GenerateParams, api_key: str | None,
     cancel_check: Callable[[], None] | None,
@@ -1422,10 +1472,29 @@ def _review_candidate(
     if (original and question.type in (QuestionType.single, QuestionType.multiple)
             and not question.options):
         return _CandidateResult(reason="原题选项缺失")
+
+    def accepted(result: Question, *, repaired: bool) -> _CandidateResult:
+        if original:
+            if is_source_edit(
+                question.type, question.stem, question.options,
+                result.type, result.stem, result.options,
+            ):
+                trace.record_question_failure("protected_fields_changed")
+                return _CandidateResult(reason="原题被改动", repaired=repaired)
+            result.stem, result.options = candidate.stem, candidate.options
+            result.classification, result.provenance = question.classification, question.provenance
+        else:
+            reason = _review_source_classification(
+                question, result, params, api_key, cancel_check,
+            )
+            if reason:
+                return _CandidateResult(reason=reason, repaired=repaired)
+        return _CandidateResult(result, repaired=repaired)
+
     try:
         finding = _check_candidate(candidate, scope, api_key, cancel_check, repaired=False)
         if finding is None:
-            return _CandidateResult(candidate)
+            return accepted(candidate, repaired=False)
         fields = _trace_fields(candidate, 1)
         if original and finding.reason in {"题设不足", "命题为假", "条件矛盾", "题面缺陷", "难度不符"}:
             trace.question_decision("repair", "skipped", finding.reason, **fields)
@@ -1442,7 +1511,10 @@ def _review_candidate(
             if fixed is None:
                 stage.decision("rejected", stage.failure_reason() or finding.reason)
                 return _CandidateResult(reason=finding.reason)
-            if original and (fixed.stem != question.stem or fixed.options != candidate.options):
+            if original and is_source_edit(
+                question.type, question.stem, question.options,
+                fixed.type, fixed.stem, fixed.options,
+            ):
                 trace.record_question_failure("protected_fields_changed")
                 stage.decision("rejected", "原题被改动")
                 return _CandidateResult(reason="原题被改动")
@@ -1453,7 +1525,7 @@ def _review_candidate(
                 stage.decision("rejected", finding.reason)
                 return _CandidateResult(reason=finding.reason, repaired=True)
             stage.decision("passed")
-            return _CandidateResult(fixed, repaired=True)
+            return accepted(fixed, repaired=True)
     except GenerationCanceled:
         raise
     except Exception as exc:
@@ -1497,6 +1569,8 @@ def review_questions(
         failure_code: str | None = None,
     ) -> None:
         stats.rejections.setdefault((question.type, question.difficulty), Counter())[reason] += 1
+        if question.id:
+            stats.candidate_rejections[question.id] = reason
         if reason == "重复题目":
             stats.duplicates += 1
         with trace.question_stage(stage, **_trace_fields(question, revision)) as observation:

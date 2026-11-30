@@ -99,9 +99,52 @@ class SearchBody(BaseModel):
     mode: str = Field(
         default="hybrid_rerank",
         pattern="^(dense|sparse|hybrid|hybrid_rerank)$",
-        description="仅检索 ready 文档；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
+        description="检索当前发布版本；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
     )
 
 
 class DocumentRenameBody(BaseModel):
     name: str = Field(min_length=1, max_length=255)
+
+
+class SearchHit(BaseModel):
+    """发布切片及其出处，排序字段由检索阶段决定。"""
+
+    chunk_id: str
+    text: str
+    chunk_type: str
+    section: str
+    document_id: str
+    doc_name: str
+    chunk_index: int
+    source: RetrievalSource
+    source_version: str
+    page: int | None
+    paragraph: int | None
+    original_source_version: str | None = None
+    original_paragraph_start: int | None = None
+    original_paragraph_end: int | None = None
+    original_page_start: int | None = None
+    original_page_end: int | None = None
+    doc_id: str | None = None
+    distance: float | None = None
+    bm25: float | None = None
+    rrf: float | None = None
+    score: float | None = None
+
+
+class SingleModeSearchResponse(BaseModel):
+    """单路检索响应。"""
+
+    mode: Literal["dense", "sparse"]
+    results: list[SearchHit]
+
+
+class HybridSearchResponse(BaseModel):
+    """融合检索响应，保留各阶段的候选。"""
+
+    hyde: str | None
+    dense: list[SearchHit]
+    sparse: list[SearchHit]
+    fused: list[SearchHit]
+    reranked: list[SearchHit]

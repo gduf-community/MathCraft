@@ -31,6 +31,7 @@ class GenerateStartBody(BaseModel):
     scope: str = Field(default="", max_length=512)
     source_mode: str = Field(default="variant_data", pattern="^(original|variant_data|variant_context|new)$")
     original_shortage_choice: OriginalShortageChoice | None = None
+    original_shortage_request_id: UUID | None = None
     existing_stems: list[str] = Field(default=[], max_length=200)
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
     doc_name: str = Field(default="", max_length=255)
@@ -87,6 +88,19 @@ class GenerationConfirmationError(GenerationError):
     available: int
     requested: int
     original_shortage: OriginalShortage | None = None
+    original_shortage_request_id: UUID | None = None
+
+
+class GenerateShortageDetail(GenerationConfirmationError):
+    """Synchronous shortage and its confirmation reference."""
+
+    code: Literal["NEED_CONFIRM"]
+
+
+class GenerateShortageResponse(BaseModel):
+    """Business error returned by synchronous original-question generation."""
+
+    detail: GenerateShortageDetail
 
 
 class GenerateProgressResponse(BaseModel):
@@ -213,6 +227,7 @@ class ChatHistoryMessageResponse(BaseModel):
     created_at: datetime
     revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
     attachments: list[ChatAttachmentResponse] = Field(default_factory=list)
+    original_shortage: OriginalShortage | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ChatRetryableRequest(BaseModel):
@@ -238,6 +253,7 @@ class ChatSessionDetailResponse(BaseModel):
     retryable_requests: list[ChatRetryableRequest] = Field(default_factory=list)
     pending_confirmation: "ChatOperationPreview | None" = None
     pending_mode_switch: ChatMode | None = None
+    pending_original_shortage_message_id: str | None = None
     original_shortage: OriginalShortage | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -249,6 +265,7 @@ class ChatMessageMetadata(BaseModel):
     request_id: UUID | None = None
     revision_version: int | None = Field(default=None, ge=0)
     retry_of: UUID | None = None
+    source_mode: Literal["original", "variant_data"] | None = None
     message: str = Field(
         default="", max_length=2048, description="消息文本；仅发送附件或重试时可为空",
     )
@@ -360,6 +377,7 @@ class ChatMessageResponse(BaseModel):
     batch_id: str | None
     slot_state: dict[str, object]
     original_shortage: OriginalShortage | None = None
+    assistant_message_id: str | None = None
     kind: Literal["reply", "mode_mismatch", "mode_confirm"]
     mode: Literal["generate", "creative", "qa", "data"]
     mode_changed: bool

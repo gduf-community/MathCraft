@@ -40,6 +40,8 @@ class ChatContext:
     on_generate: Callable[[GenerateParams], None] | None = None
     on_generation_failure: FailureCB | None = None
     attachment_context: str | AttachmentContext = ""
+    source_mode: str | None = None
+    resuming_originals: bool = False
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -62,6 +64,8 @@ def run_generate(ctx: ChatContext) -> dict:
         on_generate=ctx.on_generate,
         on_generation_failure=ctx.on_generation_failure,
         attachment_context=ctx.attachment_context,
+        source_mode=ctx.source_mode,
+        resuming_originals=ctx.resuming_originals,
     )
 
 

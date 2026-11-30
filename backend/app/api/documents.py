@@ -16,7 +16,12 @@ from app.errors import AppError
 from app.models import Document
 from app.models.bank import RetrievalSource
 from app.schemas.auth import ErrorResponse
-from app.schemas.bank import DocumentResponse, SearchBody
+from app.schemas.bank import (
+    DocumentResponse,
+    HybridSearchResponse,
+    SearchBody,
+    SingleModeSearchResponse,
+)
 from app.services import banks as bank_service
 from app.services import documents as doc_service
 from app.services.model_settings import get_effective_deepseek_key, get_effective_mineru_token
@@ -167,6 +172,8 @@ def download_document(
         if original is None:
             raise AppError("DOCUMENT_NOT_FOUND", "源文件已不存在", status_code=404)
         name, format_name, path = original["name"], "PDF", original["rel"]
+    elif source == "original":
+        name = doc_service.original_document_name(doc)
     if source == "simplified" and doc.simplified_version is None:
         raise AppError("DOCUMENT_SOURCE_UNAVAILABLE", "简化稿当前不可用", status_code=404)
     p = BASE_DIR / path
@@ -203,7 +210,8 @@ def delete_document(
     return None
 
 
-@router.post("/search", responses={
+@router.post("/search", response_model=SingleModeSearchResponse | HybridSearchResponse,
+             response_model_exclude_unset=True, responses={
     503: {"model": ErrorResponse, "description": "向量存储或嵌入服务暂不可用"},
 })
 @with_snapshot

@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ReactNode } from 'react'
 import * as api from '../api/backend'
 import * as banksApi from '../api/banks'
+import { documentSourceIssue } from '../api/documentSourceAvailability'
 import { getSessionGeneration } from '../api/session'
 import type {
   AssembleRecord,
@@ -9,6 +10,7 @@ import type {
   ChatMessage,
   ChatMode,
   Difficulty,
+  DocumentSourceMode,
   ExamWindow,
   FavoriteGroup,
   KbDocument,
@@ -53,16 +55,12 @@ interface ChatTurn {
 }
 
 function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
-  const { messages, original_shortage } = detail
-  const lastAssistant = original_shortage
-    ? messages.reduce((last, message, index) => message.role === 'assistant' ? index : last, -1)
-    : -1
-  return messages.map((message, index) => ({
+  return detail.messages.map((message, index) => ({
     id: message.id || `m-his-${index}`,
     role: message.role,
     text: message.text,
     attachments: message.attachments,
-    original_shortage: index === lastAssistant ? original_shortage : undefined,
+    original_shortage: message.original_shortage,
     revision: message.role === 'assistant' && message.revision
       ? api.mapQuestionRevision(message.revision) : undefined,
   }))
@@ -235,6 +233,9 @@ interface AppState {
   spaces: StudySpace[]
   selectedKbId: string
   selectedDocId: string
+  chatSourceMode: DocumentSourceMode | null
+  setChatSourceMode: (source: DocumentSourceMode) => void
+  chatSourceIssue: string | undefined
   sourceDocumentsStatus: 'loading' | 'error' | null
   retrySourceDocuments: () => void
   selectKb: (id: string) => void
@@ -389,6 +390,8 @@ interface AppState {
   pauseChat: () => void
   chatPauseStatus: 'pending' | 'failed' | null
   /** 回退到这条消息重新发送 */
+  pendingOriginalShortageMessageId: string | null
+  confirmChatShortage: (messageId: string, choice: OriginalShortageChoice) => void
   retryChat: (messageId: string) => void
   /** 把这条消息放回输入框继续编辑 */
   editChat: (messageId: string) => void
@@ -418,6 +421,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [spaces, setSpaces] = useState<StudySpace[]>([])
   const [selectedKbId, setSelectedKbId] = useState('')
   const [selectedDocId, setSelectedDocId] = useState('')
+  const [chatSourceMode, setChatSourceMode] = useState<DocumentSourceMode | null>(null)
   const [sourceDocumentsLoad, setSourceDocumentsLoad] = useState<{
     bankId: string
     status: 'loading' | 'error'
@@ -433,6 +437,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const [records, setRecords] = useState<AssembleRecord[]>([])
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [pendingOriginalShortageMessageId, setPendingOriginalShortageMessageId] = useState<string | null>(null)
+  const restoreChatHistory = useCallback((detail: api.BackendChatDetail) => {
+    setMessages(mapChatHistory(detail))
+    setPendingOriginalShortageMessageId(detail.pending_original_shortage_message_id ?? null)
+  }, [])
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([])
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [questionRevision, setQuestionRevision] = useState<QuestionRevision | null>(null)
@@ -712,6 +721,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setChatProgress(null)
     setChatStartedAt(null)
     setMessages([])
+    setPendingOriginalShortageMessageId(null)
+    setChatSourceMode(null)
     setModeState('generate')
     setSessionMode('generate')
     setModeVisible(true)
@@ -1001,9 +1012,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void refreshModelSettings().catch(() => undefined)
   }, [user, refreshModelSettings])
 
-  const loadSourceDocuments = useCallback(async (bankId: string) => {
+  const loadSourceDocuments = useCallback(async (bankId: string, background = false) => {
     const version = ++documentRequestVersion.current
-    setSourceDocumentsLoad(bankId ? { bankId, status: 'loading' } : null)
+    if (!background) setSourceDocumentsLoad(bankId ? { bankId, status: 'loading' } : null)
     if (!bankId) return
     const isCurrent = () => sessionIsCurrent() && selectedKbRef.current === bankId
       && version === documentRequestVersion.current
@@ -1012,10 +1023,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (isCurrent()) applyDocumentRows(bankId, rows)
     } catch (error: unknown) {
       if (!isCurrent()) return
+      if (background) {
+        console.error('刷新文档来源失败', error)
+        return
+      }
       setSourceDocumentsLoad({ bankId, status: 'error' })
       showToast(error instanceof Error ? error.message : '加载文档失败')
     }
   }, [applyDocumentRows, sessionIsCurrent, showToast])
+
+  const sourceDocumentsStatus = sourceDocumentsLoad?.bankId === selectedKbId ? sourceDocumentsLoad.status : null
+  const processingDocuments = docs.some(doc => doc.status && !['ready', 'failed', 'deleting'].includes(doc.status))
+  useEffect(() => {
+    if (!selectedKbId || !processingDocuments || sourceDocumentsStatus || !sessionIsCurrent()) return
+    let canceled = false
+    let timer: number
+    const poll = async () => {
+      if (canceled || !sessionIsCurrent() || selectedKbRef.current !== selectedKbId) return
+      await loadSourceDocuments(selectedKbId, true)
+      if (!canceled) timer = window.setTimeout(() => void poll(), 3000)
+    }
+    timer = window.setTimeout(() => void poll(), 3000)
+    return () => {
+      canceled = true
+      window.clearTimeout(timer)
+    }
+  }, [loadSourceDocuments, processingDocuments, selectedKbId, sessionIsCurrent, sourceDocumentsStatus])
+
+  const currentDocument = docs.find(doc => doc.id === selectedDocId && doc.kbId === selectedKbId)
+  const chatSourceIssue = !selectedDocId ? undefined
+    : sourceDocumentsStatus === 'loading' ? '正在检查文档来源…'
+    : sourceDocumentsStatus === 'error' ? '加载文档来源失败，请重试加载'
+    : chatSourceMode ? documentSourceIssue(currentDocument, chatSourceMode) : '请选择出题来源'
 
   const retrySourceDocuments = useCallback(() => {
     if (sessionIsCurrent()) void loadSourceDocuments(selectedKbRef.current)
@@ -1114,10 +1153,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       res.kind === 'mode_mismatch' && res.suggested_template
       && isChatMode(res.suggested_template) ? res.suggested_template : null,
     )
-    if (appendReply) setMessages((prev) => [...prev, {
-      id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply,
-      original_shortage: res.original_shortage,
-    }])
+    if (appendReply) {
+      const storedShortageId = res.slot_state.original_shortage_message_id
+      setPendingOriginalShortageMessageId(res.mode !== 'generate' ? null
+        : res.original_shortage && res.assistant_message_id ? res.assistant_message_id
+        : typeof storedShortageId === 'string' ? storedShortageId : null)
+      const reply: ChatMessage = {
+        id: res.assistant_message_id ?? `m-${++messageIdRef.current}`,
+        role: 'assistant',
+        text: res.reply,
+        original_shortage: res.original_shortage,
+      }
+      setMessages(previous => previous.some(message => message.id === reply.id) ? previous : [...previous, reply])
+    }
     applyChatQuestions(res, previewVersion)
   }, [applyChatQuestions, updateRevision])
 
@@ -1264,7 +1312,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const runChat = useCallback(async (
     text: string,
     attachments: DraftAttachment[],
-    opts?: { switchOnly?: boolean; mode?: ChatMode; retryOf?: string; messageId?: string; consumeDraft?: boolean },
+    opts?: { switchOnly?: boolean; mode?: ChatMode; retryOf?: string; messageId?: string; consumeDraft?: boolean
+      shortageMessageId?: string },
   ) => {
     const revision = revisionRef.current
     const sessionAtSend = chatSessionRef.current
@@ -1291,6 +1340,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!revision && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
     if (!revision && (!selectedDocId || !selectedKbId)) {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
+      return
+    }
+    const sendMode = opts?.mode ?? mode
+    const sourceMode = !revision && !opts?.retryOf && sendMode === 'generate'
+      ? opts?.shortageMessageId ? 'original' : chatSourceMode : null
+    if (opts?.shortageMessageId && opts.shortageMessageId !== pendingOriginalShortageMessageId) return
+    if (!revision && !opts?.retryOf && !opts?.switchOnly && !opts?.shortageMessageId
+      && sendMode === 'generate' && chatSourceIssue) {
+      showToast(chatSourceIssue, 'error')
       return
     }
     if (modelSettings && !modelSettings.deepseek_key_configured) {
@@ -1366,8 +1424,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         result = await api.sendChatMessage(
           sessionId, revision ? text.trim() : text, revision ? [] : questions,
           AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_SEND_TIMEOUT)]),
-          files, opts?.mode ?? mode, opts?.switchOnly ?? false, requestId,
-          { retryOf: opts?.retryOf, revisionVersion: revision?.version },
+          files, sendMode, opts?.switchOnly ?? false, requestId,
+          { retryOf: opts?.retryOf, revisionVersion: revision?.version, sourceMode: sourceMode ?? undefined },
         )
         saved = result.user_message
         failure = result.error?.message
@@ -1458,7 +1516,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (isCurrent()) void loadSessions()
     }
   }, [acknowledgeChatMessage, applyChatOutcome, generating, generationRecoveryError, getDraftKey, loadSessions,
-    mode, modelSettings, moveDraft, questions, recoverRevisionTurn, revisionTurnStorage, selectedDocId, selectedKbId,
+    chatSourceIssue, chatSourceMode, mode, modelSettings, moveDraft, pendingOriginalShortageMessageId, questions,
+    recoverRevisionTurn, revisionTurnStorage, selectedDocId, selectedKbId,
     sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
 
   const sendChat = useCallback((
@@ -1469,6 +1528,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
   ) => runChat(text, attachments ?? (opts?.switchOnly ? [] : draftStore.current.get(getDraftKey())?.attachments ?? []), opts),
   [getDraftKey, runChat])
+
+  const confirmChatShortage = useCallback((messageId: string, choice: OriginalShortageChoice) => {
+    if (pendingOriginalShortageMessageId !== messageId || sessionMode !== 'generate'
+      || !messages.find(message => message.id === messageId)?.original_shortage?.choices.includes(choice)) return
+    const text = choice === 'original_only' ? '只交付可用原题' : '同意用变式题补齐缺额'
+    void runChat(text, [], { mode: 'generate', consumeDraft: false, shortageMessageId: messageId })
+  }, [messages, pendingOriginalShortageMessageId, runChat, sessionMode])
 
   const confirmOperation = useCallback(async (accepted: boolean) => {
     const target = pendingConfirmRef.current
@@ -1588,7 +1654,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setQuestions(previous.questions.map(api.mapQuestion))
             activeBatchRef.current = previous.batch_id
           }
-          setMessages(mapChatHistory(detail))
+          restoreChatHistory(detail)
         }
       }
       const visible = chatSessionRef.current?.id === turn.sessionId && version === chatVersionRef.current
@@ -1628,7 +1694,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (chatPauseController.current === controller) chatPauseController.current = null
     }
   }, [acknowledgeChatMessage, applyChatResult, applyDocumentRows, chatPauseKey, loadSessions, rememberRevision,
-    restoreChatMode, restoreChatTurnFailures, revisionTurnStorage, sessionIsCurrent, setChatTurnFailure, setSessionConfirm, showToast,
+    restoreChatHistory, restoreChatMode, restoreChatTurnFailures, revisionTurnStorage, sessionIsCurrent, setChatTurnFailure, setSessionConfirm, showToast,
     updateRevision, userId])
 
   const pauseChat = useCallback(() => {
@@ -1791,7 +1857,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         } else {
           setSessionConfirm(sessionId, detail.pending_confirmation)
         }
-        setMessages(history)
+        restoreChatHistory(detail)
         // 恢复该会话最近一次产出的题目到预览，继续出题时用于查重
         const batchId = [...detail.messages].reverse().find((m) => m.batch_id)?.batch_id ?? null
         if (batchId) {
@@ -1826,7 +1892,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [loadSourceDocuments, recoverRevisionTurn, rememberRevision, resetChat, restoreChatMode, restoreChatTurnFailures,
+    [loadSourceDocuments, recoverRevisionTurn, rememberRevision, resetChat, restoreChatHistory, restoreChatMode, restoreChatTurnFailures,
       revisionTurnStorage, sessionIsCurrent, setPendingConfirm, setSessionConfirm, setUnconfirmedChatTurn,
       showToast, updateRevision, user?.role, userId],
   )
@@ -1966,7 +2032,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const detail = await api.getChatSession(session.id, requestSignal())
         if (!isCurrent()) return
         acknowledgeChatMessage(turn, saved, false, true)
-        setMessages(mapChatHistory(detail))
+        restoreChatHistory(detail)
         restoreChatMode(detail)
         setSessions(current => current.map(item => item.id === session.id ? { ...item, mode: detail.mode } : item))
         setSessionConfirm(session.id, detail.pending_confirmation === undefined
@@ -1992,7 +2058,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setCheckingChatStatus(false)
       }
     }
-  }, [acknowledgeChatMessage, applyChatOutcome, applyChatQuestions, loadSessions, restoreChatMode,
+  }, [acknowledgeChatMessage, applyChatOutcome, applyChatQuestions, loadSessions, restoreChatHistory, restoreChatMode,
     restoreChatTurnFailures, sessionIsCurrent, setChatTurnFailure, setSessionConfirm, setUnconfirmedChatTurn, showToast])
 
   /** 新建对话：回到欢迎态；当前会话保留在历史列表中 */
@@ -2541,8 +2607,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     spaces,
     selectedKbId,
     selectedDocId,
-    sourceDocumentsStatus: sourceDocumentsLoad?.bankId === selectedKbId
-      ? sourceDocumentsLoad.status : null,
+    chatSourceMode,
+    setChatSourceMode,
+    chatSourceIssue,
+    sourceDocumentsStatus,
     retrySourceDocuments,
     selectKb,
     selectDoc,
@@ -2653,6 +2721,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     chatPauseStatus,
     chatProgress,
     chatStartedAt,
+    pendingOriginalShortageMessageId,
+    confirmChatShortage,
     retryChat,
     editChat,
     toast,

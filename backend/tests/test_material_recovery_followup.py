@@ -150,7 +150,7 @@ def scanned_material(client, teacher, db, material, monkeypatch):
     doc.status = "uploaded"
     db.commit()
     monkeypatch.setattr(mineru, "detect_scanned_pdf", lambda path: (True, 1))
-    monkeypatch.setattr(mineru, "read_cached_markdown", lambda *args: "# complete OCR input")
+    monkeypatch.setattr(mineru, "read_cached_markdown", lambda *args: "完整 OCR 数学原文。")
     monkeypatch.setattr(documents.vectorstore, "add_chunks", lambda *args, **kwargs: None)
     monkeypatch.setattr(documents, "notify_bank_ingest_done", lambda *args, **kwargs: None)
     return bank_id, doc_id, source
@@ -165,11 +165,12 @@ def test_ingestion_does_not_reuse_incomplete_simplified_file(
 
     destination = settings.upload_path() / bank_id / f"{doc_id}_simplified.md"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    complete = "# 《教材》知识点简化版\n\n## 完整章节\n\n完整数学讲解。\n"
+    complete = "# 《教材》知识点简化版\n\n---\n\n## 完整章节\n\n完整数学讲解。\n"
     calls = []
 
-    def build(*args, **kwargs):
+    def build(*args, source_ranges, **kwargs):
         calls.append(True)
+        source_ranges[4] = (1, 1)
         return complete, {}
 
     monkeypatch.setattr(documents.knowledge_simplify, "build_simplified_markdown", build)
@@ -183,7 +184,7 @@ def test_ingestion_does_not_reuse_incomplete_simplified_file(
         data = destination.read_bytes()
         destination.write_bytes(data[:-4] + b"xxxx")
     elif damage == "source":
-        monkeypatch.setattr(mineru, "read_cached_markdown", lambda *args: "# changed OCR input")
+        monkeypatch.setattr(mineru, "read_cached_markdown", lambda *args: "修改后的 OCR 数学原文。")
     with SessionLocal() as session:
         doc = session.get(Document, doc_id)
         doc.format, doc.name = "PDF", "textbook.pdf"
@@ -203,9 +204,9 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
     bank_id, doc_id, source = scanned_material
     destination = settings.upload_path() / bank_id / f"{doc_id}_simplified.md"
     manifest = destination.with_suffix(".manifest.json")
-    ocr_markdown = "# complete OCR input"
+    ocr_markdown = "完整 OCR 数学原文。"
     legacy = "# 《教材》知识点简化版\n\n## 旧章节\n\n缺少前几节。\n"
-    regenerated = "# 《教材》知识点简化版\n\n## 恢复的章节\n\n完整数学讲解。\n"
+    regenerated = "# 《教材》知识点简化版\n\n---\n\n## 恢复的章节\n\n完整数学讲解。\n"
     mineru._publish_markdown(
         destination.parent,
         legacy,
@@ -234,8 +235,9 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
         ocr_reads.append(path)
         return ocr_markdown
 
-    def build(markdown: str, *args, **kwargs) -> tuple[str, dict[str, int]]:
+    def build(markdown: str, *args, source_ranges, **kwargs) -> tuple[str, dict[str, int]]:
         build_inputs.append(markdown)
+        source_ranges[4] = (1, 1)
         return regenerated, {}
 
     monkeypatch.setattr(mineru, "read_cached_markdown", read_ocr)
@@ -248,7 +250,7 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
     assert client.post(url, headers=teacher).status_code == 202
     assert build_inputs == [ocr_markdown]
     assert destination.read_text(encoding="utf-8") == regenerated
-    assert json.loads(manifest.read_bytes())["identity"]["version"] == 3
+    assert json.loads(manifest.read_bytes())["identity"]["version"] == 4
 
     assert client.post(url, headers=teacher).status_code == 202
     assert ocr_reads == [pdf, pdf]
@@ -268,8 +270,11 @@ def test_simplified_publish_failure_preserves_previous_complete_file(
     destination = settings.upload_path() / bank_id / f"{doc_id}_simplified.md"
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("previous complete download", encoding="utf-8")
-    monkeypatch.setattr(documents.knowledge_simplify, "build_simplified_markdown",
-                        lambda *args, **kwargs: ("# 《教材》知识点简化版\n完整正文", {}))
+    def summarize(*args, source_ranges, **kwargs):
+        source_ranges[3] = (1, 1)
+        return "# 《教材》知识点简化版\n\n---\n\n完整正文", {}
+
+    monkeypatch.setattr(documents.knowledge_simplify, "build_simplified_markdown", summarize)
     original = os.replace
 
     def fail_replace(source, target):

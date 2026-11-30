@@ -62,6 +62,7 @@ class ChatMessage(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     batch_id: Mapped[Optional[str]] = mapped_column(String(40))
     question_revision_json: Mapped[str | None] = mapped_column(Text)
+    original_shortage_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

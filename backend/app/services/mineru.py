@@ -41,19 +41,26 @@ class MinerUError(RuntimeError):
 
     def __init__(self, message: str, *, operation: str = "request",
                  provider_code: object = None, http_status: int | None = None,
-                 part_index: int | None = None, reason: str = "response") -> None:
+                 part_index: int | None = None, reason: str = "response",
+                 attempts: int | None = None, exception_type: str | None = None) -> None:
         super().__init__(message)
         self.operation = operation if operation in _OPERATIONS else "request"
         self.provider_code = _safe_code(provider_code)
         self.http_status = http_status if type(http_status) is int else None
         self.part_index = part_index if type(part_index) is int and part_index >= 0 else None
         self.reason = reason if reason in _REASONS else "response"
+        self.attempts = attempts
+        self.exception_type = exception_type
 
     def diagnostic(self) -> str:
         """返回可公开的诊断，不使用供应商错误原文。"""
         fields = [_OPERATIONS[self.operation], _REASONS[self.reason]]
         if self.part_index is not None:
             fields.append(f"分片 part_{self.part_index:02d}")
+        if self.attempts is not None:
+            fields.append(f"尝试 {self.attempts} 次")
+        if self.exception_type is not None:
+            fields.append(f"异常类型 {self.exception_type}")
         if self.http_status is not None:
             fields.append(f"HTTP {self.http_status}")
         if self.provider_code is not None:
@@ -96,13 +103,16 @@ def _safe_code(value: object) -> str | None:
 
 
 @contextmanager
-def _at_stage(operation: str, part_index: int | None = None) -> Iterator[None]:
+def _at_stage(
+    operation: str, part_index: int | None = None, attempts: int | None = None,
+) -> Iterator[None]:
     """为网络异常添加本地阶段与片号，保留异常链而不回显 URL。"""
     try:
         yield
     except MinerUError as exc:
         if exc.part_index is None:
             exc.part_index = part_index
+        exc.attempts = attempts or exc.attempts
         raise
     except httpx.HTTPError as exc:
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
@@ -112,7 +122,8 @@ def _at_stage(operation: str, part_index: int | None = None) -> Iterator[None]:
         elif isinstance(exc, httpx.RequestError):
             reason = "connection"
         raise MinerUError("MinerU 网络请求失败", operation=operation, http_status=status,
-                          part_index=part_index, reason=reason) from exc
+                          part_index=part_index, reason=reason, attempts=attempts,
+                          exception_type=type(exc).__name__) from exc
 
 
 def detect_scanned_pdf(file_path: Path) -> tuple[bool, int]:
@@ -253,8 +264,12 @@ def _cache_identity(file_path: Path, page_count: int) -> dict[str, object]:
         while data := source.read(1024 * 1024):
             digest.update(data)
             size += len(data)
+    return _full_identity(digest.hexdigest(), size, page_count)
+
+
+def _full_identity(digest: str, size: int, page_count: int) -> dict[str, object]:
     return {
-        "version": 1, "source_sha256": digest.hexdigest(), "source_bytes": size,
+        "version": 1, "source_sha256": digest, "source_bytes": size,
         "page_start": 0, "page_end": page_count, "part_index": None,
         "model_version": MODEL_VERSION, "language": "ch", "is_ocr": True,
         "enable_formula": True, "enable_table": True,
@@ -267,7 +282,10 @@ def _read_markdown_cache(
 ) -> tuple[str, Path, dict[str, object]] | None:
     """只信任已发布且内容及来源均匹配的完成清单；中断产物作为缓存未命中。"""
     try:
-        manifest = json.loads((result_dir / manifest_name).read_bytes())
+        manifest_path = result_dir / manifest_name
+        if not manifest_path.resolve().is_relative_to(result_dir.resolve()):
+            return None
+        manifest = json.loads(manifest_path.read_bytes())
         if not isinstance(manifest, dict) or manifest.get("identity") != identity:
             return None
         relative = manifest.get("markdown_path")
@@ -277,12 +295,14 @@ def _read_markdown_cache(
         if path.is_absolute() or ".." in path.parts:
             return None
         md_path = result_dir / path
+        if not md_path.resolve().is_relative_to(result_dir.resolve()):
+            return None
         content = md_path.read_bytes()
         if (manifest.get("content_bytes") != len(content)
                 or manifest.get("content_sha256") != hashlib.sha256(content).hexdigest()):
             return None
         return content.decode("utf-8"), md_path.parent, manifest
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -302,6 +322,38 @@ def read_cached_markdown(file_path: Path, result_dir: Path) -> str | None:
     return cached[0] if cached is not None else None
 
 
+def read_cached_without_pdf(
+    result_dir: Path, *, page_count: int | None, source_sha256: str | None,
+) -> tuple[str, int, dict[str, int]] | None:
+    """恢复由调用方限定在本文档目录内的整本 OCR 缓存。"""
+    try:
+        manifest_path = result_dir / "full.manifest.json"
+        if manifest_path.resolve() != manifest_path.absolute():
+            return None
+        manifest = json.loads(manifest_path.read_bytes())
+        recorded = manifest["identity"]
+        digest = recorded["source_sha256"]
+        size = recorded["source_bytes"]
+        pages = recorded["page_end"]
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    if (
+        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or source_sha256 is not None and source_sha256 != digest
+        or type(size) is not int or size < 1 or size > MAX_FILE_MB * 1024 * 1024
+        or type(pages) is not int or not 0 < pages <= MAX_PAGES * MAX_PARTS
+        or page_count is not None and page_count != pages
+    ):
+        return None
+    identity = _full_identity(digest, size, pages)
+    complete = _read_markdown_cache(result_dir, identity)
+    if complete is None:
+        return None
+    parts = _checked_parts(result_dir, identity, pages, complete)
+    if not parts:
+        return None
+    return complete[0], pages, _page_lookup(parts)
+
 
 def markdown_page_lookup(
     file_path: Path, result_dir: Path, page_count: int,
@@ -315,6 +367,16 @@ def markdown_page_lookup(
     if complete is None:
         return {}
 
+    return _page_lookup(_checked_parts(result_dir, identity, page_count, complete))
+
+
+_CachedPart = tuple[Path, int, int, str, dict[str, object]]
+
+
+def _checked_parts(
+    result_dir: Path, identity: dict[str, object], page_count: int,
+    complete: tuple[str, Path, dict[str, object]],
+) -> list[_CachedPart]:
     plan = _plan_parts(page_count)
     parts = []
     for index, (start, end) in enumerate(plan):
@@ -322,15 +384,20 @@ def markdown_page_lookup(
         cached = complete
         if len(plan) > 1:
             target = result_dir / f"part_{index:02d}"
+            if not target.resolve().is_relative_to(result_dir.resolve()):
+                return []
             source = identity | {"page_start": start, "page_end": end, "part_index": index}
             cached = _read_markdown_cache(target, source)
             if cached is None:
-                return {}
+                return []
         parts.append((target, start, end, cached[0], cached[2]))
 
     if len(plan) > 1 and "\n\n".join(markdown for _, _, _, markdown, _ in parts) != complete[0]:
-        return {}
+        return []
+    return parts
 
+
+def _page_lookup(parts: list[_CachedPart]) -> dict[str, int]:
     matches: dict[str, set[int]] = {}
     for target, start, end, markdown, manifest in parts:
         try:
@@ -390,6 +457,7 @@ def _publish_markdown(
     relative: Path = Path("full.md"),
     *, manifest_name: str = "full.manifest.json",
     structured_content: dict[str, str] | None = None,
+    paragraph_ranges: dict[int, tuple[int, int]] | None = None,
 ) -> None:
     """先原子发布正文，最后发布完成清单；两次替换间中断会被哈希校验拒绝。"""
     content = markdown.encode("utf-8")
@@ -399,8 +467,17 @@ def _publish_markdown(
     }
     if structured_content is not None:
         manifest["structured_content"] = structured_content
+    if paragraph_ranges is not None:
+        manifest["paragraph_ranges"] = paragraph_ranges
+        manifest["paragraph_ranges_sha256"] = paragraph_ranges_hash(paragraph_ranges)
     _atomic_write(result_dir / relative, content)
     _atomic_write(result_dir / manifest_name, json.dumps(manifest).encode("utf-8"))
+
+
+def paragraph_ranges_hash(ranges: dict) -> str:
+    """对简化稿段落回链生成与 JSON 字段顺序无关的校验值。"""
+    normalized = {str(key): bounds for key, bounds in ranges.items()}
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _wait_with_cancellation(seconds: float, cancel_check: Callable[[], None] | None) -> None:
@@ -532,7 +609,7 @@ def _download_part_md(
             break
         except httpx.HTTPError:
             if attempt == 2:
-                with _at_stage("download", part_index):
+                with _at_stage("download", part_index, attempt + 1):
                     raise
             _wait_with_cancellation(5 * (attempt + 1), cancel_check)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -544,13 +621,14 @@ def _download_part_md(
                 zf.extractall(staging_dir)
         except zipfile.BadZipFile as exc:
             raise MinerUError("MinerU 结果不是 ZIP", operation="download",
-                              part_index=part_index, reason="protocol") from exc
+                              part_index=part_index, reason="protocol", attempts=attempt + 1,
+                              exception_type=type(exc).__name__) from exc
         md_path = staging_dir / "full.md"
         if not md_path.exists():
             candidates = sorted(staging_dir.rglob("full.md"))
             if not candidates:
                 raise MinerUError("MinerU 结果缺少 full.md", operation="result",
-                                  part_index=part_index, reason="missing")
+                                  part_index=part_index, reason="missing", attempts=attempt + 1)
             md_path = candidates[0]
         markdown = md_path.read_text(encoding="utf-8")
         relative = md_path.relative_to(staging_dir)
@@ -593,7 +671,7 @@ def _upload_part(
         except httpx.HTTPError as exc:
             last = exc
         _wait_with_cancellation(5 * (attempt + 1), cancel_check)
-    with _at_stage("upload", part_index):
+    with _at_stage("upload", part_index, attempt + 1):
         raise last or MinerUError("MinerU 上传失败", operation="upload")
 
 

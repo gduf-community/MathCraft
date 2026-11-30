@@ -262,9 +262,11 @@ def _successful_ocr(monkeypatch):
         return "# 假 OCR\n\n导数的定义。", result_dir
 
     monkeypatch.setattr(mineru, "extract_pdf", extract)
-    monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", lambda *a, **k: (
-        "# 《假教材》知识点简化版\n\n## 导数\n\n导数是差商的极限。", {},
-    ))
+    def simplify(*args, source_ranges, **kwargs):
+        source_ranges[4] = (2, 2)
+        return "# 《假教材》知识点简化版\n\n---\n\n## 导数\n\n导数是差商的极限。", {}
+
+    monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", simplify)
 
 
 @pytest.mark.parametrize("error_type", [mineru.MinerUError, RuntimeError])

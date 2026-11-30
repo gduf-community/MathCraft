@@ -137,7 +137,8 @@ def test_delivered_round_clears_type_slots_for_next_request(client, teacher, mon
     })
     resp = client.post(
         url,
-        json={"message": "帮我出 2 道计算题，范围是导数，中等难度", "existing_stems": []},
+        json={"message": "帮我出 2 道计算题，范围是导数，中等难度", "existing_stems": [],
+              "source_mode": "variant_data"},
         headers=teacher,
     )
     assert resp.status_code == 200, resp.text

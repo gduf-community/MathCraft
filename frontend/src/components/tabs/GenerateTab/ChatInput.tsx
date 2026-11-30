@@ -1,9 +1,10 @@
-import { useRef } from 'react'
+import { useId, useRef } from 'react'
 import { CheckCircle2, FileText, Image, LoaderCircle, Paperclip, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
 import { CHAT_ATTACHMENT_ACCEPT, CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
 import { CHAT_MODE_LABELS } from '../../../types'
 import SegmentedControl from '../../ui/SegmentedControl'
+import { DOCUMENT_SOURCE_LABELS } from '../../../api/documentSourceAvailability'
 import { ChatSourcePicker } from './ChatSourcePicker'
 
 /** 数据管理高危操作的输入框附着审批弹窗：简洁说明操作内容，同意执行 / 拒绝取消 */
@@ -68,18 +69,20 @@ function ConfirmOverlay() {
 export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
-    selectedDocId, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
+    selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
     mode, setMode, sessionMode, modeVisible, messages, confirmBusy, pendingConfirm,
     sessionLoading, questionsClearing, generating, generationRecoveryError,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
   const fileInput = useRef<HTMLInputElement>(null)
+  const sourceIssueId = useId()
   const revising = questionRevision !== null
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
+  const showSource = !revising && mode === 'generate' && Boolean(selectedDocId)
   const canSend = (inputDraft.trim().length > 0 || (!revising && chatAttachments.length > 0))
-    && !interactionBusy && !chatStatusUnconfirmed && deepseekReady
+    && !interactionBusy && !chatStatusUnconfirmed && deepseekReady && !(showSource && chatSourceIssue)
 
   const submit = () => {
     if (!deepseekReady) {
@@ -115,6 +118,9 @@ export default function ChatInput() {
           </div>
         )}
         <div className="rounded-xl bg-white p-2.5 shadow-[0_-2px_16px_rgba(30,90,180,0.05)]">
+        {showSource && chatSourceIssue && (
+          <p id={sourceIssueId} role="status" className="mb-1 break-words text-xs text-ink-2">{chatSourceIssue}</p>
+        )}
         {chatStatusUnconfirmed && (
           <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-page px-3 py-2 text-sm">
             <span role="status" className="text-ink-2">
@@ -207,6 +213,25 @@ export default function ChatInput() {
                 添加附件
               </button>
               <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />
+              {showSource && (
+                <label className="flex items-center gap-1.5 text-xs text-ink-2">
+                  <span>出题来源</span>
+                  <select
+                    value={chatSourceMode ?? ''}
+                    aria-describedby={chatSourceIssue ? sourceIssueId : undefined}
+                    disabled={interactionBusy || chatStatusUnconfirmed}
+                    onChange={(event) => {
+                      const source = event.currentTarget.value
+                      if (source === 'original' || source === 'variant_data') setChatSourceMode(source)
+                    }}
+                    className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
+                  >
+                    <option value="" disabled>请选择</option>
+                    <option value="variant_data">{DOCUMENT_SOURCE_LABELS.variant_data}</option>
+                    <option value="original">{DOCUMENT_SOURCE_LABELS.original}</option>
+                  </select>
+                </label>
+              )}
             </>
           )}
           {chatPauseStatus === 'failed' && (

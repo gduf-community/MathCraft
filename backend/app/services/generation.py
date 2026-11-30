@@ -1,6 +1,7 @@
 """持久出题任务：无写锁调用模型，SQL 原子发布批次与终态，Redis 仅作缓存。"""
 from collections import Counter
 from datetime import datetime
+from uuid import uuid4
 from collections.abc import Callable
 import json
 import logging
@@ -17,7 +18,7 @@ from app.errors import AppError
 from app.models import Document, GenerationBatch, OpsRun, Question, User
 from app.models.chat import ChatRequest, ChatSession
 from app.models.base import as_utc, new_id, utcnow
-from app.models.generation_task import GenerationTask
+from app.models.generation_task import GenerationShortage, GenerationTask
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.schemas.api import GenerateStartBody, GenerationReviewStats
 from app.schemas.question import Difficulty, GenerateParams, QuestionType, TypeCount
@@ -96,9 +97,86 @@ def validate_resources(db: Session, user_id: str, bank_id: str, document_id: str
     doc = db.get(Document, document_id, populate_existing=True)
     if doc is None or doc.bank_id != bank_id:
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
-    if doc.status != "ready":
+    if doc.status == "deleting" or not (
+        doc.status == "ready" or doc.original_version or doc.simplified_version
+    ):
         raise AppError("DOCUMENT_NOT_READY", "文档不可用，请重新上传", 400)
     return doc
+
+
+def pin_sources(doc: Document, params: GenerateParams) -> None:
+    """Bind an execution to the published versions available at its start."""
+    original = doc.original_version
+    simplified = doc.simplified_version
+    if doc.status == "ready" and not original and not simplified and not doc.is_scanned:
+        original = simplified = "legacy"
+    version = original if params.source_mode == "original" else simplified
+    if version is None:
+        raise AppError("DOCUMENT_SOURCE_NOT_READY", "所选文档来源尚不可用", 400)
+    params.source_version = version
+    params.original_version = original
+    params.simplified_version = simplified
+
+
+def require_explicit_source(body: GenerateStartBody) -> None:
+    """Validate new HTTP submissions while allowing existing tasks to be read."""
+    if "source_mode" not in body.model_fields_set:
+        raise AppError("DOCUMENT_SOURCE_REQUIRED", "请选择原文段落或简化稿", 400)
+    if (body.original_shortage_choice is None) != (body.original_shortage_request_id is None):
+        raise AppError("ORIGINAL_SHORTAGE_CONFIRMATION_REQUIRED", "请使用原题缺额确认引用", 400)
+
+
+def _shortage_params(body: GenerateStartBody) -> str:
+    params = build_params(body)
+    params.original_shortage_choice = None
+    return json.dumps({
+        **params.model_dump(mode="json"),
+        "existing_questions": [q.model_dump(mode="json") for q in params.existing_questions],
+    }, sort_keys=True)
+
+
+def save_shortage(
+    db: Session, user_id: str, body: GenerateStartBody, params: GenerateParams,
+    approved: list[GeneratedQuestion],
+) -> str:
+    """Save approved originals with their request and source versions."""
+    reference = str(uuid4())
+    db.add(GenerationShortage(
+        id=reference, user_id=user_id, document_id=params.doc_id,
+        params_json=_shortage_params(body),
+        approved_json=json.dumps([q.model_dump(mode="json") for q in approved]),
+        source_version=params.source_version, simplified_version=params.simplified_version,
+    ))
+    return reference
+
+
+def get_shortage(
+    db: Session, user_id: str, body: GenerateStartBody, params: GenerateParams,
+) -> list[GeneratedQuestion] | None:
+    """Restore approved originals only for the owner and the original parameters."""
+    reference = body.original_shortage_request_id
+    if reference is None:
+        return None
+    saved = db.get(GenerationShortage, str(reference), populate_existing=True)
+    if (saved is None or saved.user_id != user_id or saved.consumed_at is not None
+            or saved.params_json != _shortage_params(body) or body.source_mode != "original"):
+        raise AppError("ORIGINAL_SHORTAGE_EXPIRED", "原题缺额确认已经失效，请重新出题", 409)
+    params.source_version = saved.source_version
+    params.original_version = saved.source_version
+    params.simplified_version = saved.simplified_version
+    return [GeneratedQuestion.model_validate(item) for item in json.loads(saved.approved_json)]
+
+
+def consume_shortage(db: Session, user_id: str, body: GenerateStartBody) -> None:
+    """Consume a confirmation in the transaction that publishes its result."""
+    if body.original_shortage_request_id is None:
+        return
+    changed = db.query(GenerationShortage).filter(
+        GenerationShortage.id == str(body.original_shortage_request_id),
+        GenerationShortage.user_id == user_id, GenerationShortage.consumed_at.is_(None),
+    ).update({"consumed_at": utcnow()}, synchronize_session=False)
+    if not changed:
+        raise AppError("ORIGINAL_SHORTAGE_EXPIRED", "原题缺额确认已经失效，请重新出题", 409)
 
 
 def accept_task(
@@ -133,7 +211,10 @@ def accept_task_once(
                 raise AppError("GENERATION_REQUEST_CONFLICT", "请求标识已用于其他出题参数", 409)
             db.commit()
             return existing, False
-    validate_resources(db, user_id, bank_id, document_id)
+    doc = validate_resources(db, user_id, bank_id, document_id)
+    params = build_params(body)
+    if get_shortage(db, user_id, body, params) is None:
+        pin_sources(doc, params)
     if db.query(GenerationTask.id).filter(
         GenerationTask.user_id == user_id,
         (GenerationTask.status.in_(ACTIVE_TASK_STATUSES))
@@ -344,7 +425,7 @@ def persist_batch(
     db.add(batch)
     db.flush()
     for q in questions:
-        if not q.id:
+        if not q.id or q.id.startswith("q-src-"):
             q.id = new_id("q")
         db.add(
             Question(
@@ -468,6 +549,7 @@ def review_generated_questions(
     progress: Callable[[int, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
     initial_events: GenerationEvents | None = None,
+    preapproved_originals: list[GeneratedQuestion] | None = None,
 ) -> tuple[list[GeneratedQuestion], GenerationReviewStats]:
     """Apply the shared delivery workflow to parameterized generation."""
     kwargs = cancellation_kwargs(cancel_check)
@@ -501,6 +583,8 @@ def review_generated_questions(
         questions, params, sum(item.count for item in params.types),
         params.existing_stems, review, refill, report, cancel_check,
         initial_events=initial_events,
+        **({"preapproved_originals": preapproved_originals}
+           if preapproved_originals is not None else {}),
         deduper=QuestionDeduper(
             db, user_id, params.kb_id, params.existing_stems, params.existing_questions,
             api_key, cancel_check,
@@ -561,7 +645,11 @@ def run_generation_task(
         run.begin(params)
         _write_progress(task_id, 2, "准备生成", run_id=run_id)
         with SessionLocal() as db:
-            doc_name = validate_resources(db, user_id, params.kb_id, params.doc_id).name
+            doc = validate_resources(db, user_id, params.kb_id, params.doc_id)
+            doc_name = doc.name
+            approved = get_shortage(db, user_id, body, params)
+            if approved is None:
+                pin_sources(doc, params)
         check_canceled()
         hyde_text = get_hyde(
             params, body, api_key, **cancellation_kwargs(check_canceled),
@@ -573,7 +661,7 @@ def run_generation_task(
             check_canceled()
             _write_progress(task_id, percent, stage, run_id=run_id)
         initial_events = GenerationEvents()
-        questions = question_gen.generate_questions(
+        questions = [] if approved is not None else question_gen.generate_questions(
             params, doc_name, scope=body.scope or None, existing_stems=body.existing_stems,
             progress_cb=lambda percent, stage: progress(6 + percent * 69 // 100, stage),
             api_key=api_key, hyde_text=hyde_text,
@@ -584,6 +672,7 @@ def run_generation_task(
             questions, stats = review_generated_questions(
                 db, user_id, questions, params, doc_name, api_key, hyde_text, progress=progress,
                 cancel_check=check_canceled, initial_events=initial_events,
+                preapproved_originals=approved,
             )
             # 审核仅作读操作；结束旧快照后再进入短写事务。
             db.rollback()
@@ -600,6 +689,7 @@ def run_generation_task(
             task = db.get(GenerationTask, task_id, populate_existing=True)
             if task is None or task.bank_id != params.kb_id or task.document_id != params.doc_id:
                 raise AppError("TASK_NOT_FOUND", "任务资源已变更", 409)
+            consume_shortage(db, user_id, body)
             batch = persist_batch(
                 db, user_id, params.kb_id, params.doc_id, mode, params, hyde_text, questions,
                 commit=False, run=run,
@@ -626,7 +716,7 @@ def run_generation_task(
                 "kind": "need_confirm",
                 "message": f"{label}原题仅 {exc.available} 道，不足 {exc.requested} 道",
                 **exc.details(),
-            }, user_id=user_id)
+            }, user_id=user_id, shortage=(body, params, exc.approved_questions))
             if changed:
                 _observe_run(run, code=RunErrorCode.NEED_CONFIRM)
     except Exception as exc:
@@ -688,15 +778,25 @@ def fail_submission(task: GenerationTask) -> None:
 def _fail_task(
     task_id: str, run_id: str, error: dict, *, user_id: str,
     statuses: tuple[str, ...] = ("queued", "running"),
+    shortage: tuple[GenerateStartBody, GenerateParams, list[GeneratedQuestion]] | None = None,
 ) -> bool:
     """仅当前执行者能够写失败状态，不能覆盖已提交结果或恢复后的中断状态。"""
     with SessionLocal() as db:
+        if shortage is not None:
+            body, params, approved = shortage
+            error = {
+                **error,
+                "original_shortage_request_id": save_shortage(db, user_id, body, params, approved),
+            }
         changed = db.query(GenerationTask).filter(
             GenerationTask.id == task_id, GenerationTask.run_id == run_id,
             GenerationTask.user_id == user_id,
             GenerationTask.status.in_(statuses),
         ).update({"status": "failed", "stage": "生成失败",
                   "error_json": json.dumps(error, ensure_ascii=False)}, synchronize_session=False)
+        if not changed:
+            db.rollback()
+            return False
         db.commit()
         if changed:
             task = db.get(GenerationTask, task_id, populate_existing=True)

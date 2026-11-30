@@ -51,6 +51,8 @@ class Document(Base, TimestampMixin):
     bank_id: Mapped[str] = mapped_column(String(40), ForeignKey("banks.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     format: Mapped[str] = mapped_column(String(8), nullable=False)     # PDF / DOCX / XLSX / MD
+    original_name: Mapped[str | None] = mapped_column(String(255))
+    original_sha256: Mapped[str | None] = mapped_column(String(64))
     size_bytes: Mapped[int] = mapped_column(nullable=False)
     page_count: Mapped[Optional[int]] = mapped_column()
     is_scanned: Mapped[bool] = mapped_column(default=False, nullable=False)
@@ -75,12 +77,12 @@ class Document(Base, TimestampMixin):
     @property
     def original_status(self) -> Literal["ready", "unavailable"]:
         """原文段落的已发布状态。"""
-        return "ready" if self.original_version else "unavailable"
+        return "ready" if self.status != "deleting" and self.original_version else "unavailable"
 
     @property
     def simplified_status(self) -> Literal["ready", "unavailable"]:
         """简化稿的已发布状态。"""
-        return "ready" if self.simplified_version else "unavailable"
+        return "ready" if self.status != "deleting" and self.simplified_version else "unavailable"
 
 
 class DocumentChunk(Base):
@@ -98,6 +100,11 @@ class DocumentChunk(Base):
     has_simplified: Mapped[bool] = mapped_column(server_default="1")
     page: Mapped[int | None] = mapped_column()
     paragraph: Mapped[int | None] = mapped_column()
+    original_source_version: Mapped[str | None] = mapped_column(String(40))
+    original_paragraph_start: Mapped[int | None] = mapped_column()
+    original_paragraph_end: Mapped[int | None] = mapped_column()
+    original_page_start: Mapped[int | None] = mapped_column()
+    original_page_end: Mapped[int | None] = mapped_column()
     chunk_index: Mapped[int] = mapped_column(nullable=False)
     chunk_type: Mapped[Optional[str]] = mapped_column(String(16))      # question / general / answer
     section: Mapped[Optional[str]] = mapped_column(String(255))

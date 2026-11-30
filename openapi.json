@@ -3787,7 +3787,17 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SingleModeSearchResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HybridSearchResponse"
+                    }
+                  ],
+                  "title": "Response Search Bank Api Banks  Bank Id  Search Post"
+                }
               }
             }
           },
@@ -4130,18 +4140,26 @@
               }
             }
           },
-          "503": {
-            "description": "向量存储或嵌入服务暂不可用",
+          "422": {
+            "description": "字段验证失败或原题不足，需要确认补题方式",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/GenerateShortageResponse"
+                    }
+                  ],
+                  "title": "Response 422 Generate Sync Api Generate Post"
                 }
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "503": {
+            "description": "向量存储或嵌入服务暂不可用",
             "content": {
               "application/json": {
                 "schema": {
@@ -9319,6 +9337,16 @@
             },
             "type": "array",
             "title": "Attachments"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9381,6 +9409,17 @@
                 "type": "null"
               }
             ]
+          },
+          "assistant_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assistant Message Id"
           },
           "kind": {
             "type": "string",
@@ -9975,6 +10014,17 @@
               }
             ],
             "title": "Pending Mode Switch"
+          },
+          "pending_original_shortage_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Original Shortage Message Id"
           },
           "original_shortage": {
             "anyOf": [
@@ -10864,6 +10914,76 @@
         "title": "GenerateProgressResponse",
         "description": "业务状态和执行退出分别报告，done 代表两者均已结束。"
       },
+      "GenerateShortageDetail": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "available": {
+            "type": "integer",
+            "title": "Available"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "original_shortage_request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Shortage Request Id"
+          },
+          "code": {
+            "type": "string",
+            "const": "NEED_CONFIRM",
+            "title": "Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "kind",
+          "available",
+          "requested",
+          "code"
+        ],
+        "title": "GenerateShortageDetail",
+        "description": "Synchronous shortage and its confirmation reference."
+      },
+      "GenerateShortageResponse": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/GenerateShortageDetail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "GenerateShortageResponse",
+        "description": "Business error returned by synchronous original-question generation."
+      },
       "GenerateStartBody": {
         "properties": {
           "request_id": {
@@ -10930,6 +11050,18 @@
               }
             ],
             "title": "Original Shortage Choice"
+          },
+          "original_shortage_request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Shortage Request Id"
           },
           "existing_stems": {
             "items": {
@@ -11045,6 +11177,18 @@
                 "type": "null"
               }
             ]
+          },
+          "original_shortage_request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Shortage Request Id"
           }
         },
         "type": "object",
@@ -11174,6 +11318,59 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HybridSearchResponse": {
+        "properties": {
+          "hyde": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hyde"
+          },
+          "dense": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Dense"
+          },
+          "sparse": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Sparse"
+          },
+          "fused": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Fused"
+          },
+          "reranked": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Reranked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "hyde",
+          "dense",
+          "sparse",
+          "fused",
+          "reranked"
+        ],
+        "title": "HybridSearchResponse",
+        "description": "融合检索响应，保留各阶段的候选。"
       },
       "LlmSettingsBody": {
         "properties": {
@@ -13335,7 +13532,7 @@
             "type": "string",
             "pattern": "^(dense|sparse|hybrid|hybrid_rerank)$",
             "title": "Mode",
-            "description": "仅检索 ready 文档；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
+            "description": "检索当前发布版本；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
             "default": "hybrid_rerank"
           }
         },
@@ -13344,6 +13541,198 @@
           "query"
         ],
         "title": "SearchBody"
+      },
+      "SearchHit": {
+        "properties": {
+          "chunk_id": {
+            "type": "string",
+            "title": "Chunk Id"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "chunk_type": {
+            "type": "string",
+            "title": "Chunk Type"
+          },
+          "section": {
+            "type": "string",
+            "title": "Section"
+          },
+          "document_id": {
+            "type": "string",
+            "title": "Document Id"
+          },
+          "doc_name": {
+            "type": "string",
+            "title": "Doc Name"
+          },
+          "chunk_index": {
+            "type": "integer",
+            "title": "Chunk Index"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "simplified",
+              "original"
+            ],
+            "title": "Source"
+          },
+          "source_version": {
+            "type": "string",
+            "title": "Source Version"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "paragraph": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph"
+          },
+          "original_source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Source Version"
+          },
+          "original_paragraph_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Paragraph Start"
+          },
+          "original_paragraph_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Paragraph End"
+          },
+          "original_page_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Page Start"
+          },
+          "original_page_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Page End"
+          },
+          "doc_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Id"
+          },
+          "distance": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Distance"
+          },
+          "bm25": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bm25"
+          },
+          "rrf": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrf"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunk_id",
+          "text",
+          "chunk_type",
+          "section",
+          "document_id",
+          "doc_name",
+          "chunk_index",
+          "source",
+          "source_version",
+          "page",
+          "paragraph"
+        ],
+        "title": "SearchHit",
+        "description": "发布切片及其出处，排序字段由检索阶段决定。"
       },
       "ServiceTestBody": {
         "properties": {
@@ -13410,6 +13799,32 @@
           "message"
         ],
         "title": "ServiceTestResult"
+      },
+      "SingleModeSearchResponse": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "dense",
+              "sparse"
+            ],
+            "title": "Mode"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "results"
+        ],
+        "title": "SingleModeSearchResponse",
+        "description": "单路检索响应。"
       },
       "SpaceCreateBody": {
         "properties": {
@@ -13938,6 +14353,22 @@
             "default": null,
             "title": "Retry Of"
           },
+          "source_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "original",
+                  "variant_data"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Mode"
+          },
           "message": {
             "default": "",
             "description": "消息文本；仅发送附件或重试时可为空",
@@ -14026,6 +14457,22 @@
             ],
             "default": null,
             "title": "Retry Of"
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "original",
+                  "variant_data"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Mode"
           },
           "message": {
             "default": "",

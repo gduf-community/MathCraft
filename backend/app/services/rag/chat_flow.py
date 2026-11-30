@@ -76,6 +76,7 @@ def original_shortage_result(state: dict, exc: NeedConfirmError) -> dict:
             ),
         },
         "original_shortage": exc.shortage,
+        "approved_originals": exc.approved_questions,
         "questions": [],
         "done": False,
         "generation_error": RunErrorCode.NEED_CONFIRM,
@@ -201,6 +202,8 @@ def handle_chat(
     on_generation_failure: FailureCB | None = None,
     *,
     attachment_context: str | AttachmentContext = "",
+    source_mode: str | None = None,
+    resuming_originals: bool = False,
 ) -> dict:
     """从用户要求补齐槽位，再将附件资料传给命题。"""
 
@@ -216,6 +219,9 @@ def handle_chat(
         state = merge_slots(slot_state or {}, extract_slots(
             message, history, api_key=api_key, images=images,
         ))
+        state.pop("original_shortage_message_id", None)
+        if source_mode is not None:
+            state["source_mode"] = source_mode
     state.pop("original_shortage_pending", None)
     generation_state, generation_context = _with_document_scope(
         state, message, document_id, attachment_context,
@@ -228,6 +234,11 @@ def handle_chat(
         )
         return {"reply": reply, "slot_state": state,
                 "questions": [], "done": False}
+    if document_id and not generation_state.get("source_mode"):
+        return {
+            "reply": "请选择使用原文段落出原题，或使用简化稿按知识点出题。",
+            "slot_state": state, "questions": [], "done": False,
+        }
 
     _guard(cancel_check)
     params, scope = build_params(generation_state, bank_id, document_id)
@@ -246,7 +257,7 @@ def handle_chat(
         report(10 + int(percent * 0.65), stage)
 
     try:
-        questions = generate_questions(
+        questions = [] if resuming_originals else generate_questions(
             params,
             doc_name,
             scope=scope,
@@ -275,7 +286,7 @@ def handle_chat(
     return {
         "reply": DONE_REPLY.format(n=len(questions)),
         "generation_attachment_context": generation_context,
-        "slot_state": state,
+        "slot_state": {**state, "scope": scope},
         "questions": [q.model_dump() for q in questions],
         "done": True,
     }

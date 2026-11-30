@@ -342,10 +342,12 @@ export default function BankEditModal({
                       <DocumentSources availability={d.sourceAvailability} />
                       <OriginalPdfButton bankId={bank.id} doc={d} disabled={deleting || deletingNow} />
                     </div>
-                    <DocumentFailure doc={d} onRetry={bank.canUpload && !deletingNow ? async () => {
+                    <DocumentFailure doc={d} onRetry={bank.canUpload && !deletingNow && !saving ? async () => {
                       try {
-                        await bankApi.reprocessDoc(bank.id, d.id)
+                        const queued = await bankApi.reprocessDoc(bank.id, d.id)
                         assertCurrentSession(session.current)
+                        setDocs(previous => previous.map(doc => doc.id === d.id
+                          ? { ...doc, ...queued, errorMessage: null, ocrStatus: null } : doc))
                         onChanged()
                         showToast(`「${d.name}」已重新排队解析`, 'success')
                         const fresh = await bankApi.getBankDetail(bank.id)

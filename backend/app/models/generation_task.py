@@ -35,3 +35,22 @@ class GenerationTask(Base, TimestampMixin):
     result_json: Mapped[str | None] = mapped_column(Text)
     review_json: Mapped[str | None] = mapped_column(Text)
     error_json: Mapped[str | None] = mapped_column(Text)
+
+
+class GenerationShortage(Base, TimestampMixin):
+    """Durable, owner-scoped snapshot for an original-question confirmation."""
+
+    __tablename__ = "generation_shortages"
+
+    id: Mapped[StrPK]
+    user_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    params_json: Mapped[str] = mapped_column(Text, nullable=False)
+    approved_json: Mapped[str] = mapped_column(Text, nullable=False)
+    source_version: Mapped[str | None] = mapped_column(String(40))
+    simplified_version: Mapped[str | None] = mapped_column(String(40))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

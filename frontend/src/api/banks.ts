@@ -222,9 +222,7 @@ export async function viewDoc(bankId: string, docId: string): Promise<void> {
   await viewDocument(bankId, docId)
 }
 
-export async function reprocessDoc(bankId: string, docId: string): Promise<void> {
-  await reprocessDocument(bankId, docId)
-}
+export const reprocessDoc = reprocessDocument
 
 export async function uploadDoc(
   bankId: string,

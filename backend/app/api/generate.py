@@ -8,11 +8,12 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.deps import BankAccess, get_current_user, resolve_bank_access
 from app.errors import AppError
-from app.models import Document, GenerationBatch, Question, User
+from app.models import GenerationBatch, Question, User
 from app.models.ops_run import RunEntrypoint, RunErrorCode
 from app.schemas.api import (
     GenerateCancellationResponse,
     GenerateProgressResponse,
+    GenerateShortageResponse,
     GenerateStartBody,
     GenerateSyncResult,
     GenerateTaskResponse,
@@ -34,22 +35,6 @@ def _resolve(access_body: GenerateStartBody, user: User, db: Session) -> BankAcc
     return resolve_bank_access(db, user, bank_id)
 
 
-def _validate_ready(access: BankAccess, body: GenerateStartBody, db: Session) -> Document:
-    document_id = body.document_id or body.doc_id
-    if not document_id:
-        raise AppError("DOCUMENT_NOT_FOUND", "缺少文档 id", status_code=400)
-    doc = db.get(Document, document_id)
-    if doc is None or doc.bank_id != access.bank.id:
-        raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", status_code=404)
-    if doc.status != "ready":
-        raise AppError(
-            "DOCUMENT_NOT_READY",
-            f"文档尚未完成入库（当前状态 {doc.status}），请稍后再试",
-            status_code=400,
-        )
-    return doc
-
-
 @router.post("/start", status_code=202, response_model=GenerateTaskResponse)
 def start_generation(
     body: GenerateStartBody,
@@ -62,8 +47,8 @@ def start_generation(
     if body.request_id is not None and generation.find_request(db, user_id, str(body.request_id)):
         task, _ = generation.accept_task_once(db, user_id, body, auth_version=auth_version)
         return {"task_id": task.id}
-    access = _resolve(body, user, db)
-    _validate_ready(access, body, db)
+    generation.require_explicit_source(body)
+    _resolve(body, user, db)
     api_key = require_deepseek_key(db, user.id)
     task, created = generation.accept_task_once(db, user_id, body, auth_version=auth_version)
     if not created:
@@ -117,6 +102,8 @@ def get_progress(task_id: str, user: User = Depends(get_current_user)):
 
 
 @router.post("", response_model=list[GeneratedQuestion] | GenerateSyncResult, responses={
+    422: {"model": ErrorResponse | GenerateShortageResponse,
+          "description": "字段验证失败或原题不足，需要确认补题方式"},
     503: {"model": ErrorResponse, "description": "向量存储或嵌入服务暂不可用"},
 })
 @trace_run("parameterized", force_new=True)
@@ -131,9 +118,13 @@ def generate_sync(
 
     auth_version = user.auth_version
     access = _resolve(body, user, db)
-    doc = _validate_ready(access, body, db)
+    generation.require_explicit_source(body)
     api_key = require_deepseek_key(db, user.id)
     params = generation.build_params(body)
+    doc = generation.validate_resources(db, user.id, access.bank.id, params.doc_id)
+    approved = generation.get_shortage(db, user.id, body, params)
+    if approved is None:
+        generation.pin_sources(doc, params)
     user_id, bank_id, document_id, doc_name = user.id, access.bank.id, doc.id, doc.name
     db.rollback()
     run = GenerationRun(RunEntrypoint.PARAMETERIZED, user_id, bank_id, document_id)
@@ -142,7 +133,7 @@ def generate_sync(
         hyde_text = generation.get_hyde(params, body, api_key)
         initial_events = generation.GenerationEvents()
         try:
-            questions = question_gen.generate_questions(
+            questions = [] if approved is not None else question_gen.generate_questions(
                 params,
                 doc_name,
                 scope=body.scope or None,
@@ -155,20 +146,28 @@ def generate_sync(
             questions, review = generation.review_generated_questions(
                 db, user_id, questions, params, doc_name, api_key, hyde_text,
                 initial_events=initial_events,
+                preapproved_originals=approved,
             )
         except question_gen.NeedConfirmError as exc:
             run.fail(RunErrorCode.NEED_CONFIRM)
+            db.rollback()
+            auth.assert_version(db, user_id, auth_version)
+            generation.validate_resources(db, user_id, bank_id, document_id)
+            reference = generation.save_shortage(db, user_id, body, params, exc.approved_questions)
+            db.commit()
             raise AppError(
                 "NEED_CONFIRM",
                 f"材料中「{exc.type_label}」的原题只有 {exc.available} 道，不足 {exc.requested} 道",
                 status_code=422,
                 kind="need_confirm",
+                original_shortage_request_id=reference,
                 **exc.details(),
             ) from exc
         db.rollback()
         auth.assert_version(db, user_id, auth_version)
         rag_settings.assert_mutations_allowed(db)
         generation.validate_resources(db, user_id, bank_id, document_id)
+        generation.consume_shortage(db, user_id, body)
         generation.persist_batch(
             db, user_id, bank_id, document_id, "parametric", params, hyde_text, questions,
             commit=False, run=run,

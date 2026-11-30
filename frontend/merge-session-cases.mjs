@@ -5,7 +5,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   async function prepare(page) {
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await settleRender(page)
+    await page.waitForFunction(() => window.mergeApp.chatSourceMode === 'variant_data')
   }
   async function seed(page) {
     await prepare(page)
@@ -524,7 +524,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
 }
 
 export async function runGenerationTaskCases({providerCase, settleRender}) {
-  const body = {bank_id:'bank-A', document_id:'doc-bank-A', types:[{type:'single', count:1}], difficulty:'中'}
+  const body = {bank_id:'bank-A', document_id:'doc-bank-A', types:[{type:'single', count:1}], difficulty:'中', source_mode:'variant_data'}
   const done = {done:true, execution_finished:true, status:'canceled', progress:0, stage:'已退出', questions:[], question_ids:[], error:null}
   const persisted = (overrides = {}) => ({requestId:'11111111-1111-4111-8111-111111111111', taskId:'persisted-task',
     finished:false, rejected:false, clearing:true, questionIds:[], sessionId:null, body, ...overrides})
@@ -569,6 +569,44 @@ export async function runGenerationTaskCases({providerCase, settleRender}) {
     await page.waitForFunction(() => window.mergeHarness.restoreAttempts >= 2)
     await summary.getByText('请求 1 道 · 交付 0 道 · 缺额 1 道').waitFor()
     assert.equal(await page.evaluate(() => window.mergeHarness.restoreAttempts), 2)
+  })
+
+  await taskCase('parameterized source gate and shortage confirmation preserve the server reference through replay', async page => {
+    const confirmationId = '22222222-2222-4222-8222-222222222222'
+    await page.evaluate(async ({body, confirmationId, done}) => {
+      const h = window.mergeHarness
+      h.documents['bank-A'] = [{...h.doc('bank-A'), status:'parsing', simplified_status:'unavailable'}]
+      const task = window.generationTask
+      try { await task.start(body) } catch (error) { h.sourceError = error.message }
+      h.backend.getGenerationProgress = id => id === 'fake-task'
+        ? {...done, status:'failed', error:{original_shortage:{scope:'第一章', groups:[], choices:['original_only']},
+          original_shortage_request_id:confirmationId}}
+        : {...done, status:'done'}
+      await task.start({...body, source_mode:'original'})
+    }, {body, confirmationId, done})
+    assert.match(await page.evaluate(() => window.mergeHarness.sourceError), /简化稿尚未就绪/)
+    await page.waitForFunction(() => !!window.generationTask.generationShortage?.confirmationId)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
+      h.backend.startGeneration = () => {
+        if (!h.lostConfirmation) {
+          h.lostConfirmation = true
+          throw new TypeError('synthetic lost confirmation')
+        }
+        return {task_id:'confirmed-task'}
+      }
+      const task = window.generationTask
+      await task.chooseGenerationShortage(task.generationShortage.requestId, 'original_only')
+    })
+    const requests = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'startGeneration')
+      .map(call => call.args[0]))
+    assert.equal(requests.length, 3)
+    assert.equal(requests[0].source_mode, 'original')
+    assert.notEqual(requests[0].request_id, requests[1].request_id)
+    assert.equal(requests[1].original_shortage_request_id, confirmationId)
+    assert.equal(requests[1].original_shortage_choice, 'original_only')
+    assert.deepEqual(requests[1], requests[2])
   })
 
   for (const action of ['session end', 'clear', 'replacement']) {

@@ -61,7 +61,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                         "encrypted_key='synthetic-ciphertext-not-a-real-credential' WHERE id=1"
                     ))
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["w8d9e0f12345"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["kbconfirm20261130"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert {
@@ -77,7 +77,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["w8d9e0f12345"]
+            )).scalars().all() == ["kbconfirm20261130"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             if previous != "base":
                 assert connection.execute(text(

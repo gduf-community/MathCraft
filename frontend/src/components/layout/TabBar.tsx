@@ -116,7 +116,7 @@ export default function TabBar() {
         <section aria-label="参数化出题结果" className="max-h-[28vh] overflow-y-auto border-b border-line bg-page px-4 pb-3 sm:px-6">
           <OriginalShortageNotice
             shortage={generationShortage.shortage}
-            onChoose={generationShortage.canChoose
+            onChoose={generationShortage.confirmationId
               ? choice => void confirmGenerationShortage(generationShortage.requestId, choice)
               : undefined}
             disabled={clearDisabled || questionRevision !== null}

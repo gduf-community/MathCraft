@@ -90,32 +90,34 @@ export function DocumentFailure({ doc, onRetry }: { doc: BankDoc; onRetry?: () =
       {doc.errorMessage && <p className="select-text break-words text-red-700">{doc.errorMessage}</p>}
     </div>
   }
-  if (doc.status !== 'failed') return null
+  const failed = doc.status === 'failed'
+  const reprocess = failed || doc.status === 'ready' ? onRetry : undefined
+  if (!failed && !reprocess) return null
   return (
     <div className="mt-2 space-y-2 text-sm">
       <div className="flex gap-3">
-        <button type="button" aria-expanded={expanded} aria-controls={id}
+        {failed && <button type="button" aria-expanded={expanded} aria-controls={id}
           onClick={() => setExpanded((value) => !value)}
           className="rounded px-2 py-1 text-red-700 underline focus-visible:outline-2 focus-visible:outline-primary">
           {expanded ? '收起失败详情' : '展开失败详情'}
-        </button>
-        {onRetry && <button type="button" disabled={retrying}
+        </button>}
+        {reprocess && <button type="button" disabled={retrying}
           className="rounded px-2 py-1 text-primary underline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
           onClick={async () => {
             if (retryLock.current) return
             retryLock.current = true
             setRetrying(true)
-            try { await onRetry() } finally { retryLock.current = false; setRetrying(false) }
+            try { await reprocess() } finally { retryLock.current = false; setRetrying(false) }
           }}>
           {retrying ? '重新排队中…' : '重新解析'}
         </button>}
       </div>
-      <div id={id} hidden={!expanded}>
+      {failed && <div id={id} hidden={!expanded}>
         <p className="mb-1 text-xs text-ink-3">可选择下方文本复制错误详情</p>
         <textarea readOnly aria-label={`${doc.name}的失败详情`} rows={4}
           value={[doc.errorMessage || '未返回具体错误，请稍后重试或联系管理员', doc.stage && `处理阶段：${doc.stage}`, doc.ocrStatus && `OCR 状态：${doc.ocrStatus}`].filter(Boolean).join('\n')}
           className="w-full select-text rounded border border-red-200 bg-red-50 p-2 text-red-700 focus-visible:outline-2 focus-visible:outline-primary" />
-      </div>
+      </div>}
     </div>
   )
 }

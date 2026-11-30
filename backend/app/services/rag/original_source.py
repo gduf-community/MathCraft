@@ -1,32 +1,52 @@
 """Extract source exercises only where their boundaries and location are known."""
+import json
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 
 from app.schemas.question import (
+    GenerateParams,
     OptionItem,
     OriginalPartialItem,
+    Question,
     QuestionProvenance,
     QuestionType,
     normalize_latex,
 )
-from app.services.rag.chunking import ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO
+from app.services.latex_utils import latex_issue
+from app.services.rag.chunking import SECTION_NO
 
 _QUESTION = re.compile(
-    r"^\s*(?:[（(](\d{1,3})[）)]|(\d{1,3})\s*[、.．:：])\s*"
+    r"^(?:第\s*(?P<named>\d{1,3})\s*题\s*[、.．:：]?"
+    r"|(?P<plain>\d{1,3})\s*(?:[、:：]|[.．](?!\d)))\s*"
 )
+_SUBQUESTION = re.compile(r"^[（(](\d{1,3})[）)]\s*|^(\d{1,3})[）)]\s*")
 _EXAMPLE = re.compile(
-    r"^(?:【\s*)?(?:例题?|习题)\s*(\d{1,3}(?:[-－.．]\d+)*)"
-    r"(?=\s|[】.．、:：]|$)(?:\s*[】.．、:：])?\s*"
+    r"^(?:【\s*)?(例题?|习题|练习)\s*(\d{1,3}(?:[-－.．]\d+)*)"
+    r"(?=\s|[】.．、:：]|[^\x00-\x7f]|$)(?:\s*[】.．、:：])?\s*"
 )
-_OPTION = re.compile(r"(?<![A-Za-z0-9\\])([A-HＡ-Ｈ])\s*[.．、:：)）]\s*")
-_ANSWER = re.compile(r"^\s*(?:[【［\[]\s*)?(?:参考答案|答案|解答|解析|解|证明)\s*(?:[】］\]:：]|$)")
+_OPTION = re.compile(
+    r"(?<![A-Za-z0-9\\])(?:\*\*)?(?:[（(]([A-HＡ-Ｈ])[）)]"
+    r"|([A-HＡ-Ｈ])[ \t]*[.．、:：)）])(?:\*\*)?"
+)
+_ANSWER = re.compile(
+    r"^(?P<mark>[【［\[]|\*\*)?\s*(?P<label>参考答案|答案与解析|答案|解答|解析|解|证明|证)"
+    r"\s*(?:[】］\]]\s*[:：]?|[:：](?:\*\*)?|\*\*\s*[:：]?|$)"
+)
+_MATH = re.compile(r"(?<!\\)(?:\$\$?|\n)|\\(?:\(|\)|\[|\])")
+_MATH_CLOSE = {"$$": "$$", "$": "$", r"\[": r"\]", r"\(": r"\)"}
+_FORMULA_GROUP = re.compile(r"\\(begin|end)\{([^{}]+)\}|\\[{}]|[{}]")
+_SECTION_CONTEXT = re.compile(r"^\[(第\d+页|[^]\n]{1,120})\]\s+")
+_EXERCISE_SECTION = re.compile(r"^(?:本节|课后|综合)?(?:习题|练习)\s*[\d.．\-－]*$")
+_SOLUTIONS_SECTION = re.compile(r"^(?:参考答案|答案与解析|习题解答)(?:\s|[：:]|$)")
 _MARKDOWN_HEADING = re.compile(r"^#{1,6}\s+")
 _INCOMPLETE = re.compile(r"(?:见下图|如图所示|由下表|如表所示|缺页|缺图|无法识别|�|[，,：:、=+\-])\s*$")
 _GRAPHIC_REFERENCE = re.compile(
     r"如[下右左上]?图|见[下右左上]?图|如[下]?表|见[下]?表|!\[|<img\b"
 )
 _TEXT_TABLE = re.compile(r"^\s*\|[^\n]+\|\n\s*\|(?:\s*:?-+:?\s*\|)+", re.M)
+_OPTION_COUNT = re.compile(r"(?:下列|以下|共)\s*([二两三四五六七八2-8])\s*(?:个|项)\s*选项")
 _CHAPTER = re.compile(r"^第\s*([一二三四五六七八九十百零〇0-9]+)\s*([章节单元篇]+)")
 _DECIMAL_SECTION = re.compile(r"^(?:第\s*|§\s*)?(\d+(?:[.．]\d+)+)(?=\s|节|$)")
 _WHOLE_DOCUMENT = {"当前所选知识库文档覆盖的知识点", "全文", "整本文档", "全部"}
@@ -53,9 +73,7 @@ def is_source_edit(
 
 def _without_question_number(stem: str) -> str:
     text = stem.strip()
-    match = _EXAMPLE.match(text)
-    if not match and SOURCE_QUESTION_NO.match(text):
-        match = _QUESTION.match(text)
+    match = _EXAMPLE.match(text) or _QUESTION.match(text)
     return text[match.end():] if match else text
 
 
@@ -79,8 +97,40 @@ class SourceExercise:
     item: OriginalPartialItem
 
 
+def original_source_version(params: GenerateParams) -> str | None:
+    """Resolve the version for original evidence, including older original requests."""
+    if params.original_version is not None:
+        return params.original_version
+    if params.source_mode == "original" or params.variants_only:
+        return params.source_version
+    return None
+
+
+def original_candidate_id(
+    bank_id: str, scope: str, kind: QuestionType, stem: str, options: list[OptionItem],
+    provenance: QuestionProvenance,
+) -> str:
+    """Bind a candidate to its bank, scope, source location and complete question text."""
+    identity = (
+        bank_id, source_text(scope), provenance.document_id, provenance.source_version,
+        provenance.chunk_ids, provenance.page, provenance.section, provenance.paragraph,
+        provenance.question_number, kind.value, source_text(stem),
+        [(option.label, source_text(option.text)) for option in options],
+    )
+    encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
+    return "q-src-" + sha256(encoded).hexdigest()[:32]
+
+
+def matches_original(question: Question, exercise: SourceExercise) -> bool:
+    """Compare an actual candidate with the full sourced exercise."""
+    return question.type == exercise.kind and not is_source_edit(
+        question.type, exercise.stem, exercise.options,
+        question.type, question.stem, question.options,
+    )
+
+
 def _lines(text: str) -> list[str]:
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    return [line.rstrip() for line in text.splitlines() if line.strip()]
 
 
 def _ordered_lines(blocks: list[dict]) -> Iterator[tuple[str, dict, bool]]:
@@ -106,7 +156,7 @@ def _ordered_lines(blocks: list[dict]) -> Iterator[tuple[str, dict, bool]]:
 
 
 def _kind(section: str, stem: str, options: list[OptionItem]) -> QuestionType | None:
-    if "多选" in section or "多项选择" in section:
+    if re.search(r"多[项選选]?选择|多选|有[两多]项", section + " " + stem):
         return QuestionType.multiple
     if options or "选择" in section:
         return QuestionType.single
@@ -123,13 +173,82 @@ def _kind(section: str, stem: str, options: list[OptionItem]) -> QuestionType | 
     return None
 
 
+def _math_spans(text: str) -> Iterator[tuple[int, int]]:
+    start = 0
+    closing = ""
+    for token in _MATH.finditer(text):
+        value = token[0]
+        if value == closing:
+            yield start, token.end()
+            closing = ""
+        elif value == "\n" and closing in ("$", r"\)"):
+            yield start, token.start()
+            closing = ""
+        elif not closing and value in _MATH_CLOSE:
+            start, closing = token.start(), _MATH_CLOSE[value]
+    if closing:
+        yield start, len(text)
+
+
+def _split_options(text: str) -> tuple[str, list[OptionItem]]:
+    masked = list(text)
+    for start, end in _math_spans(text):
+        masked[start:end] = " " * (end - start)
+    labels = list(_OPTION.finditer("".join(masked)))
+    if not labels:
+        return text, []
+    options = []
+    for index, match in enumerate(labels):
+        label = match[1] or match[2]
+        label = chr(ord(label) - 0xFEE0) if ord(label) > 127 else label
+        end = labels[index + 1].start() if index + 1 < len(labels) else len(text)
+        options.append(OptionItem(label=label, text=text[match.end():end].strip()))
+    return text[:labels[0].start()].rstrip(), options
+
+
+def _formula_incomplete(text: str) -> bool:
+    formula_text = normalize_latex(text)
+    if latex_issue(formula_text):
+        return True
+    for start, end in _math_spans(formula_text):
+        stack: list[str] = []
+        for token in _FORMULA_GROUP.finditer(formula_text, start, end):
+            if token[0] == "{":
+                stack.append("}")
+            elif token[1] == "begin":
+                stack.append(token[2])
+            elif token[0] == "}" or token[1] == "end":
+                if not stack or stack.pop() != (token[2] or "}"):
+                    return True
+        if stack:
+            return True
+    return False
+
+
+def complete_choice_options(options: list[OptionItem]) -> bool:
+    """Check the full label set and each option while preserving source order."""
+    return (
+        2 <= len(options) <= 8
+        and sorted(option.label for option in options) == list("ABCDEFGH"[:len(options)])
+        and all(option.text.strip() and not _INCOMPLETE.search(option.text)
+                and not _formula_incomplete(option.text) for option in options)
+    )
+
+
+def _missing_choice_options(stem: str, options: list[OptionItem]) -> bool:
+    count = _OPTION_COUNT.search(stem)
+    return not complete_choice_options(options) or bool(
+        count and len(options) != int(_section_number(count[1].replace("两", "二")))
+    )
+
+
 def _within_scope(scope: str, section: str, text: str, blocks: list[dict]) -> bool:
     term = scope.strip().strip("「」")
     if not term or term in _WHOLE_DOCUMENT:
         return True
     if match := _PAGES.fullmatch(term):
         first, last = int(match[1]), int(match[2] or match[1])
-        return any(isinstance(block.get("page"), int) and first <= block["page"] <= last
+        return all(isinstance(block.get("page"), int) and first <= block["page"] <= last
                    for block in blocks)
     chapter = _CHAPTER.match(term)
     decimal = _DECIMAL_SECTION.match(term)
@@ -193,29 +312,24 @@ def _exercise(
             section=section, paragraph=paragraph, question_number=number,
             source_version=start.get("source_version"),
         )
-    labels = list(_OPTION.finditer(text))
-    stem = text[:labels[0].start()].rstrip() if labels else text
-    options = [
-        OptionItem(label=chr(ord(match[1]) - 0xFEE0) if ord(match[1]) > 127 else match[1],
-                   text=text[match.end():end].strip())
-        for match, end in zip(labels, [*(label.start() for label in labels[1:]), len(text)])
-    ]
+    stem, options = _split_options(text)
     kind = _kind(section + " " + heading, stem, options)
     reason = None
-    if not closed or not stem or "�" in text or _INCOMPLETE.search(stem):
+    if not closed:
+        reason = "原题边界无法核对"
+    elif not stem or "�" in text:
         reason = "题面或必要材料缺失"
     elif _GRAPHIC_REFERENCE.search(text) and not (
         _TEXT_TABLE.search(text) and not re.search(r"图|!\[|<img\b", text)
     ):
         reason = "图表无法随原题交付"
-    elif len(re.findall(r"(?<!\\)\$", stem)) % 2:
+    elif any(_formula_incomplete(field) for field in [stem, *(o.text for o in options)]):
         reason = "题面公式不完整"
-    elif start.get("source") != "original":
+    elif any(block.get("source") != "original" for block in blocks):
         reason = "缺少原文证据"
-    elif kind in _CHOICE_TYPES and (
-        len(options) < 2 or sorted(option.label for option in options) != list("ABCDEFGH"[:len(options)])
-        or any(not option.text or _INCOMPLETE.search(option.text) for option in options)
-    ):
+    elif _INCOMPLETE.search(stem):
+        reason = "题面或必要材料缺失"
+    elif kind in _CHOICE_TYPES and _missing_choice_options(stem, options):
         reason = "原题选项缺失或顺序无法核对"
     elif provenance is None:
         reason = "缺少原文页码或章节段落"
@@ -237,50 +351,85 @@ def extract_source_exercises(
     found: list[SourceExercise] = []
     headings: dict[int, str] = {}
     number = ""
+    number_style = ""
     lines: list[str] = []
     used: list[dict] = []
+    display_end = ""
     in_answers = False
+    in_solution = False
 
     def finish(closed: bool) -> None:
-        nonlocal number, lines, used
+        nonlocal number, number_style, lines, used, display_end
         if number and (exercise := _exercise(
             number, lines, used, " / ".join(headings.values()), scope, closed,
         )):
             found.append(exercise)
-        number, lines, used = "", [], []
+        number, number_style, lines, used, display_end = "", "", [], [], ""
+
+    def append(text: str, block: dict) -> None:
+        nonlocal display_end
+        lines.append(text)
+        if not used or used[-1] is not block:
+            used.append(block)
+        for token in _MATH.finditer(text):
+            if token[0] == display_end:
+                display_end = ""
+            elif not display_end and token[0] in ("$$", r"\["):
+                display_end = _MATH_CLOSE[token[0]]
 
     for line, block, gap in _ordered_lines(blocks):
         check()
         if gap:
-            finish(False)
+            finish(bool(used and used[-1].get("source_boundary") is True))
             in_answers = False
+            in_solution = False
             headings.clear()
-        marker = _MARKDOWN_HEADING.match(line)
-        body = line[marker.end():] if marker else line
+        body = line.lstrip()
+        if context := _SECTION_CONTEXT.match(body):
+            if context[1] == block.get("section") or _PAGES.fullmatch(context[1]):
+                body = body[context.end():]
+        if display_end:
+            append(body, block)
+            continue
+        marker = _MARKDOWN_HEADING.match(body)
+        body = body[marker.end():] if marker else body
         example = _EXAMPLE.match(body)
-        numbered = _QUESTION.match(body) if not marker and (
-            SOURCE_QUESTION_NO.match(body) or (not number and body.startswith(("（", "(")))
-
-        ) else None
-        if ANSWER_START.match(body):
+        numbered = _QUESTION.match(body)
+        subquestion = _SUBQUESTION.match(body)
+        solution = _ANSWER.match(body)
+        exercise_section = _EXERCISE_SECTION.fullmatch(body)
+        heading = exercise_section or SECTION_NO.match(body) or _CHAPTER.match(body)
+        if _SOLUTIONS_SECTION.match(body) or (
+            marker and solution and solution["label"] in {"答案", "解析", "解答"}
+        ) or block.get("chunk_type") == "answer":
             finish(True)
             in_answers = True
-        elif not in_answers and (match := example or numbered):
+        elif not in_answers and not heading and (
+            example or numbered or (
+                subquestion and not in_solution and number_style in ("", "subquestion")
+            )
+        ):
+            match = example or numbered or subquestion
+            assert match is not None
             finish(True)
-            number = (match[1] or match[2]) if numbered else match[1]
-            lines = [body[match.end():]]
-            used = [block]
-        elif _ANSWER.match(body):
+            number = match[2] if example else match[1] or match[2]
+            number_style = "subquestion" if match is subquestion else "numbered"
+            in_solution = False
+            append(body[match.end():], block)
+        elif solution and number and (
+            (solution["label"] not in {"证明", "证"} or any(lines))
+            and (solution["label"] != "证明" or not _SUBQUESTION.match(body[solution.end():]))
+        ):
             finish(True)
-        elif SECTION_NO.match(body) or marker or _CHAPTER.match(body):
+            in_solution = True
+        elif heading or marker:
             finish(True)
             level = len(marker[0].rstrip()) if marker else 7 if SECTION_NO.match(body) else 2
             headings = {depth: title for depth, title in headings.items() if depth < level}
             headings[level] = body
             in_answers = False
+            in_solution = False
         elif number:
-            lines.append(line)
-            if used[-1] is not block:
-                used.append(block)
+            append(body, block)
     finish(complete_document or bool(used and used[-1].get("source_boundary") is True))
     return found
