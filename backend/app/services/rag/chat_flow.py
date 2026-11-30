@@ -4,13 +4,13 @@ from typing import Callable
 
 from app.models.ops_run import RunErrorCode
 from app.schemas.api import GenerationReviewGroup
-from app.schemas.question import GenerateParams
+from app.schemas.question import GenerateParams, OriginalShortageChoice
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import friendly_error
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
-from app.services.rag.question_gen import FailureCB, NeedConfirmError, generate_questions
+from app.services.rag.question_gen import TYPE_LABELS, FailureCB, NeedConfirmError, generate_questions
 from app.services.rag.slots import (
     build_followup, build_natural_followup, build_params, extract_slots, merge_slots,
     missing_keys,
@@ -24,11 +24,63 @@ SHORTFALL_REPLY = (
 EMPTY_REPLY = "这轮题目都被查重或难度校验拦下了，没有可入库的题。换个知识点或降低数量再试试？"
 PAUSED_REPLY = "已暂停本次生成，未写入题目预览。"
 
-CONFIRM_REPLY = """材料中「{type_label}」的原题只有 {available} 道，不足 {requested} 道。你可以：
-1. 只要原题，把数量改为 {available} 道
-2. 保留 {requested} 道，不足的部分用改数据的变式题补齐
-3. 改用改背景或全新题的模式
-直接回复序号或说明你的选择即可。"""
+def original_shortage_reply(exc: NeedConfirmError) -> str:
+    """Explain the missing originals and the choices available in the next turn."""
+    if exc.shortage is None:
+        lines = [f"材料中「{exc.type_label}」的原题只有 {exc.available} 道，不足 {exc.requested} 道。"]
+    else:
+        scope = exc.shortage.scope or "所选文档"
+        lines = [f"「{scope}」内的原题不足。"]
+        for group in exc.shortage.groups:
+            label = TYPE_LABELS[group.type]
+            detail = "、".join(f"{name} {n} 道" for name, n in group.reasons.items())
+            lines.append(
+                f"- {label}（{group.difficulty.value}档）可用 {group.available}/{group.requested} 道"
+                + (f"。{detail}" if detail else "")
+            )
+            for item in group.items[:5]:
+                location = item.provenance
+                where = ""
+                if location and location.page is not None:
+                    where = f"第 {location.page} 页"
+                elif location:
+                    where = f"{location.section}第 {location.paragraph} 段"
+                lines.append(
+                    f"  - {where}题 {item.question_number or '未编号'}：{item.excerpt}"
+                    + (f"（{item.reason}）" if item.reason else "")
+                )
+    lines.extend(("回复「1」只交付可用原题，或回复「2」同意用变式题补齐缺额。",))
+    return "\n".join(lines)
+
+
+def original_shortage_choice(state: dict, message: str) -> OriginalShortageChoice | None:
+    """Recognize explicit replies to a pending original shortage."""
+    if not state.get("original_shortage_pending"):
+        return None
+    choice = message.strip().rstrip("。.!！")
+    if choice in {"1", "只要原题", "只用原题", "只交付可用原题"}:
+        return "original_only"
+    if choice in {"2", "同意补变式题", "用变式题补齐", "同意用变式题补齐缺额"}:
+        return "fill_with_variants"
+    return None
+
+
+def original_shortage_result(state: dict, exc: NeedConfirmError) -> dict:
+    """Keep the requested slots available for the user's decision."""
+    return {
+        "reply": original_shortage_reply(exc),
+        "slot_state": {
+            **state,
+            "original_shortage_pending": (
+                exc.shortage.model_dump(mode="json") if exc.shortage is not None else True
+            ),
+        },
+        "original_shortage": exc.shortage,
+        "questions": [],
+        "done": False,
+        "generation_error": RunErrorCode.NEED_CONFIRM,
+    }
+
 
 ProgressCB = Callable[[int, str], None]
 CancelCheck = Callable[[], bool]
@@ -52,8 +104,6 @@ def build_result_reply(
 ) -> str:
     """按审核后的真实结果写回复，数量对不上时说明原因。"""
     if groups is not None:
-        from app.services.rag.question_gen import TYPE_LABELS
-
         title = (
             f"出题完成，共 {actual} 道（请求 {requested} 道，缺额 {requested - actual} 道）。"
             if actual else f"没有可入库的题（请求 {requested} 道，缺额 {requested} 道）。"
@@ -159,9 +209,14 @@ def handle_chat(
             progress_cb(percent, stage)
 
     report(3, "正在理解你的要求")
-    state = merge_slots(slot_state or {}, extract_slots(
-        message, history, api_key=api_key, images=images,
-    ))
+    choice = original_shortage_choice(slot_state or {}, message)
+    if choice:
+        state = {**slot_state}
+    else:
+        state = merge_slots(slot_state or {}, extract_slots(
+            message, history, api_key=api_key, images=images,
+        ))
+    state.pop("original_shortage_pending", None)
     generation_state, generation_context = _with_document_scope(
         state, message, document_id, attachment_context,
     )
@@ -176,7 +231,10 @@ def handle_chat(
 
     _guard(cancel_check)
     params, scope = build_params(generation_state, bank_id, document_id)
-    params = params.model_copy(update={"scope": scope, "existing_stems": list(existing_stems or [])})
+    params = params.model_copy(update={
+        "scope": scope, "existing_stems": list(existing_stems or []),
+        "original_shortage_choice": choice,
+    })
     if on_generate:
         on_generate(params)
     requested = sum(t.count for t in params.types)
@@ -205,17 +263,7 @@ def handle_chat(
             **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
         )
     except NeedConfirmError as exc:
-        # 询问后清掉来源模式槽位，引导用户重新选择；题型数量保留
-        state.pop("source_mode", None)
-        return {
-            "reply": CONFIRM_REPLY.format(
-                type_label=exc.type_label, available=exc.available, requested=exc.requested
-            ),
-            "slot_state": state,
-            "questions": [],
-            "done": False,
-            "generation_error": RunErrorCode.NEED_CONFIRM,
-        }
+        return original_shortage_result({**state, "scope": scope}, exc)
     except ValueError as exc:
         _guard(cancel_check)
         return {"reply": friendly_error(exc), "slot_state": state, "questions": [], "done": True,

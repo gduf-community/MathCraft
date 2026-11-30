@@ -55,7 +55,7 @@ options 一律输出空数组；answer 与 analysis 一律输出空字符串—�
 不一致就在内部重写一次，直到 selfCheck.passed 为 true 再输出，不得把不符合的题交出来。
 
 题目来源模式说明：
-- original：尽量还原材料中的原题（可微调表述）
+- original：保留材料中的原题题面与选项
 - variant_data：保留原题结构，替换数值与函数
 - variant_context：保留考点，更换实际背景
 - new：仅参考材料考点，命制全新题目

@@ -5,7 +5,8 @@ from typing import Protocol
 
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import (
-    Difficulty, ExistingQuestion, GenerateParams, Question, QuestionType, TypeCount,
+    Difficulty, ExistingQuestion, GenerateParams, OriginalAvailability, OriginalPartialItem,
+    Question, QuestionType, TypeCount,
 )
 from app.services import phoenix_tracing as trace
 from app.services.generation_cancellation import check_cancellation
@@ -60,6 +61,7 @@ def review_with_refill(
         )
     stats = ReviewStats()
     pool = first_pool
+    attempted_sources: list[Question] = []
     initial_counts = Counter((question.type, question.difficulty) for question in first_pool)
     for key, count in quota.items():
         if initial_counts[key] < count:
@@ -112,6 +114,7 @@ def review_with_refill(
         types = [item for key, count in deficits.items() for item in type_counts(key, count)]
         previous_rejections: dict[GroupKey, Counter[str]] = {}
         if pool:
+            attempted_sources.extend(q for q in pool if q.classification == "original")
             with trace.question_round(round_no):
                 pending = []
                 for question in pool:
@@ -190,10 +193,26 @@ def review_with_refill(
                         reasons = tuple(
                             name for name, _ in ranked if name in REFILL_GUIDANCE
                         )[:2]
-                        fresh = gen_fn(
-                            round_params([item], reasons), list(exclusions),
-                            refill_progress, record_failure,
-                        )
+                        refill_params = round_params([item], reasons)
+                        if params.source_mode == "original":
+                            refill_params = refill_params.model_copy(update={"original_refill": True})
+                            source_stems = list(dict.fromkeys(
+                                exclusions + [q.stem for q in attempted_sources]
+                            ))
+                        else:
+                            source_stems = list(exclusions)
+                        fresh = gen_fn(refill_params, source_stems, refill_progress, record_failure)
+                        missing = item.count - len(fresh)
+                        if (missing and params.source_mode == "original"
+                                and params.original_shortage_choice == "fill_with_variants"):
+                            variant_params = refill_params.model_copy(update={
+                                "source_mode": "variant_data", "variants_only": True,
+                                "types": [item.model_copy(update={"count": missing})],
+                            })
+                            fresh.extend(gen_fn(
+                                variant_params, source_stems + [q.stem for q in fresh],
+                                refill_progress, record_failure,
+                            ))
                     except NeedConfirmError:
                         reason = "可用原题不足"
                     except llm.LLMError as exc:
@@ -224,4 +243,26 @@ def review_with_refill(
         )
         for (kind, difficulty), count in quota.items()
     ]
+    if (params.source_mode == "original" and params.original_shortage_choice is None
+            and any(group.missing for group in groups)
+            and any(question.classification == "original" for question in first_pool)):
+        raise NeedConfirmError.from_groups(params.scope, [
+            OriginalAvailability(
+                type=group.type, difficulty=group.difficulty, requested=group.requested,
+                available=group.delivered,
+                reasons=group.rejections or (
+                    {"符合审核要求的原题不足": group.missing} if group.missing else {}
+                ),
+                items=[
+                    OriginalPartialItem(
+                        question_number=q.provenance.question_number if q.provenance else None,
+                        excerpt=q.stem[:160], provenance=q.provenance,
+                        reason=None if q in accepted else "未通过交付审核",
+                    )
+                    for q in attempted_sources if (q.type, q.difficulty)
+                    == (group.type, group.difficulty)
+                ],
+            )
+            for group in groups
+        ])
     return accepted, stats, groups

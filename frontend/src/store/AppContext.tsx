@@ -13,6 +13,7 @@ import type {
   FavoriteGroup,
   KbDocument,
   KnowledgeBase,
+  OriginalShortageChoice,
   PaperModule,
   Question,
   QuestionRevision,
@@ -27,6 +28,7 @@ import { CHAT_MODE_LABELS } from '../types'
 
 import { useAuth } from './AuthContext'
 import { useGenerationTask } from './useGenerationTask'
+import type { GenerationShortage } from './useGenerationTask'
 import { useToast } from './ToastContext'
 import type { ToastMessage, ToastVariant } from './ToastContext'
 import type { AuthRole, AuthUser } from '../api/auth'
@@ -50,12 +52,17 @@ interface ChatTurn {
   revision?: boolean
 }
 
-function mapChatHistory(messages: api.ApiChatMessage[]): ChatMessage[] {
+function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
+  const { messages, original_shortage } = detail
+  const lastAssistant = original_shortage
+    ? messages.reduce((last, message, index) => message.role === 'assistant' ? index : last, -1)
+    : -1
   return messages.map((message, index) => ({
     id: message.id || `m-his-${index}`,
     role: message.role,
     text: message.text,
     attachments: message.attachments,
+    original_shortage: index === lastAssistant ? original_shortage : undefined,
     revision: message.role === 'assistant' && message.revision
       ? api.mapQuestionRevision(message.revision) : undefined,
   }))
@@ -250,6 +257,9 @@ interface AppState {
   generating: boolean
   generationClearing: boolean
   generationSummary: api.GenerationReviewGroup[]
+  generationShortage: GenerationShortage | null
+  confirmGenerationShortage: (requestId: string, choice: OriginalShortageChoice) => Promise<void>
+  genProgress: { percent: number; stage: string } | null
   questionsClearing: boolean
   questions: Question[]
   favorites: Question[]
@@ -366,7 +376,11 @@ interface AppState {
   chatAttachments: DraftAttachment[]
   addChatAttachments: (files: File[]) => void
   removeChatAttachment: (id: string) => void
-  sendChat: (text: string, attachments?: DraftAttachment[], opts?: { switchOnly?: boolean; mode?: ChatMode }) => Promise<void>
+  sendChat: (text: string, attachments?: DraftAttachment[], opts?: {
+    switchOnly?: boolean
+    mode?: ChatMode
+    consumeDraft?: boolean
+  }) => Promise<void>
   failedChatTurns: ReadonlyMap<string, FailedChatTurn> | undefined
   chatStatusUnconfirmed: boolean
   checkingChatStatus: boolean
@@ -606,8 +620,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
   const {
     generating, generationClearing, isClearing, generationRecoveryError, resetGenerationRecovery,
-    generationSummary, clear: clearRecoveredGeneration,
+    generationSummary, generationShortage, genProgress, chooseGenerationShortage, clear: clearRecoveredGeneration,
   } = useGenerationTask(user?.userId, sessionIsCurrent, removeClearedFavorites)
+  const confirmGenerationShortage = useCallback(async (requestId: string, choice: OriginalShortageChoice) => {
+    if (user?.role !== 'teacher' || !sessionIsCurrent() || sessionLoadingRef.current || chatBusyRef.current
+      || pendingChatPause.current || confirmRequestRef.current || pendingConfirmRef.current || revisionRef.current
+      || clearQuestionsFlight.current) return
+    const previewVersion = previewVersionRef.current
+    try {
+      const result = await chooseGenerationShortage(requestId, choice)
+      if (!result || !sessionIsCurrent()) return
+      if (result.error && !result.error.original_shortage) {
+        showToast(result.error.message ?? '参数化出题失败', 'error')
+      }
+      if (result.questions.length && previewVersion === previewVersionRef.current) {
+        const incoming = result.questions.map(api.mapQuestion)
+        setQuestions(previous => dedupeQuestions(previous, incoming))
+        showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
+      }
+    } catch (error: unknown) {
+      if (sessionIsCurrent()) showToast(error instanceof Error ? error.message : '参数化出题失败', 'error')
+    }
+  }, [chooseGenerationShortage, sessionIsCurrent, showToast, user?.role])
   const retryGenerationCleanup = useCallback(
     () => clearRecoveredGeneration([], null),
     [clearRecoveredGeneration],
@@ -1080,7 +1114,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       res.kind === 'mode_mismatch' && res.suggested_template
       && isChatMode(res.suggested_template) ? res.suggested_template : null,
     )
-    if (appendReply) setMessages((prev) => [...prev, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply }])
+    if (appendReply) setMessages((prev) => [...prev, {
+      id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply,
+      original_shortage: res.original_shortage,
+    }])
     applyChatQuestions(res, previewVersion)
   }, [applyChatQuestions, updateRevision])
 
@@ -1199,7 +1236,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const detail = await api.getChatSession(turn.sessionId, signal())
       if (!isActive()) return
       if (detail.revision) updateRevision(detail.revision)
-      setMessages(mapChatHistory(detail.messages))
+      setMessages(mapChatHistory(detail))
       if (!state.result) showToast('本轮修题已结束，请重新发送修改要求')
       void loadSessions()
     } catch (error: unknown) {
@@ -1425,7 +1462,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
 
   const sendChat = useCallback((
-    text: string, attachments?: DraftAttachment[], opts?: { switchOnly?: boolean; mode?: ChatMode },
+    text: string, attachments?: DraftAttachment[], opts?: {
+      switchOnly?: boolean
+      mode?: ChatMode
+      consumeDraft?: boolean
+    },
   ) => runChat(text, attachments ?? (opts?.switchOnly ? [] : draftStore.current.get(getDraftKey())?.attachments ?? []), opts),
   [getDraftKey, runChat])
 
@@ -1510,7 +1551,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           rememberRevision(turn.sessionId)
         }
         updateRevision(detail.revision)
-        setMessages(mapChatHistory(detail.messages))
+        setMessages(mapChatHistory(detail))
       } else if (restoring) {
         const signal = requestSignal()
         const [detail, documents] = await Promise.all([
@@ -1547,7 +1588,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setQuestions(previous.questions.map(api.mapQuestion))
             activeBatchRef.current = previous.batch_id
           }
-          setMessages(mapChatHistory(detail.messages))
+          setMessages(mapChatHistory(detail))
         }
       }
       const visible = chatSessionRef.current?.id === turn.sessionId && version === chatVersionRef.current
@@ -1717,7 +1758,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const bankId = detail.bank_id ?? source?.bankId ?? ''
         const docId = detail.document_id ?? source?.docId ?? ''
         chatSessionRef.current = { id: sessionId, bankId, docId }
-        const history = mapChatHistory(detail.messages)
+        const history = mapChatHistory(detail)
         if (detail.revision) {
           updateRevision(detail.revision)
           rememberRevision(sessionId)
@@ -1925,7 +1966,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const detail = await api.getChatSession(session.id, requestSignal())
         if (!isCurrent()) return
         acknowledgeChatMessage(turn, saved, false, true)
-        setMessages(mapChatHistory(detail.messages))
+        setMessages(mapChatHistory(detail))
         restoreChatMode(detail)
         setSessions(current => current.map(item => item.id === session.id ? { ...item, mode: detail.mode } : item))
         setSessionConfirm(session.id, detail.pending_confirmation === undefined
@@ -2514,6 +2555,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     generating,
     generationClearing,
     generationSummary,
+    generationShortage,
+    confirmGenerationShortage,
+    genProgress,
     generationRecoveryError,
     resetGenerationRecovery,
     retryGenerationCleanup,

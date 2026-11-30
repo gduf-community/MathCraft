@@ -12,9 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.models import Bank, Document, GenerationBatch, OpsRun, User
-from app.models.ops_run import RunEntrypoint
-from app.services.ops_runs import RunLedger
+from app.models import Bank, GenerationBatch, OpsRun, User
 
 PREVIOUS = "m8f9a0b12345"
 OPS_REVISION = "n9a0b1c23456"
@@ -48,9 +46,12 @@ def historical_database(tmp_path, monkeypatch):
         db.flush()
         db.add(Bank(id="bank_old", name="历史合成题库", code="synthetic-bank", creator_id="u_owner"))
         db.flush()
-        db.add(Document(id="doc_old", bank_id="bank_old", name="synthetic.md", format="MD",
-                        size_bytes=1, storage_path="synthetic/unused", uploader_id="u_owner"))
-        db.flush()
+        db.execute(text(
+            "INSERT INTO documents (id, bank_id, name, format, size_bytes, storage_path, uploader_id,"
+            " is_scanned, status, progress, chunk_count, created_at, updated_at) VALUES "
+            "('doc_old', 'bank_old', 'synthetic.md', 'MD', 1, 'synthetic/unused', 'u_owner',"
+            " 0, 'uploaded', 0, 0, :now, :now)"
+        ), {"now": NOW})
         db.add(GenerationBatch(id="batch_old", user_id="u_owner", bank_id="bank_old",
                                document_id="doc_old", mode="parametric", question_count=0,
                                status="done"))
@@ -89,9 +90,13 @@ def test_upgrade_preserves_all_existing_tables_rows_and_does_not_backfill(histor
 def test_nonempty_ledger_downgrade_preserves_history_and_revision(historical_database):
     config, engine, sessions = historical_database
     command.upgrade(config, OPS_REVISION)
-    run_id = RunLedger(sessions).accept(entrypoint=RunEntrypoint.PARAMETERIZED,
-                                        owner_user_id="u_owner", bank_id="bank_old",
-                                        document_id="doc_old", requested_count=1)
+    run_id = "run_historical"
+    with sessions.begin() as db:
+        db.add(OpsRun(
+            run_id=run_id, entrypoint="parameterized", owner_user_id="u_owner",
+            bank_id="bank_old", document_id="doc_old", status="accepted",
+            requested_count=1, accepted_at=NOW, last_observed_at=NOW,
+        ))
     before = historical_rows(engine)
     with pytest.raises(RuntimeError, match="运行台账非空"):
         command.downgrade(config, PREVIOUS)

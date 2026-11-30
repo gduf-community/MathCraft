@@ -147,6 +147,7 @@ def scanned_material(client, teacher, db, material, monkeypatch):
     source.write_bytes(b"fake-pdf-no-parser-required")
     doc = db.get(Document, doc_id)
     doc.name, doc.format, doc.storage_path = "textbook.pdf", "PDF", source.as_posix()
+    doc.status = "uploaded"
     db.commit()
     monkeypatch.setattr(mineru, "detect_scanned_pdf", lambda path: (True, 1))
     monkeypatch.setattr(mineru, "read_cached_markdown", lambda *args: "# complete OCR input")
@@ -187,6 +188,7 @@ def test_ingestion_does_not_reuse_incomplete_simplified_file(
         doc = session.get(Document, doc_id)
         doc.format, doc.name = "PDF", "textbook.pdf"
         doc.storage_path = source.as_posix()
+        doc.status = "uploaded"
         session.commit()
     documents.run_ingestion(doc_id)
     assert len(calls) == (1 if damage == "none" else 2)
@@ -222,6 +224,7 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
     doc.format = "MD"
     doc.storage_path = destination.as_posix()
     doc.size_bytes = destination.stat().st_size
+    doc.status = "ready"
     db.commit()
 
     ocr_reads: list[Path] = []
@@ -245,7 +248,7 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
     assert client.post(url, headers=teacher).status_code == 202
     assert build_inputs == [ocr_markdown]
     assert destination.read_text(encoding="utf-8") == regenerated
-    assert json.loads(manifest.read_bytes())["identity"]["version"] == 2
+    assert json.loads(manifest.read_bytes())["identity"]["version"] == 3
 
     assert client.post(url, headers=teacher).status_code == 202
     assert ocr_reads == [pdf, pdf]
@@ -279,7 +282,10 @@ def test_simplified_publish_failure_preserves_previous_complete_file(
     assert destination.read_text(encoding="utf-8") == "previous complete download"
     assert not list(destination.parent.glob("*.tmp"))
     db.expire_all()
-    assert db.get(Document, doc_id).status == "failed"
+    doc = db.get(Document, doc_id)
+    assert doc.status == "ready"
+    assert doc.original_status == "ready"
+    assert doc.simplified_status == "unavailable"
 
 
 @pytest.mark.asyncio

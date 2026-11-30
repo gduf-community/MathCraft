@@ -7,7 +7,10 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
-from app.schemas.question import Difficulty, ExistingQuestion, Question, QuestionType
+from app.schemas.question import (
+    Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
+    QuestionClassification, QuestionProvenance, QuestionType,
+)
 
 
 class TypeCountBody(BaseModel):
@@ -27,6 +30,7 @@ class GenerateStartBody(BaseModel):
     difficulty: str = Field(default="中", pattern="^(低|中|高|地狱)$")
     scope: str = Field(default="", max_length=512)
     source_mode: str = Field(default="variant_data", pattern="^(original|variant_data|variant_context|new)$")
+    original_shortage_choice: OriginalShortageChoice | None = None
     existing_stems: list[str] = Field(default=[], max_length=200)
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
     doc_name: str = Field(default="", max_length=255)
@@ -82,6 +86,7 @@ class GenerationConfirmationError(GenerationError):
     kind: str
     available: int
     requested: int
+    original_shortage: OriginalShortage | None = None
 
 
 class GenerateProgressResponse(BaseModel):
@@ -233,6 +238,9 @@ class ChatSessionDetailResponse(BaseModel):
     retryable_requests: list[ChatRetryableRequest] = Field(default_factory=list)
     pending_confirmation: "ChatOperationPreview | None" = None
     pending_mode_switch: ChatMode | None = None
+    original_shortage: OriginalShortage | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class ChatMessageMetadata(BaseModel):
@@ -305,6 +313,8 @@ class ChatOperationPreview(BaseModel):
 
 
 class ChatSavedQuestion(BaseModel):
+    classification: QuestionClassification | None = None
+    provenance: QuestionProvenance | None = None
     """题库中当前保存的对话题目。"""
 
     id: str
@@ -349,6 +359,7 @@ class ChatMessageResponse(BaseModel):
     done: bool
     batch_id: str | None
     slot_state: dict[str, object]
+    original_shortage: OriginalShortage | None = None
     kind: Literal["reply", "mode_mismatch", "mode_confirm"]
     mode: Literal["generate", "creative", "qa", "data"]
     mode_changed: bool

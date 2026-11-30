@@ -13,8 +13,12 @@ import type {
   KbDocument,
   KnowledgeBase,
   OptionItem,
+  OriginalShortage,
+  OriginalShortageChoice,
   PaperModule,
   Question,
+  QuestionClassification,
+  QuestionProvenance,
   QuestionRevision,
   QuestionType,
   StudySpace,
@@ -24,6 +28,7 @@ import type {
 import { apiUrl } from './urls'
 import { downloadDocument as downloadPreviewDocument, fetchDocumentText as fetchPreviewText, openPdfDocument as openPdfPreview } from './documentPreview'
 import type { TextDocumentFormat } from './documentPreview'
+import { mapDocumentSourceAvailability } from './documentSourceAvailability'
 import { ApiError, assertCurrentSession, authenticatedOperation, getSessionGeneration, request, sessionFetch } from './session'
 export { ApiError, request, setApiToken } from './session'
 
@@ -278,6 +283,8 @@ export interface ApiDocument {
   stage?: string | null
   progress: number
   chunk_count: number
+  original_status?: 'ready' | 'unavailable'
+  simplified_status?: 'ready' | 'unavailable'
   ocr_status?: string | null
   error_message?: string | null
   created_at: string
@@ -291,7 +298,8 @@ export function formatFileSize(bytes: number): string {
 
 export function mapDocument(doc: ApiDocument): KbDocument & { api: ApiDocument } {
   return { id: doc.id, kbId: doc.bank_id, name: doc.name,
-    status: doc.status, stage: doc.stage, progress: doc.progress, api: doc }
+    status: doc.status, stage: doc.stage, progress: doc.progress,
+    sourceAvailability: mapDocumentSourceAvailability(doc), api: doc }
 }
 
 export async function listDocuments(bankId: string, signal?: AbortSignal): Promise<ApiDocument[]> {
@@ -387,10 +395,12 @@ export interface GenerateBody {
   request_id?: string
   bank_id: string
   document_id: string
-  types: { type: QuestionType; count: number }[]
+  types: { type: QuestionType; count: number; difficulty?: Difficulty | null }[]
   difficulty: Difficulty
   scope?: string
   source_mode?: string
+  doc_name?: string
+  original_shortage_choice?: OriginalShortageChoice
   existing_stems?: string[]
   existing_questions?: QuestionPreview[]
 }
@@ -423,6 +433,9 @@ export interface ApiQuestion {
   starred?: boolean
   favorite_group_id?: string | null
   doc_name?: string
+  docName?: string
+  classification?: QuestionClassification | null
+  provenance?: QuestionProvenance | null
   bank_id?: string
   document_id?: string
   batch_id?: string
@@ -446,7 +459,9 @@ export function mapQuestion(q: ApiQuestion): Question {
     knowledgePoint: q.knowledge_point ?? '',
     starred: !!q.starred,
     favGroupId: q.favorite_group_id ?? undefined,
-    docName: q.doc_name ?? '',
+    docName: q.doc_name ?? q.docName ?? '',
+    classification: q.classification ?? undefined,
+    provenance: q.provenance ?? undefined,
   }
 }
 
@@ -483,7 +498,13 @@ export interface GenerateProgress {
     solved?: number
     groups?: GenerationReviewGroup[] | null
   } | null
-  error: { message?: string; kind?: string; available?: number; requested?: number } | null
+  error: {
+    message?: string
+    kind?: string
+    available?: number
+    requested?: number
+    original_shortage?: OriginalShortage | null
+  } | null
 }
 
 export async function getGenerationProgress(taskId: string): Promise<GenerateProgress> {
@@ -956,7 +977,7 @@ export interface ApiAttempt {
   submitted_at: string | null
 }
 
-export interface ApiAttemptQuestion {
+export interface ApiAttemptQuestion extends Pick<ApiQuestion, 'classification' | 'provenance'> {
   paper_question_id: string
   no: number
   type: QuestionType
@@ -1109,6 +1130,7 @@ export interface BackendChatDetail {
   document_id?: string
   mode: ChatMode
   messages: ApiChatMessage[]
+  original_shortage?: OriginalShortage | null
   pending_confirmation?: ChatConfirm | null
   pending_mode_switch?: ChatMode | null
   retryable_requests?: ApiRetryableChatRequest[]

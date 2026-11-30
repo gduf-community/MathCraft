@@ -129,10 +129,12 @@ await login(downloading, result('A'))
 // 预览和后端必须共享当前标签的真实会话实例。
 const previewUrl = compile((await readFile(new URL('./src/api/documentPreview.ts', import.meta.url), 'utf8'))
   .replaceAll("from './session'", `from '${downloading.url}'`))
+const documentSourcesUrl = compile(await readFile(new URL('./src/api/documentSourceAvailability.ts', import.meta.url), 'utf8'))
 const backendSource = (await readFile(new URL('./src/api/backend.ts', import.meta.url), 'utf8'))
   .replace("import { apiUrl } from './urls'", 'const apiUrl = path => path')
   .replaceAll("from './session'", `from '${downloading.url}'`)
   .replaceAll("from './documentPreview'", `from '${previewUrl}'`)
+  .replaceAll("from './documentSourceAvailability'", `from '${documentSourcesUrl}'`)
 const backendUrl = compile(backendSource)
 const backend = await import(backendUrl)
 // 仅模拟 DOM 和定时器，正文消费、取消、会话检查及 Blob URL 使用真实实现。
@@ -236,6 +238,7 @@ console.log('PASS: delayed text/blob preview rejected across identity change; cu
 const bankSource = (await readFile(new URL('./src/api/banks.ts', import.meta.url), 'utf8'))
   .replaceAll("from './backend'", `from '${backendUrl}'`)
   .replaceAll("from './session'", `from '${downloading.url}'`)
+  .replaceAll("from './documentSourceAvailability'", `from '${documentSourcesUrl}'`)
 const banks = await import(compile(bankSource))
 const nativeTimeout = globalThis.setTimeout
 const requests = []

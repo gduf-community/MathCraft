@@ -995,6 +995,46 @@ def test_rebuild_preserves_chunk_indices_across_embedding_batches(
     assert written == list(zip(expected_ids, range(33), strict=True))
 
 
+
+def test_rebuild_after_ingestion_recovery_preserves_published_versions(
+    client, administrator, db, ready_documents, monkeypatch,
+):
+    bank_id, document_ids = ready_documents
+    document_id = document_ids[0]
+    doc = db.get(Document, document_id)
+    old = db.query(DocumentChunk).filter_by(document_id=document_id).one()
+    active = DocumentChunk(
+        id=new_id("chunk"), bank_id=bank_id, document_id=document_id, chunk_index=0,
+        source_version="src_active", text="已发布的导数资料", tokens="导数", char_count=8,
+    )
+    db.add(active)
+    doc.status = "embedding"
+    doc.original_version = doc.simplified_version = active.source_version
+    db.commit()
+    document_service.recover_interrupted_ingestions()
+    db.refresh(doc)
+    assert doc.status == "ready" and "中断" in doc.error_message
+
+    written = {}
+
+    def capture_chunks(bank_id, doc_id, name, chunks, vectors, chunk_ids=None):
+        if doc_id == document_id:
+            written.update(
+                (chunk.meta["source_version"], chunk_id)
+                for chunk, chunk_id in zip(chunks, chunk_ids, strict=True)
+            )
+
+    monkeypatch.setattr(vectorstore, "add_chunks", capture_chunks)
+    body = _update_body(_snapshot(client, administrator))
+    body["embedding_model"] = "fake-recovery-embedding"
+    pending = _save(client, administrator, body)
+    response = client.post(f"{RAG_URL}/rebuild", headers=administrator,
+                           json={"revision": pending["revision"]})
+    assert response.status_code == 202
+    assert _snapshot(client, administrator)["rebuild"]["status"] == "succeeded"
+    assert written == {old.source_version: old.id, active.source_version: active.id}
+
+
 def test_first_rebuild_commit_failure_marks_failed_and_preserves_old_index(
     client: TestClient, administrator: dict[str, str], db: Session,
     queued_rebuild: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch,

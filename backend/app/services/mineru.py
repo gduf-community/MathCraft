@@ -261,10 +261,10 @@ def _cache_identity(file_path: Path, page_count: int) -> dict[str, object]:
     }
 
 
-def _read_cached_markdown(
+def _read_markdown_cache(
     result_dir: Path, identity: dict[str, object],
     *, manifest_name: str = "full.manifest.json",
-) -> tuple[str, Path] | None:
+) -> tuple[str, Path, dict[str, object]] | None:
     """只信任已发布且内容及来源均匹配的完成清单；中断产物作为缓存未命中。"""
     try:
         manifest = json.loads((result_dir / manifest_name).read_bytes())
@@ -281,9 +281,17 @@ def _read_cached_markdown(
         if (manifest.get("content_bytes") != len(content)
                 or manifest.get("content_sha256") != hashlib.sha256(content).hexdigest()):
             return None
-        return content.decode("utf-8"), md_path.parent
+        return content.decode("utf-8"), md_path.parent, manifest
     except (OSError, ValueError, UnicodeError):
         return None
+
+
+def _read_cached_markdown(
+    result_dir: Path, identity: dict[str, object],
+    *, manifest_name: str = "full.manifest.json",
+) -> tuple[str, Path] | None:
+    cached = _read_markdown_cache(result_dir, identity, manifest_name=manifest_name)
+    return (cached[0], cached[1]) if cached is not None else None
 
 
 def read_cached_markdown(file_path: Path, result_dir: Path) -> str | None:
@@ -292,6 +300,73 @@ def read_cached_markdown(file_path: Path, result_dir: Path) -> str | None:
         identity = _cache_identity(file_path, pdf.page_count)
     cached = _read_cached_markdown(result_dir, identity)
     return cached[0] if cached is not None else None
+
+
+
+def markdown_page_lookup(
+    file_path: Path, result_dir: Path, page_count: int,
+) -> dict[str, int]:
+    """返回可核验的一基页号，缺少可信页码的段落仍可使用章节和段落定位。
+
+    旧清单只校验正文，无法将同目录的内容列表绑定到该次 OCR。此时继续复用正文。
+    """
+    identity = _cache_identity(file_path, page_count)
+    complete = _read_markdown_cache(result_dir, identity)
+    if complete is None:
+        return {}
+
+    plan = _plan_parts(page_count)
+    parts = []
+    for index, (start, end) in enumerate(plan):
+        target = result_dir
+        cached = complete
+        if len(plan) > 1:
+            target = result_dir / f"part_{index:02d}"
+            source = identity | {"page_start": start, "page_end": end, "part_index": index}
+            cached = _read_markdown_cache(target, source)
+            if cached is None:
+                return {}
+        parts.append((target, start, end, cached[0], cached[2]))
+
+    if len(plan) > 1 and "\n\n".join(markdown for _, _, _, markdown, _ in parts) != complete[0]:
+        return {}
+
+    matches: dict[str, set[int]] = {}
+    for target, start, end, markdown, manifest in parts:
+        try:
+            structured = manifest.get("structured_content")
+            if not isinstance(structured, dict):
+                continue
+            relative = Path(structured["path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                continue
+            sidecar = (target / relative).resolve()
+            if not sidecar.is_relative_to(target.resolve()):
+                continue
+            data = sidecar.read_bytes()
+            if hashlib.sha256(data).hexdigest() != structured["sha256"]:
+                continue
+            items = json.loads(data)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            continue
+        if not isinstance(items, list):
+            continue
+        blocks = {" ".join(block.split()) for block in re.split(r"\n[ \t]*\n", markdown)}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text, page = item.get("text"), item.get("page_idx")
+            if not isinstance(text, str) or type(page) is not int or not 0 <= page < end - start:
+                continue
+            level = item.get("text_level")
+            if type(level) is int and 1 <= level <= 6:
+                text = f"{'#' * level} {text}"
+            if item.get("type") == "equation":
+                text = f"$$ {text} $$"
+            key = " ".join(text.split())
+            if key and key in blocks:
+                matches.setdefault(key, set()).add(start + page + 1)
+    return {text: next(iter(pages)) for text, pages in matches.items() if len(pages) == 1}
 
 
 def _atomic_write(path: Path, content: bytes) -> None:
@@ -314,13 +389,16 @@ def _publish_markdown(
     result_dir: Path, markdown: str, identity: dict[str, object],
     relative: Path = Path("full.md"),
     *, manifest_name: str = "full.manifest.json",
+    structured_content: dict[str, str] | None = None,
 ) -> None:
     """先原子发布正文，最后发布完成清单；两次替换间中断会被哈希校验拒绝。"""
     content = markdown.encode("utf-8")
-    manifest = {
+    manifest: dict[str, object] = {
         "identity": identity, "markdown_path": relative.as_posix(),
         "content_bytes": len(content), "content_sha256": hashlib.sha256(content).hexdigest(),
     }
+    if structured_content is not None:
+        manifest["structured_content"] = structured_content
     _atomic_write(result_dir / relative, content)
     _atomic_write(result_dir / manifest_name, json.dumps(manifest).encode("utf-8"))
 
@@ -482,7 +560,17 @@ def _download_part_md(
             if asset.is_file() and asset.name not in {"full.md", "full.manifest.json"}:
                 _atomic_write(target_dir / asset.relative_to(staging_dir), asset.read_bytes())
         check_cancellation(cancel_check)
-        _publish_markdown(target_dir, markdown, identity, relative)
+        candidates = sorted(md_path.parent.glob("*_content_list.json"))
+        structured_content = None
+        if len(candidates) == 1:
+            asset = candidates[0]
+            structured_content = {
+                "path": asset.relative_to(staging_dir).as_posix(),
+                "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
+            }
+        _publish_markdown(
+            target_dir, markdown, identity, relative, structured_content=structured_content,
+        )
         return markdown, (target_dir / relative).parent
 
 

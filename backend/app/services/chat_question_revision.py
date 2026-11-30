@@ -13,6 +13,7 @@ from app.models.question import Question as SavedQuestion
 from app.schemas.api import ChatQuestionRevision, ChatSavedQuestion
 from app.schemas.question import OptionItem, Question
 from app.services import generation
+from app.services.rag.original_source import is_source_edit
 from app.services.question_dedup import has_exact_saved_duplicate, question_key
 
 
@@ -85,7 +86,15 @@ def require_version(state: RevisionState, version: int | None) -> None:
 def advance(state: RevisionState, candidate: Question) -> RevisionState:
     """从已通过独立验收的完整成品生成下一份草稿。"""
     preview = state.preview
-    question = preview.question.model_copy(update={
+    previous = preview.question
+    classification = previous.classification
+    if classification == "original" and is_source_edit(
+        previous.type, previous.stem, previous.options,
+        candidate.type, candidate.stem, candidate.options,
+    ):
+        classification = "variant"
+    question = previous.model_copy(update={
+        "classification": classification,
         "stem": candidate.stem,
         "options": (
             preview.question.options
@@ -122,6 +131,7 @@ def save_original(db: Session, state: RevisionState, original: SavedQuestion) ->
         ):
             raise AppError("CHAT_REVISION_DUPLICATE", "题库中已有相同题目，草稿已保留", 409)
         original.blueprint_json = None
+    original.classification = draft.classification
     original.stem = draft.stem
     original.options_json = options_json
     original.answer = draft.answer

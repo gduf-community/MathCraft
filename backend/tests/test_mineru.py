@@ -125,6 +125,12 @@ class _MineruServer:
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w") as result:
                 result.writestr(f"{self.archive_prefix}full.md", _result_markdown(index))
+                result.writestr(f"{self.archive_prefix}fake_content_list.json", json.dumps([
+                    {"type": "text", "text": f"Downloaded part {index:02d}", "text_level": 1,
+                     "page_idx": 0},
+                    {"type": "text", "text": "Fake newly parsed OCR content.", "page_idx": 0},
+                    {"type": "text", "text": "Unknown paragraph.", "page_idx": 0},
+                ]))
             return httpx.Response(200, content=archive.getvalue())
         pytest.fail(f"意外的假服务请求：{request.method} {request.url.host} {request.url.path}")
 
@@ -207,6 +213,10 @@ def test_extract_pdf_merges_cached_and_downloaded_parts_in_page_order(
     assert [pages for _, pages in mineru_server.uploads] == expected_uploaded_pages
     assert mineru_server.downloaded == list(reversed(range(4, total_parts)))
     assert mineru_server.poll_count == 1
+    pages = mineru.markdown_page_lookup(source, result_dir, page_count)
+    plan = mineru._plan_parts(page_count)
+    assert pages["# Downloaded part 04"] == plan[4][0] + 1
+    assert "Fake newly parsed OCR content." not in pages
     assert progress == [(done, total_parts) for done in range(4, total_parts + 1)]
     for index, content in enumerate(cached):
         assert (result_dir / f"part_{index:02d}" / "full.md").read_text("utf-8") == content
@@ -215,6 +225,16 @@ def test_extract_pdf_merges_cached_and_downloaded_parts_in_page_order(
     assert mineru.extract_pdf(_FAKE_TOKEN, source, result_dir) == (expected, result_dir)
     assert len(mineru_server.requests) == requests_before_retry
     _assert_batch_record(result_dir)
+
+    # A later part can have a valid manifest while the previously merged OCR is still active.
+    part_dir = result_dir / "part_04"
+    part_manifest = json.loads((part_dir / "full.manifest.json").read_bytes())
+    mineru._publish_markdown(
+        part_dir, _result_markdown(4) + "\n\nNew OCR output.",
+        part_manifest["identity"], structured_content=part_manifest["structured_content"],
+    )
+    assert mineru.read_cached_markdown(source, result_dir) == expected
+    assert mineru.markdown_page_lookup(source, result_dir, page_count) == {}
 
 
 def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
@@ -230,6 +250,10 @@ def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
     markdown, returned_dir = mineru.extract_pdf(_FAKE_TOKEN, source, result_dir)
 
     assert markdown == _result_markdown(0)
+    assert mineru.markdown_page_lookup(source, result_dir, 1) == {
+        "# Downloaded part 00": 1,
+        "Fake newly parsed OCR content.": 1,
+    }
     assert returned_dir == result_dir / "fake-result"
     assert (returned_dir / "full.md").read_text(encoding="utf-8") == markdown
     assert mineru_server.submitted == ["fake-scan.pdf"]
@@ -243,6 +267,29 @@ def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
         else:
             assert "Authorization" not in request.headers
     _assert_batch_record(result_dir)
+
+
+def test_historical_ocr_cache_reuses_markdown_without_unbound_page_numbers(
+    tmp_path: Path, mineru_server: _MineruServer,
+) -> None:
+    """旧缓存同目录的内容列表即使匹配正文，也无法证明页码属于该次识别。"""
+    source = tmp_path / "fake-scan.pdf"
+    source.write_bytes(_make_pdf(2))
+    result_dir = tmp_path / "ocr"
+    relative = Path("historical-result/full.md")
+    markdown = "# Exercises\n\nSolve the equation."
+    mineru._publish_markdown(result_dir, markdown, mineru._cache_identity(source, 2), relative)
+    sidecar = result_dir / relative.parent / "fake_content_list.json"
+    sidecar.write_text(
+        json.dumps([{"type": "text", "text": "Solve the equation.", "page_idx": 1}]),
+        encoding="utf-8",
+    )
+
+    assert mineru.extract_pdf(_FAKE_TOKEN, source, result_dir) == (
+        markdown, result_dir / relative.parent,
+    )
+    assert mineru.markdown_page_lookup(source, result_dir, 2) == {}
+    assert mineru_server.requests == []
 
 
 @pytest.mark.parametrize(("page_count", "cancel_during_wait"), [(1, False), (1, True), (16, False)])

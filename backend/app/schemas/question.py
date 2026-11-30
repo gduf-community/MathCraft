@@ -1,6 +1,7 @@
 """领域模型：与前端 frontend/src/types/index.ts 的 Question 结构严格对齐。"""
 import re
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -77,6 +78,60 @@ class ExistingQuestion(BaseModel):
     options: list[OptionItem] = Field(default_factory=list, max_length=8)
 
 
+QuestionClassification = Literal["original", "variant", "innovative"]
+OriginalShortageChoice = Literal["original_only", "fill_with_variants"]
+
+
+class QuestionProvenance(BaseModel):
+    """Location of the material used to form this question."""
+
+    source_role: Literal["original", "simplified"]
+    document_id: str
+    document_name: str = ""
+    source_version: str | None = None
+    chunk_ids: list[str]
+    page: int | None = None
+    section: str = ""
+    paragraph: int | None = None
+    question_number: str | None = None
+
+    @model_validator(mode="after")
+    def _require_original_location(self):
+        if self.source_role == "original" and (
+            self.page is None and not (self.section and self.paragraph is not None)
+        ):
+            raise ValueError("原文需要页码或章节与段落")
+        return self
+
+
+class OriginalPartialItem(BaseModel):
+    """Identifying details for a complete or incomplete source exercise."""
+
+    question_number: str | None = None
+    excerpt: str
+    provenance: QuestionProvenance | None = None
+    reason: str | None = None
+
+
+class OriginalAvailability(BaseModel):
+    """Usable originals and exclusions for a requested type and difficulty."""
+
+    type: QuestionType
+    difficulty: Difficulty
+    requested: int
+    available: int
+    reasons: dict[str, int]
+    items: list[OriginalPartialItem]
+
+
+class OriginalShortage(BaseModel):
+    """Original sourcing results requiring an explicit user choice."""
+
+    scope: str
+    groups: list[OriginalAvailability]
+    choices: tuple[OriginalShortageChoice, ...] = ("original_only", "fill_with_variants")
+
+
 class Question(BaseModel):
     id: str = ""
     type: QuestionType
@@ -99,6 +154,8 @@ class Question(BaseModel):
     difficultyReview: dict = {}
     starred: bool = False
     docName: str = ""
+    classification: QuestionClassification | None = None
+    provenance: QuestionProvenance | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -151,6 +208,9 @@ class GenerateParams(BaseModel):
     difficulty: Difficulty = Difficulty.mid
     # original=书中原题 variant_data=改数据 variant_context=改背景 new=全新题
     source_mode: str = "variant_data"
+    original_shortage_choice: OriginalShortageChoice | None = None
+    variants_only: bool = Field(default=False, exclude=True)
+    original_refill: bool = Field(default=False, exclude=True)
     # 知识点或章节范围，用于检索与命题约束
     scope: str = ""
     # 已有预览题和旧客户端明确排除的题干

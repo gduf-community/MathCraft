@@ -11,7 +11,9 @@ from app.db import SessionLocal
 from app.models import BankMember, ChatMessage, ChatSession, GenerationBatch, OpsRun, Paper, User
 from app.models import Question as SavedQuestion
 from app.schemas.api import GenerationReviewGroup
-from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType, TypeCount
+from app.schemas.question import (
+    Difficulty, GenerateParams, OptionItem, OriginalAvailability, Question, QuestionType, TypeCount,
+)
 from app.services import cache, generation, question_review
 from app.services.question_delivery import review_with_refill
 from app.services.rag import chat_flow, data_agent, question_gen, slots
@@ -281,14 +283,22 @@ def test_initial_original_shortage_keeps_need_confirm_classification(
         "source_mode": "original", "difficulty": "中",
     })
 
+    group = OriginalAvailability(
+        type=QuestionType.single, difficulty=Difficulty.mid, requested=2, available=0,
+        reasons={"原题选项缺失": 1}, items=[],
+    )
+
     def insufficient(*args, **kwargs):
-        raise question_gen.NeedConfirmError("选择题", 0, 2)
+        raise question_gen.NeedConfirmError.from_groups("导数", [group])
 
     monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200, response.text
     assert response.json()["questions"] == [] and response.json()["batch_id"] is None
-    assert not response.json()["done"] and "原题只有 0 道" in response.json()["reply"]
+    assert not response.json()["done"] and "可用 0/2 道" in response.json()["reply"]
+    history = client.get(f"/api/chat/sessions/{resources['session_id']}", headers=teacher)
+    assert history.status_code == 200, history.text
+    assert history.json()["original_shortage"] == response.json()["original_shortage"]
     with SessionLocal() as db:
         ledger = db.scalar(select(OpsRun))
         assert ledger.status == "failed" and ledger.error_code == "NEED_CONFIRM"

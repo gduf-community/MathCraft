@@ -192,6 +192,8 @@ def preview_payload(db: Session, paper: Paper, space: StudySpace | None) -> dict
                 "score": pq.score,
                 "difficulty": pq.difficulty,
                 "stem": pq.stem,
+                "classification": pq.classification,
+                "provenance": json.loads(pq.provenance_json) if pq.provenance_json else None,
                 "options": json.loads(pq.options_json) if pq.options_json else [],
                 "knowledge_point": pq.knowledge_point or "",
             }
@@ -223,6 +225,8 @@ def attempt_payload(
             "score": pq.score,
             "difficulty": pq.difficulty,
             "stem": pq.stem,
+            "classification": pq.classification,
+            "provenance": json.loads(pq.provenance_json) if pq.provenance_json else None,
             "options": json.loads(pq.options_json) if pq.options_json else [],
             "knowledge_point": pq.knowledge_point or "",
         }

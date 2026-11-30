@@ -54,8 +54,7 @@ async def lifespan(_app: FastAPI):
     # 确保 jieba 词典在服务启动时构建完成，避免首个请求卡顿
     tokenizer.tokenize("预热")
     # 收尾上次进程退出时中断的入库任务，避免文档永久停在「正在识别」
-    from app.db import SessionLocal
-    from app.models import Document
+    from app.services.documents import recover_interrupted_ingestions
     from app.services.rag_settings import recover_interrupted_rebuild
     from app.services.generation import recover_interrupted_generation
     from app.services.attempts import recover_interrupted_grading
@@ -71,23 +70,10 @@ async def lifespan(_app: FastAPI):
     except (OSError, ValueError):
         logger.warning("Could not finish chat attachment cleanup")
 
-    db = SessionLocal()
     try:
-        stuck = (
-            db.query(Document)
-            .filter(Document.status.in_(("uploaded", "parsing", "ocr", "chunking", "embedding")))
-            .all()
-        )
-        for doc in stuck:
-            doc.status = "failed"
-            doc.stage = "服务重启，任务已中断"
-            doc.error_message = "服务重启导致任务中断，请重新解析"
-        if stuck:
-            db.commit()
-    except Exception:
-        db.rollback()
-    finally:
-        db.close()
+        await run_in_threadpool(recover_interrupted_ingestions)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not recover interrupted ingestions type=%s", type(exc).__name__)
     phoenix_tracing.configure(settings)
     try:
         yield

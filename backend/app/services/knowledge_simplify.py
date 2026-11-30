@@ -22,9 +22,8 @@ logger = logging.getLogger("app.simplify")
 
 # 目录提取只读 OCR 文本开头（首片 15 页，含封面、前言与完整目录页）
 TOC_HEAD_CHARS = 24000
-# 单节正文截取上限（字符）；单章输入合计上限
+# 单节正文分段长度（字符）
 SECTION_SLICE_LIMIT = 20000
-CHAPTER_INPUT_LIMIT = 90000
 
 
 class SimplifyServiceError(RuntimeError):
@@ -209,17 +208,17 @@ def _parse_toc(toc_md: str, *, api_key: str | None = None) -> tuple[dict, dict]:
 
 
 _CHAPTER_PROMPT = (
-    "你是数学教材编辑。下面是《高等数学》教材「{chapter}」"
+    "你是数学教材编辑。下面是数学教材「{chapter}」"
     "经 OCR 识别的正文（可能含识别噪声），仅作为事实依据。\n"
     "请用自己的话分析、总结并概括，写成本章知识点讲解，严格遵守：\n"
-    "1. 禁止照抄原文段落；每个知识点用 2～6 句话概括核心思想，语言精炼，不写废话。\n"
-    "2. 每个知识点最多保留 2～4 个最核心公式。公式一律 LaTeX：行内用 $...$；"
+    "1. 按原书每章的每个小节整理。保留本节的定义、定理适用条件、关键结论和方法步骤；无对应内容时省略该项。\n"
+    "2. 保留准确表达定义、条件、结论和步骤所需的公式；说明变量含义与取值范围。公式一律 LaTeX：行内用 $...$；"
     "独立公式单独成段，即 $$ 独占一行、公式内容独占一行、$$ 独占一行。\n"
     "3. 排版契约：节标题用 ###，知识点标题用 ####，标题文字与所给目录一致；"
     "禁止输出一、二级标题；禁止使用 markdown 表格；正文与公式块之间空一行。\n"
     "4. 竖线只能出现在数学定界符内部（如绝对值 $|x|$）；"
     "不写书上的公式编号；不引用图片；不用 \\[ \\] \\( \\) 定界符。\n"
-    "5. 严格排除题目类内容：例题、习题、练习、测试、解答一律不写，只写定义、定理、方法与公式。\n"
+    "5. 严格排除题目类内容：例题、习题、练习、测试、解答一律不写，只写本节的知识内容。\n"
     "6. 若某知识点在正文中没有对应内容，标题下写（本节未检索到原文片段），不要凭记忆编造。\n\n"
     "目录结构：{toc_json}\n\n"
     "正文：\n{chapter_input}"
@@ -436,7 +435,7 @@ def _keyword_fallback(corpus: str, start: int, end: int,
 
 
 def _attach_section_slices(toc: dict, corpus: str) -> None:
-    """按节标题定位正文：每节内容 = 标题位置到下一个节/章标题之间（有截取上限）。"""
+    """按节标题定位正文：每节内容 = 标题位置到下一个节/章标题之间。"""
     chapters = toc.get("chapters") or []
     chapter_keys = [_heading_key(chapter["title"]) for chapter in chapters]
     section_keys = [
@@ -482,20 +481,7 @@ def _attach_section_slices(toc: dict, corpus: str) -> None:
             next_index = index_in_chapter + 1
             section_end = located[next_index][1].start if next_index < len(located) else end
             if _has_section_body(corpus, span, section_end, section_starts, chapter_starts):
-                sections[si]["_slice"] = [
-                    span.start, min(section_end, span.start + SECTION_SLICE_LIMIT),
-                ]
-
-    # 单章输入合计上限：超限时按节等比例截断
-    for chapter in chapters:
-        sections = chapter.get("sections") or []
-        sized = [(si, s["_slice"]) for si, s in enumerate(sections) if s.get("_slice")]
-        total = sum(b - a for _si, (a, b) in sized)
-        if total > CHAPTER_INPUT_LIMIT:
-            scale = CHAPTER_INPUT_LIMIT / total
-            for si, (a, b) in sized:
-                keep = max(2000, int((b - a) * scale))
-                sections[si]["_slice"] = [a, min(b, a + keep)]
+                sections[si]["_slice"] = [span.start, section_end]
 
 
 # ---------------- 按章概括 ----------------
@@ -507,19 +493,43 @@ BATCH_INPUT_LIMIT = 64000
 LLM_CONCURRENCY = 4
 
 
-def _plan_batches(chapter: dict) -> list[list[dict]]:
-    """把一章的节按输入长度与节数切成若干批，保证每节都被写到。"""
+def _section_parts(section: dict, corpus: str) -> list[dict]:
+    """把长小节按正文顺序拆开，优先在段落或换行处分段。"""
+    bounds = section.get("_slice")
+    if not bounds:
+        return [section]
+    start, end = bounds
+    parts = []
+    while end - start > SECTION_SLICE_LIMIT:
+        limit = start + SECTION_SLICE_LIMIT
+        search_start = limit - SECTION_SLICE_LIMIT // 4
+        boundary = corpus.rfind("\n\n", search_start, limit)
+        if boundary < 0:
+            boundary = corpus.rfind("\n", search_start, limit)
+        stop = boundary + 1 if boundary >= 0 else limit
+        parts.append({**section, "_slice": [start, stop]})
+        start = stop
+    parts.append({**section, "_slice": [start, end]})
+    return parts
+
+
+def _plan_batches(chapter: dict, corpus: str) -> list[list[dict]]:
+    """按输入长度与节数分批，同一小节的不同段落交给不同批次。"""
     batches: list[list[dict]] = []
     current: list[dict] = []
     used = 0
     for section in chapter.get("sections") or []:
-        sl = section.get("_slice")
-        length = (sl[1] - sl[0]) if sl else 800
-        if current and (len(current) >= SECTION_BATCH or used + length > BATCH_INPUT_LIMIT):
-            batches.append(current)
-            current, used = [], 0
-        current.append(section)
-        used += length
+        for part in _section_parts(section, corpus):
+            bounds = part.get("_slice")
+            length = bounds[1] - bounds[0] if bounds else 800
+            if current and (
+                len(current) >= SECTION_BATCH or used + length > BATCH_INPUT_LIMIT
+                or current[-1]["title"] == section["title"]
+            ):
+                batches.append(current)
+                current, used = [], 0
+            current.append(part)
+            used += length
     if current:
         batches.append(current)
     return batches
@@ -550,40 +560,30 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
     return sanitize_chapter(md), usage
 
 
-def _similar(a: str, b: str) -> bool:
-    """标题相似判定：容忍模型漏字或改写，公共前缀足够长即视为同一节。"""
-    if not a or not b:
-        return False
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
-            break
-        n += 1
-    return n >= 6
-
-
 def _assemble_chapter(chapter: dict, batch_mds: list[str]) -> str:
-    """拼接各批结果，统一节标题用词，并补齐模型漏掉的节。"""
-    parts = [re.sub(r"^(#{3,4}\s+)[*_\-·\s]+", r"\1", md, flags=re.M) for md in batch_mds]
-    seen = [m.group(1).strip() for md in parts for m in re.finditer(r"^###\s+(.+)$", md, flags=re.M)]
+    """按原书顺序组装小节，并忽略目录外的模型输出。"""
+    sections: dict[str, list[str]] = {}
+    for md in batch_mds:
+        headings = list(re.finditer(r"^###[ \t]+([^\n]+)", md, flags=re.M))
+        for index, heading in enumerate(headings):
+            stop = headings[index + 1].start() if index + 1 < len(headings) else len(md)
+            title = _norm_title(_clean_heading(heading.group(1)))
+            body = md[heading.end():stop].strip()
+            if title and body:
+                sections.setdefault(title, []).append(body)
+
+    output = []
     for section in chapter.get("sections") or []:
         title = _clean_heading(section.get("title") or "")
         if not title:
             continue
-        target = _norm_title(title)
-        hit = next((h for h in seen if _norm_title(h) == target), None)
-        if hit is None:
-            hit = next((h for h in seen if _similar(_norm_title(h), target)), None)
-        if hit is not None:
-            if hit != title:
-                # 正文标题改成目录用词，保证目录与正文逐字一致
-                pattern = r"^###\s+" + re.escape(hit) + r"\s*$"
-                parts = [re.sub(pattern, lambda _m: "### " + title, md, flags=re.M) for md in parts]
-                seen = [title if h == hit else h for h in seen]
-            continue
-        parts.append(f"### {title}\n\n（本节内容未能生成，请重新解析后查看）")
-        seen.append(title)
-    return "\n\n".join(p for p in parts if p.strip())
+        if not section.get("_slice"):
+            body = "（本节未检索到原文片段）"
+        else:
+            paragraphs = sections.get(_norm_title(title), [])
+            body = "\n\n".join(dict.fromkeys(paragraphs)) or "（本节内容未能生成，请重新解析后查看）"
+        output.append(f"### {title}\n\n{body}")
+    return "\n\n".join(output)
 
 
 def json_dumps_chapter(chapter: dict) -> str:
@@ -615,11 +615,11 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     tasks: list[tuple[int, int, dict, list[dict]]] = []
     chapter_totals = [0] * len(chapters)
     for ci, chapter in enumerate(chapters):
-        for bi, batch in enumerate(_plan_batches(chapter)):
+        for bi, batch in enumerate(_plan_batches(chapter, corpus)):
             tasks.append((ci, bi, chapter, batch))
             chapter_totals[ci] += 1
 
-    chapter_mds: dict[int, list[tuple[int, str]]] = {i: [] for i in range(len(chapters))}
+    batch_results: dict[int, dict[int, str]] = {i: {} for i in range(len(chapters))}
     chapter_done = [0] * len(chapters)
     done_chapters = 0
     with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
@@ -628,7 +628,7 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
         for fut in as_completed(futures):
             ci, bi = futures[fut]
             md, u = fut.result()
-            chapter_mds[ci].append((bi, md))
+            batch_results[ci][bi] = md
             usage = _add_usage(usage, u)
             chapter_done[ci] += 1
             if chapter_done[ci] == chapter_totals[ci]:
@@ -636,33 +636,32 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
                 if on_progress is not None:
                     on_progress(done_chapters, len(chapters))
 
-    # 模型偶发漏写的节：单独重试一次，仍失败才留占位说明
-    for ci, chapter in enumerate(chapters):
-        written = {_norm_title(m.group(1))
-                   for _bi, md in chapter_mds[ci]
-                   for m in re.finditer(r"^###\s+(.+)$", md, flags=re.M)}
-        for section in chapter.get("sections") or []:
-            title = (section.get("title") or "").strip()
-            if not title or _norm_title(title) in written:
+    for ci, bi, chapter, batch in tasks:
+        batch_md = batch_results[ci][bi]
+        written = {
+            _norm_title(match.group(1))
+            for match in re.finditer(r"^###[ \t]+(.+)$", batch_md, flags=re.M)
+        }
+        for section in batch:
+            title = section["title"]
+            if not section.get("_slice") or _norm_title(title) in written:
                 continue
             try:
                 md, u = _summarize_batch(chapter, [section], corpus, api_key=api_key)
-                chapter_mds[ci].append((10**6, md))
+                batch_results[ci][bi] += "\n\n" + md
                 usage = _add_usage(usage, u)
-                written.add(_norm_title(title))
-                logger.info("补写小节「%s」", title)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("补写小节「%s」失败：%s", title, exc)
+            except SimplifyServiceError:
+                logger.warning("补写小节失败，服务不可用")
 
     chapter_docs = []
     for ci, chapter in enumerate(chapters):
-        batch_mds = [md for _bi, md in sorted(chapter_mds[ci], key=lambda x: x[0])]
+        batch_mds = [md for _bi, md in sorted(batch_results[ci].items())]
         chapter_docs.append(f"## {chapter['title']}\n\n{_assemble_chapter(chapter, batch_mds)}")
 
     lines = [f"# 《{Path(source_name).stem}》知识点简化版", "",
-             "> 由 MinerU OCR 与 DeepSeek 自动分析概括生成。"
+             "> 根据 OCR 正文按原书章、节自动归纳。"
              "目录仅含一、二级标题，三级知识点作为正文小节，"
-             "内容为概括性讲解，保留核心公式，不含例题与习题。", "", "## 目录", ""]
+             "保留定义、适用条件、关键结论、方法步骤和必要公式。", "", "## 目录", ""]
     for c in chapters:
         title = (c.get("title") or "").strip().lstrip("*- ").strip()
         lines.append(f"- **{title}**")

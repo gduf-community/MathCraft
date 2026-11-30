@@ -1,6 +1,7 @@
 import { BookOpen, Check, ChevronUp, FileText, Search } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { useApp } from '../../../store/AppContext'
+import { DocumentSources } from '../../ui/DocumentSources'
 
 const MAX_SELECTION_LENGTH = 34
 
@@ -132,7 +133,10 @@ export function ChatSourcePicker({ disabled }: { disabled: boolean }) {
                       className="flex w-full items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-left text-[13px] text-ink-2 hover:border-primary/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-page/70 aria-pressed:border-primary/50 aria-pressed:bg-primary-weak"
                     >
                       <FileText size={14} aria-hidden="true" className="shrink-0 text-ink-3" />
-                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={doc.name}>{doc.name}</span>
+                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                        <span title={doc.name}>{doc.name}</span>
+                        <DocumentSources availability={doc.sourceAvailability} />
+                      </span>
                       {selected && <Check size={14} aria-hidden="true" className="shrink-0 text-primary" />}
                       {!ready && (
                         <span className={`shrink-0 text-xs ${failed ? 'text-red-600' : 'text-ink-2'}`}>

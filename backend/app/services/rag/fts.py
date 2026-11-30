@@ -3,6 +3,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
+from app.models.bank import RetrievalSource
 from app.services.rag.tokenizer import terms
 
 
@@ -40,14 +41,31 @@ def _match_expr(query: str) -> str | None:
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in ts)
 
 
+def source_visibility(source: RetrievalSource, version: str | None) -> str:
+    """SQL 谓词使用固定的 c/d 别名，版本参数由调用者绑定。"""
+    columns = {"original": "original", "simplified": "simplified"}
+    field = columns[source]
+    if version is not None:
+        return f"d.status != 'deleting' AND c.has_{field} = 1 AND c.source_version = :version"
+    return (
+        f"d.status != 'deleting' AND c.has_{field} = 1 AND ("
+        f"c.source_version = d.{field}_version OR ("
+        "c.source_version = 'legacy' AND d.status = 'ready' "
+        "AND d.original_version IS NULL AND d.simplified_version IS NULL))"
+    )
+
+
 def search(
     bank_id: str,
     query: str,
     top_k: int,
     document_id: str | None = None,
     db: Session | None = None,
+    *,
+    source: RetrievalSource = "simplified",
+    version: str | None = None,
 ) -> list[tuple[str, float]]:
-    """仅检索 ready 文档的现存切片，返回按相关性降序的 [(chunk_id, 正向得分)]。"""
+    """仅检索已发布的指定来源切片，返回按相关性降序的 [(chunk_id, 正向得分)]。"""
     match = _match_expr(query)
     if not match:
         return []
@@ -62,9 +80,11 @@ def search(
             "AND c.bank_id = document_chunks_fts.bank_id "
             "JOIN documents d ON d.id = c.document_id AND d.bank_id = c.bank_id "
             "WHERE document_chunks_fts MATCH :m AND document_chunks_fts.bank_id = :b "
-            "AND d.status = 'ready'"
+            "AND " + source_visibility(source, version)
         )
         params: dict = {"m": match, "b": bank_id}
+        if version is not None:
+            params["version"] = version
         if document_id:
             sql += " AND d.id = :d"
             params["d"] = document_id

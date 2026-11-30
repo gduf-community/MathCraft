@@ -7,6 +7,7 @@ import { TYPE_LABELS } from '../../../constants'
 import type { AssembleRecord, StudySpace } from '../../../types'
 import { groupOrderedQuestions } from '../../../lib/order'
 import { Latex } from '../../../lib/latex'
+import { QuestionSource } from '../../ui/QuestionSource'
 import { useApp } from '../../../store/AppContext'
 import { getStatistics } from '../../../api/backend'
 import type { ApiStatistics } from '../../../api/backend'
@@ -98,6 +99,7 @@ export default function ExplainView({ record, space }: Props) {
                 {TYPE_LABELS[q.type]}
               </span>
               <span className="text-xs text-ink-3">难度：{q.difficulty}</span>
+              <QuestionSource question={q} />
               <span className="ml-auto text-xs text-ink-3">分值 {q.score}</span>
             </div>
             <p className="mt-2 text-[16px] font-medium leading-7 text-ink">

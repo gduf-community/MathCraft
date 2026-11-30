@@ -4,6 +4,7 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Barrier, get_ident
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import pymupdf as fitz
 import pytest
 
 from app.config import settings
+from app.models import Document
 from app.services import knowledge_simplify, mineru
 from app.services.rag import llm, vectorstore
 from conftest import create_bank, upload_markdown
@@ -60,7 +62,7 @@ def simplify_probe(monkeypatch) -> _SimplifyProbe:
     monkeypatch.setattr(vectorstore, "add_chunks", lambda *args, **kwargs: None)
     monkeypatch.setattr(vectorstore, "delete_document_chunks", lambda *args, **kwargs: None)
 
-    def fake_extract(token, file_path, result_dir, on_progress=None):
+    def fake_extract(token, file_path, result_dir, on_progress=None, *, cancel_check=None):
         probe.ocr_documents.append(file_path.stem)
         result_dir.mkdir(parents=True, exist_ok=True)
         markdown = _ocr_markdown(file_path.stem)
@@ -204,9 +206,23 @@ def test_scanned_pdf_cached_ocr_reprocess_uses_current_editor(
     _save_deepseek_key(client, student, editor_key)
     bank_id, document_id = _upload_scan(client, teacher)
     url = f"/api/banks/{bank_id}/documents/{document_id}"
-    failed = client.get(url, headers=teacher).json()
-    assert failed["status"] == "failed", failed
-    assert failed["ocr_status"] == "done", failed
+    partial = client.get(url, headers=teacher).json()
+    assert partial["status"] == "ready", partial
+    assert partial["ocr_status"] == "done", partial
+    assert partial["original_status"] == "ready"
+    assert partial["simplified_status"] == "unavailable"
+    query = {"document_id": document_id, "query": document_id, "mode": "sparse"}
+    search_url = f"/api/banks/{bank_id}/search"
+    original_hits = client.post(search_url, headers=teacher, json={
+        **query, "source": "original",
+    }).json()["results"]
+    assert original_hits
+    assert all(hit["source_version"] == partial["original_version"] for hit in original_hits)
+    assert all(hit["paragraph"] for hit in original_hits)
+    assert all(hit["page"] is None for hit in original_hits)
+    assert client.post(search_url, headers=teacher, json={
+        **query, "source": "simplified",
+    }).json()["results"] == []
     assert simplify_probe.keys == [uploader_key]
     assert simplify_probe.ocr_documents == [document_id]
     cached_ocr = settings.ocr_path() / document_id / "full.md"
@@ -225,6 +241,22 @@ def test_scanned_pdf_cached_ocr_reprocess_uses_current_editor(
     assert simplify_probe.ocr_documents == [document_id], "已有 OCR 不应再次调用 MinerU"
     assert cached_ocr.read_text(encoding="utf-8") == cached_content
     _assert_simplified_ready(client, student, bank_id, document_id)
+    published = client.get(url, headers=teacher).json()
+    assert published["original_version"] != partial["original_version"]
+    assert published["simplified_status"] == "ready"
+    assert published["simplified_version"] != published["original_version"]
+    original_pdf = client.get(f"{url}/download?source=original", headers=student)
+    assert original_pdf.headers["content-type"] == "application/pdf"
+    assert original_pdf.content.startswith(b"%PDF")
+    from app.services.rag.retrieval import ordered_blocks
+
+    old = ordered_blocks(
+        bank_id, document_id, source="original", version=partial["original_version"],
+    )
+    assert any(row["chunk_id"] == original_hits[0]["chunk_id"] for row in old)
+    assert not ordered_blocks(
+        bank_id, document_id, source="simplified", version=partial["original_version"],
+    )
 
 
 def test_scanned_pdf_concurrent_users_keep_summary_keys_isolated(
@@ -256,6 +288,35 @@ def test_scanned_pdf_concurrent_users_keep_summary_keys_isolated(
         assert {call[0] for call in calls} == {expected_key}
         assert any(not call[2] for call in calls), "需覆盖目录提取"
         assert len({call[3] for call in calls if call[2]}) >= 2, "需覆盖多个概括线程"
+
+
+
+def test_legacy_scan_reprocess_without_pdf_preserves_simplified(
+    client, teacher, db, simplify_probe,
+):
+    """旧扫描简化稿的原 PDF 丢失后，原文搜索和下载应继续显示缺失。"""
+    _save_deepseek_key(client, teacher, "fake-legacy-scan-key")
+    bank_id, document_id = _upload_scan(client, teacher)
+    document = db.get(Document, document_id)
+    assert document.simplified_version
+    version = document.simplified_version
+    document.original_version = None
+    db.commit()
+    (settings.upload_path() / bank_id / f"{document_id}.pdf").unlink()
+    url = f"/api/banks/{bank_id}/documents/{document_id}"
+    assert client.post(f"{url}/reprocess", headers=teacher).status_code == 202
+
+    updated = client.get(url, headers=teacher).json()
+    assert updated["original_status"] == "unavailable"
+    assert "原始 PDF" in updated["original_error"]
+    assert updated["simplified_version"] == version
+    assert updated["simplified_status"] == "ready"
+    assert client.get(f"{url}/download?source=original", headers=teacher).status_code == 404
+    assert client.get(f"{url}/download?source=simplified", headers=teacher).status_code == 200
+    query = {"source": "original", "query": document_id, "mode": "sparse"}
+    results = client.post(f"/api/banks/{bank_id}/search", headers=teacher, json=query)
+    assert results.status_code == 200
+    assert results.json()["results"] == []
 
 
 def test_simplify_missing_section_retry_keeps_personal_key(simplify_probe):
@@ -456,6 +517,7 @@ def test_search_sparse_and_dense(client, teacher):
     )
     assert sparse.status_code == 200
     assert sparse.json()["results"], "FTS5 中文稀疏检索应命中"
+    assert all(hit["paragraph"] > 0 for hit in sparse.json()["results"])
 
     dense = client.post(
         f"/api/banks/{bank['id']}/search",
@@ -484,7 +546,6 @@ def test_search_hybrid_rerank(client, teacher):
 
 def test_scanned_pdf_detection():
     import tempfile
-    from pathlib import Path
 
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
         f.write(_make_pdf(False))
@@ -503,7 +564,7 @@ def test_scanned_pdf_uses_mineru(client, teacher, monkeypatch):
     """扫描件走 MinerU OCR：打桩 extract_pdf，验证状态机走 ocr 并最终 ready。"""
     bank = create_bank(client, teacher)
 
-    def fake_extract(token, file_path, result_dir, on_progress=None):
+    def fake_extract(token, file_path, result_dir, on_progress=None, *, cancel_check=None):
         result_dir.mkdir(parents=True, exist_ok=True)
         md = result_dir / "full.md"
         with fitz.open(file_path) as pdf:

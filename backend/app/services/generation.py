@@ -364,6 +364,9 @@ def persist_batch(
                 analysis=q.analysis,
                 knowledge_point=q.knowledgePoint or None,
                 source_mode=params.source_mode,
+                classification=q.classification,
+                provenance_json=q.provenance.model_dump_json() if q.provenance else None,
+                retrieval_chunk_ids=",".join(q.provenance.chunk_ids) if q.provenance else None,
                 created_by=user_id,
             )
         )
@@ -397,6 +400,8 @@ def question_to_api(
         "difficulty": row.difficulty,
         "difficulty_score": round(float(row.difficulty_score or 0), 2),
         "difficulty_review": json.loads(row.review_json) if row.review_json else None,
+        "classification": row.classification,
+        "provenance": json.loads(row.provenance_json) if row.provenance_json else None,
         "stem": row.stem,
         "options": json.loads(row.options_json) if row.options_json else [],
         "answer": row.answer,
@@ -429,6 +434,7 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
         ],
         difficulty=Difficulty(body.difficulty),
         source_mode=body.source_mode,
+        original_shortage_choice=body.original_shortage_choice,
         scope=body.scope,
         existing_stems=body.existing_stems,
         existing_questions=body.existing_questions,
@@ -619,7 +625,7 @@ def run_generation_task(
             changed = _fail_task(task_id, run_id, {
                 "kind": "need_confirm",
                 "message": f"{label}原题仅 {exc.available} 道，不足 {exc.requested} 道",
-                "available": exc.available, "requested": exc.requested,
+                **exc.details(),
             }, user_id=user_id)
             if changed:
                 _observe_run(run, code=RunErrorCode.NEED_CONFIRM)

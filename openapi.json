@@ -3414,7 +3414,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentResponse"
+                }
               }
             }
           },
@@ -3570,7 +3572,7 @@
           "documents"
         ],
         "summary": "Download Document",
-        "description": "下载当前 storage_path 指向的产物；inline=1 供浏览器直接查看。",
+        "description": "下载当前文件或指定来源；inline=1 供浏览器直接查看。",
         "operationId": "download_document_api_banks__bank_id__documents__document_id__download_get",
         "parameters": [
           {
@@ -3602,6 +3604,26 @@
             }
           },
           {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "simplified",
+                    "original"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
             "name": "Authorization",
             "in": "header",
             "required": false,
@@ -3620,7 +3642,7 @@
         ],
         "responses": {
           "200": {
-            "description": "当前 storage_path 指向的文件；inline 参数决定内联展示或附件下载",
+            "description": "当前文件或指定来源的文件，inline 决定内联展示或附件下载",
             "headers": {
               "Content-Disposition": {
                 "description": "inline 或 attachment，附带 filename 或 filename* 文件名",
@@ -3721,7 +3743,7 @@
           "documents"
         ],
         "summary": "Search Bank",
-        "description": "仅检索 ready 文档；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。",
+        "description": "仅检索指定来源的已发布切片；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。",
         "operationId": "search_bank_api_banks__bank_id__search_post",
         "parameters": [
           {
@@ -8601,6 +8623,32 @@
       },
       "AttemptQuestionRead": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "paper_question_id": {
             "type": "string",
             "title": "Paper Question Id"
@@ -8671,8 +8719,7 @@
           "options",
           "knowledge_point"
         ],
-        "title": "AttemptQuestionRead",
-        "description": "本次作答的题目；答案和解析仅在已交卷且允许复盘时出现。"
+        "title": "AttemptQuestionRead"
       },
       "AttemptRead": {
         "properties": {
@@ -9325,6 +9372,16 @@
             "type": "object",
             "title": "Slot State"
           },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -9672,6 +9729,32 @@
       },
       "ChatSavedQuestion": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -9796,8 +9879,7 @@
           "batch_id",
           "created_at"
         ],
-        "title": "ChatSavedQuestion",
-        "description": "题库中当前保存的对话题目。"
+        "title": "ChatSavedQuestion"
       },
       "ChatSessionCreateBody": {
         "properties": {
@@ -9893,6 +9975,16 @@
               }
             ],
             "title": "Pending Mode Switch"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -10131,6 +10223,68 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "original_status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable"
+            ],
+            "title": "Original Status",
+            "default": "unavailable"
+          },
+          "simplified_status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable"
+            ],
+            "title": "Simplified Status",
+            "default": "unavailable"
+          },
+          "original_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Version"
+          },
+          "simplified_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simplified Version"
+          },
+          "original_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Error"
+          },
+          "simplified_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simplified Error"
           }
         },
         "type": "object",
@@ -10762,6 +10916,21 @@
             "title": "Source Mode",
             "default": "variant_data"
           },
+          "original_shortage_choice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original_only",
+                  "fill_with_variants"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Shortage Choice"
+          },
           "existing_stems": {
             "items": {
               "type": "string"
@@ -10866,6 +11035,16 @@
           "requested": {
             "type": "integer",
             "title": "Requested"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -11670,6 +11849,132 @@
         ],
         "title": "OptionItem"
       },
+      "OriginalAvailability": {
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "difficulty": {
+            "$ref": "#/components/schemas/Difficulty"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "available": {
+            "type": "integer",
+            "title": "Available"
+          },
+          "reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Reasons"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OriginalPartialItem"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "difficulty",
+          "requested",
+          "available",
+          "reasons",
+          "items"
+        ],
+        "title": "OriginalAvailability",
+        "description": "Usable originals and exclusions for a requested type and difficulty."
+      },
+      "OriginalPartialItem": {
+        "properties": {
+          "question_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Number"
+          },
+          "excerpt": {
+            "type": "string",
+            "title": "Excerpt"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "excerpt"
+        ],
+        "title": "OriginalPartialItem",
+        "description": "Identifying details for a complete or incomplete source exercise."
+      },
+      "OriginalShortage": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/OriginalAvailability"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "choices": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "original_only",
+                "fill_with_variants"
+              ]
+            },
+            "type": "array",
+            "title": "Choices",
+            "default": [
+              "original_only",
+              "fill_with_variants"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "groups"
+        ],
+        "title": "OriginalShortage",
+        "description": "Original sourcing results requiring an explicit user choice."
+      },
       "PaperBatchDeleteBody": {
         "properties": {
           "paper_ids": {
@@ -11911,6 +12216,32 @@
       },
       "PaperQuestionRead": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -11998,8 +12329,7 @@
           "options",
           "knowledge_point"
         ],
-        "title": "PaperQuestionRead",
-        "description": "试卷题目快照；答案和解析仅在调用方获准时出现。"
+        "title": "PaperQuestionRead"
       },
       "PaperQuestionRemoveBody": {
         "properties": {
@@ -12513,6 +12843,32 @@
             "type": "string",
             "title": "Docname",
             "default": ""
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -12521,6 +12877,91 @@
           "stem"
         ],
         "title": "Question"
+      },
+      "QuestionProvenance": {
+        "properties": {
+          "source_role": {
+            "type": "string",
+            "enum": [
+              "original",
+              "simplified"
+            ],
+            "title": "Source Role"
+          },
+          "document_id": {
+            "type": "string",
+            "title": "Document Id"
+          },
+          "document_name": {
+            "type": "string",
+            "title": "Document Name",
+            "default": ""
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          },
+          "chunk_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Chunk Ids"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "section": {
+            "type": "string",
+            "title": "Section",
+            "default": ""
+          },
+          "paragraph": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph"
+          },
+          "question_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_role",
+          "document_id",
+          "chunk_ids"
+        ],
+        "title": "QuestionProvenance",
+        "description": "Location of the material used to form this question."
       },
       "QuestionType": {
         "type": "string",
@@ -12880,6 +13321,15 @@
               }
             ],
             "title": "Document Id"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "simplified",
+              "original"
+            ],
+            "title": "Source",
+            "default": "simplified"
           },
           "mode": {
             "type": "string",

@@ -45,10 +45,16 @@ const previewCompiled = ts.transpileModule(previewSource, { compilerOptions: {
   module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020,
 } }).outputText
 const previewModuleUrl = 'data:text/javascript;base64,' + Buffer.from(previewCompiled).toString('base64')
+const documentSources = await readFile(new URL('./src/api/documentSourceAvailability.ts', import.meta.url), 'utf8')
+const documentSourcesCompiled = ts.transpileModule(documentSources, { compilerOptions: {
+  module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020,
+} }).outputText
+const documentSourcesUrl = 'data:text/javascript;base64,' + Buffer.from(documentSourcesCompiled).toString('base64')
 const backendSource = (await readFile(new URL('./src/api/backend.ts', import.meta.url), 'utf8'))
   .replace("import { apiUrl } from './urls'", 'const apiUrl = path => path')
   .replaceAll("from './session'", `from '${sessionModuleUrl}'`)
   .replaceAll("from './documentPreview'", `from '${previewModuleUrl}'`)
+  .replaceAll("from './documentSourceAvailability'", `from '${documentSourcesUrl}'`)
 const backendCompiled = ts.transpileModule(backendSource, { compilerOptions: {
   module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020,
 } }).outputText

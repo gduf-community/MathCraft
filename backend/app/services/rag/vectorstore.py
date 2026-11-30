@@ -129,6 +129,9 @@ def add_chunks(
                     "chunk_index": c.meta.get("chunk_index", i),
                     "chunk_type": c.meta.get("chunk_type", "general"),
                     "section": c.meta.get("section", ""),
+                    "source_version": c.meta.get("source_version", "legacy"),
+                    "has_original": c.meta.get("has_original", True),
+                    "has_simplified": c.meta.get("has_simplified", True),
                 }
                 for i, c in enumerate(chunks)
             ],
@@ -167,6 +170,15 @@ def search(
                 }
             )
         return hits
+
+
+
+def delete_chunks(bank_id: str, chunk_ids: list[str]) -> None:
+    """撤销未发布的向量写入，保留文档中其他版本。"""
+    col = get_collection(bank_id, create=False)
+    if col is not None and chunk_ids:
+        with _operation("delete"):
+            col.delete(ids=chunk_ids)
 
 
 def delete_document_chunks(bank_id: str, doc_id: str) -> None:

@@ -437,7 +437,7 @@ def test_solver_transport_failure_rejects_even_with_existing_answer(db, monkeypa
 def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     db, monkeypatch, source_mode, qtype,
 ):
-    """真实流式解析和命题后处理必须阻断快速模型答案冒充已有有效题。"""
+    """命题模型答案和材料答案都必须经过独立解题与审核。"""
     payload = {
         "type": qtype.value, "stem": "命题边界回归：求函数在给定点处的导数。",
         "answer": "A", "analysis": "",
@@ -450,8 +450,8 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
         stream_calls.append(1)
         yield json.dumps({"questions": [payload]}, ensure_ascii=False)
 
-    def solve(*args, **kwargs):
-        solve_calls.append(1)
+    def solve(messages, **kwargs):
+        solve_calls.append(messages[0]["content"])
         return {}
 
     monkeypatch.setattr(question_gen.llm, "chat_stream", stream)
@@ -460,21 +460,40 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     tc = TypeCount(type=qtype, count=1)
     params = GenerateParams(kb_id="fake-bank", doc_id="fake-doc", types=[tc],
                             source_mode=source_mode)
-    source = f"1. {payload['stem']}\nA. 快速模型选项一\nB. 快速模型选项二"
-    generated = question_gen._gen_batch(
-        tc, params, "fake.pdf", None, 1, [], False, None,
-        [{"text": source, "source_boundary": True}], "",
-    )
-    result, stats = real_review(db, "fake-user", generated, params, "fake.pdf", None)
-    assert result == []
-    assert stats.solved == 0
-    assert stream_calls == [1] and solve_calls == [1, 1]
+    source_options = [OptionItem(label="B", text="原文选项二"),
+                      OptionItem(label="A", text="原文选项一")]
+    if source_mode == "original":
+        source = f"# {question_gen.TYPE_LABELS[qtype]}\n1. {payload['stem']}"
+        if qtype in (QuestionType.single, QuestionType.multiple):
+            source += "\n" + "\n".join(f"{option.label}. {option.text}" for option in source_options)
+        source += "\n答案：材料原有答案"
+        blocks = [{
+            "text": source, "source": "original", "page": 2, "document_id": params.doc_id,
+            "chunk_id": "fake-chunk", "chunk_index": 0, "source_version": "fake-version",
+        }]
+        monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **k: blocks)
+        generated = question_gen.generate_questions(params, "fake.pdf")
+        assert generated[0].classification == "original"
+    else:
+        generated = question_gen._gen_batch(
+            tc, params, "fake.pdf", None, 1, [], False, None,
+            [{"text": "参考材料"}], "",
+        )
     assert generated[0].answer == generated[0].analysis == ""
     expected = []
     if qtype == QuestionType.judge:
         expected = [OptionItem(label="A", text="正确"), OptionItem(label="B", text="错误")]
     elif source_mode == "original" and qtype in (QuestionType.single, QuestionType.multiple):
-        expected = [OptionItem.model_validate(option) for option in payload["options"]]
+        expected = source_options
+    assert generated[0].options == expected
+    result, stats = real_review(db, "fake-user", generated, params, "fake.pdf", None)
+    assert result == []
+    assert stats.solved == 0
+    assert stats.rejections == {(qtype, params.difficulty): {"无法验证": 1}}
+    assert stream_calls == ([] if source_mode == "original" else [1])
+    assert len(solve_calls) == 2
+    assert all(prompt.startswith(question_review.SOLVE_ANSWER_SYSTEM) for prompt in solve_calls)
+    assert generated[0].answer == generated[0].analysis == ""
     assert generated[0].options == expected
 
 

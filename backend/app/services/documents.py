@@ -6,12 +6,15 @@
 import hashlib
 import logging
 import math
+import re
 import time
+from collections import Counter
 from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks
 from redis.exceptions import RedisError
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app import local_secrets
@@ -19,17 +22,20 @@ from app.config import BASE_DIR, settings
 from app.db import SessionLocal
 from app.deps import refresh_bank_access, require_bank_admin
 from app.errors import AppError
-from app.models import Document, DocumentChunk, User
+from app.models import Bank, Document, DocumentChunk, User
+from app.models.bank import RetrievalSource
 from app.models.base import new_id
-from app.services import cache, mineru
-from app.services import knowledge_simplify
-from app.services.rag_settings import assert_mutations_allowed
-from app.services.rag_runtime import current_snapshot, with_snapshot
+from app.services import cache, knowledge_simplify, mineru
 from app.services.notifications import notify_bank_ingest_done
-from app.services.parsing.base import ParsedBlock, get_parser
+from app.services.parsing.base import get_parser
+from app.services.parsing.markdown import HEADING
 from app.services.rag import embeddings, fts, vectorstore
-from app.services.rag.chunking import chunk_blocks
+from app.services.rag.chunking import (
+    ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO, Chunk, chunk_blocks,
+)
 from app.services.rag.tokenizer import tokenize
+from app.services.rag_runtime import current_snapshot, with_snapshot
+from app.services.rag_settings import assert_mutations_allowed
 
 logger = logging.getLogger("app.documents")
 
@@ -62,14 +68,30 @@ def estimate_eta_minutes(filename: str, content: bytes) -> int:
 
 
 SIMPLIFIED_SUFFIX = "_知识点简化版"
+SIMPLIFIED_MANIFEST_VERSION = 3
+_PARSE_ERROR = "文档处理失败，请检查文件格式与内容后重新解析；仍失败请联系管理员"
+_SIMPLIFY_ERROR = "简化知识点文档生成失败，请检查文档结构或模型服务后重新解析"
 
 
-def original_upload_path(doc: Document) -> dict | None:
-    """被简化改写为 MD 的扫描件，其原始 PDF 固定存放在 uploads/{bank}/{doc_id}.pdf。"""
-    if doc.format != "MD" or not doc.name.endswith(f"{SIMPLIFIED_SUFFIX}.md"):
+def is_scanned_artifact(doc: Document) -> bool:
+    """识别扫描件生成的 Markdown，兼容只保留旧产物路径的文档。"""
+    if doc.format != "MD":
+        return False
+    filename = Path(doc.storage_path).name
+    return (
+        doc.is_scanned
+        or doc.text_source == "ocr"
+        or filename == f"{doc.id}_simplified.md"
+        or filename.startswith(f"{doc.id}_src_")
+    )
+
+
+def original_upload_path(doc: Document) -> dict[str, str] | None:
+    """定位扫描件在上传目录中的原始 PDF。"""
+    if not is_scanned_artifact(doc):
         return None
     p = settings.upload_path() / doc.bank_id / f"{doc.id}.pdf"
-    if not p.exists():
+    if not p.is_file():
         return None
     try:
         rel = p.relative_to(BASE_DIR).as_posix()
@@ -156,8 +178,38 @@ def _mutation_actor(db: Session, user_id: str, actor: User | None) -> tuple[str,
     return user.id, user.auth_version
 
 
+_ACTIVE_INGESTION = ("parsing", "ocr", "chunking", "embedding")
+
+
+class _IngestionStopped(Exception):
+    """文档已移除或已离开当前入库流程。"""
+
+
+def _active_ingestion(document_id: str):
+    return (
+        Document.id == document_id,
+        Document.status.in_(_ACTIVE_INGESTION),
+        select(Bank.id).where(Bank.id == Document.bank_id, Bank.status == "active").exists(),
+    )
+
+
+def _require_ingestion(db: Session, document_id: str, *, lock: bool = False) -> None:
+    """提交事务前锁定文档，长时间 I/O 前仅读取持久化状态。"""
+    criteria = _active_ingestion(document_id)
+    statement = (
+        update(Document).where(*criteria).values(updated_at=Document.updated_at)
+        .returning(Document.id).execution_options(synchronize_session=False)
+        if lock else select(Document.id).where(*criteria)
+    )
+    with db.no_autoflush:
+        if db.execute(statement).scalar_one_or_none() is None:
+            raise _IngestionStopped
+
+
 def _set_stage(db: Session, doc: Document, status: str, stage: str, progress: int, **fields) -> None:
     """SQL 是状态真相；进度缓存不可用时仍允许调度和处理继续。"""
+    if status != "uploaded":  # 重新排队已由资料变更门禁持有写锁。
+        _require_ingestion(db, doc.id, lock=True)
     doc.status = status
     doc.stage = stage
     doc.progress = max(0, min(100, progress))
@@ -178,7 +230,10 @@ def _fail(db: Session, doc: Document, message: str, ocr_error: str | None = None
     if doc.ocr_status == "running":
         doc.ocr_status = "failed"
         doc.ocr_error = ocr_error or message
-    _set_stage(db, doc, "failed", f"失败：{message}", 100, error_message=message)
+    has_published = bool(doc.original_version or doc.simplified_version)
+    status = "ready" if has_published else "failed"
+    stage = ("更新失败，保留已发布内容：" if has_published else "失败：") + message
+    _set_stage(db, doc, status, stage, 100, error_message=message)
     try:
         notify_bank_ingest_done(db, doc, ok=False, message=message)
     except Exception:
@@ -224,17 +279,9 @@ def _ocr_failure(exc: Exception) -> tuple[str, str]:
     return "OCR_FAILED", "OCR 解析失败，请检查 MinerU Token、文件格式、大小与页数限制后重新解析"
 
 
-def _purge_chunks(db: Session, doc: Document) -> None:
-    """重新解析前清空旧 chunk、FTS 行与向量。"""
-    # 外部存储失败时保留 SQL/FTS，避免尚未进入解析就丢失旧切片。
-    vectorstore.delete_document_chunks(doc.bank_id, doc.id)
-    db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete()
-    fts.delete_document(db, doc.id)
-    db.commit()
-
 
 def requeue_document(db: Session, doc: Document, *, actor: User | None = None) -> None:
-    """门禁内刷新权限和文档状态，再重置上轮处理状态及队列进度。"""
+    """重新授权并排队，已发布的来源继续可读。"""
     bank_id, doc_id = doc.bank_id, doc.id
     expected_actor = _mutation_actor(db, actor.id if actor is not None else doc.uploader_id, actor)
     assert_mutations_allowed(db)
@@ -242,246 +289,353 @@ def requeue_document(db: Session, doc: Document, *, actor: User | None = None) -
     current = db.get(Document, doc_id, populate_existing=True)
     if current is None or current.bank_id != bank_id:
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
-    doc = current
-    if doc.status not in ("failed", "ready"):
+    if current.status not in ("failed", "ready"):
         raise AppError("BAD_STATE", "仅失败或已完成的文档可重新解析", 400)
-    original = original_upload_path(doc)
-    if original is not None:
-        doc.format = "PDF"
-        doc.storage_path = original["rel"]
-        doc.name = original["name"]
-        original_path = Path(original["rel"])
-        if not original_path.is_absolute():
-            original_path = BASE_DIR / original_path
-        doc.size_bytes = original_path.stat().st_size
     _set_stage(
-        db, doc, "uploaded", "已重新排队，等待解析", 0,
-        error_message=None, chunk_count=0, ocr_status=None, ocr_error=None,
-        ocr_task_id=None, ocr_result_path=None, text_source=None,
-        page_count=None, is_scanned=False,
+        db, current, "uploaded", "已重新排队，等待解析", 0,
+        error_message=None, ocr_status=None, ocr_error=None, ocr_task_id=None,
     )
+
+
+def _ocr_markdown(
+    db: Session, doc: Document, file_path: Path, page_count: int, mineru_token: str | None,
+) -> tuple[str, Path]:
+    result_dir = settings.ocr_path() / doc.id
+    markdown = mineru.read_cached_markdown(file_path, result_dir)
+    if markdown is None:
+        _set_stage(db, doc, "ocr", f"MinerU 正在识别（共 {page_count} 页）", 20,
+                   ocr_status="running")
+        token = mineru_token or local_secrets.MINERU_DEFAULT_TOKEN
+        if not token:
+            raise AppError("OCR_TOKEN_MISSING", "未配置 MinerU Token，无法解析扫描版 PDF", 422)
+
+        def progress(done: int, total: int) -> None:
+            pct = 20 + int(25 * done / max(1, total))
+            _set_stage(db, doc, "ocr", f"MinerU 正在识别（{done}/{total} 片）", pct)
+
+        document_id = doc.id
+        markdown, _ = mineru.extract_pdf(
+            token, file_path, result_dir, progress,
+            cancel_check=lambda: _require_ingestion(db, document_id),
+        )
+    _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
+               text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
+    return markdown, result_dir
+
+
+def _ordered_markdown_chunks(
+    markdown: str, pages: dict[str, int] | None = None,
+) -> list[Chunk]:
+    """按 Markdown 正文顺序保存段落和标题，只有明确对应的段落补充页码。"""
+    chunks: list[Chunk] = []
+    headings: list[tuple[int, str]] = []
+    paragraph = 0
+    chunk_type = "general"
+    blocks = re.split(r"\n[ \t]*\n", markdown.strip())
+    occurrences = Counter(" ".join(block.split()) for block in blocks)
+    for block in blocks:
+        if not block.strip():
+            continue
+        lines = block.strip().splitlines()
+        if heading := HEADING.match(lines[0]):
+            level, title = len(heading[1]), heading[2].strip()
+            headings = [(depth, text) for depth, text in headings if depth < level]
+            headings.append((level, title))
+            chunk_type = "general"
+        if ANSWER_START.match(lines[0]):
+            chunk_type = "answer"
+        elif SECTION_NO.match(lines[0]) or SOURCE_QUESTION_NO.match(lines[0]):
+            chunk_type = "question"
+        paragraph += 1
+        key = " ".join(block.split())
+        page = pages.get(key) if pages and occurrences[key] == 1 else None
+        meta = {
+            "section": " > ".join(title for _, title in headings),
+            "paragraph": paragraph,
+            "page": page,
+            "chunk_type": chunk_type,
+        }
+        chunks.append(Chunk(block.strip(), meta))
+    return chunks
+
+
+def _publish_source(
+    db: Session, doc: Document, chunks: list[Chunk], source: RetrievalSource,
+    *, shared: bool = False, artifact: str | None = None,
+) -> None:
+    if not chunks:
+        raise ValueError("index source has no chunks")
+    version = new_id("src")
+    rows = [
+        DocumentChunk(
+            id=new_id("chunk"), bank_id=doc.bank_id, document_id=doc.id,
+            chunk_index=index, source_version=version,
+            has_original=shared or source == "original",
+            has_simplified=shared or source == "simplified",
+            section=chunk.meta.get("section", ""),
+            page=chunk.meta.get("page"), paragraph=chunk.meta.get("paragraph"),
+            chunk_type=chunk.meta.get("chunk_type", "general"),
+            text=chunk.text, tokens=tokenize(chunk.text), char_count=len(chunk.text),
+        )
+        for index, chunk in enumerate(chunks)
+    ]
+
+    if source == "simplified" or shared:
+        display_name = doc.name
+    else:
+        original = original_upload_path(doc)
+        display_name = original["name"] if original else doc.name
+
+    model = current_snapshot().config.embedding_model
+    _set_stage(db, doc, "embedding", f"正在向量化（{model}，共 {len(chunks)} 块）",
+               80 if source == "simplified" else 60)
+    chunk_ids = [row.id for row in rows]
+    for row, chunk in zip(rows, chunks, strict=True):
+        chunk.meta.update(source_version=version, has_original=row.has_original,
+                          has_simplified=row.has_simplified)
+    bank_id, document_id = doc.bank_id, doc.id
+    artifact_path: Path | None = None
+    vector_write_started = False
+    try:
+        vectors = embeddings.embed_texts([chunk.text for chunk in chunks])
+        if len(vectors) != len(chunks) or any(not vector for vector in vectors):
+            raise ValueError("embedding count or dimensions invalid")
+        _require_ingestion(db, document_id)
+        vector_write_started = True
+        vectorstore.add_chunks(bank_id, document_id, display_name, chunks, vectors,
+                               chunk_ids=chunk_ids)
+        _require_ingestion(db, document_id, lock=True)
+        if artifact is not None:
+            path = settings.upload_path() / doc.bank_id / f"{doc.id}_{version}.md"
+            artifact_path = path
+            mineru._atomic_write(path, artifact.encode("utf-8"))
+            try:
+                doc.storage_path = path.relative_to(BASE_DIR).as_posix()
+            except ValueError:
+                doc.storage_path = path.as_posix()
+            base_name = Path(doc.name).stem.removesuffix(SIMPLIFIED_SUFFIX)
+            doc.name = f"{base_name}{SIMPLIFIED_SUFFIX}.md"
+            doc.format = "MD"
+            doc.size_bytes = path.stat().st_size
+
+        db.add_all(rows)
+        fts.insert_rows(db, [{
+            "chunk_id": row.id, "bank_id": row.bank_id, "document_id": row.document_id,
+            "tokens": row.tokens,
+        } for row in rows])
+        if shared or source == "original":
+            doc.original_version = version
+            doc.original_error = None
+        if shared or source == "simplified":
+            doc.simplified_version = version
+            doc.simplified_error = None
+        db.flush()
+        doc.chunk_count = db.query(func.count(DocumentChunk.id)).filter(
+            DocumentChunk.document_id == doc.id,
+            DocumentChunk.source_version.in_(
+                tuple(v for v in (doc.original_version, doc.simplified_version) if v),
+            ),
+        ).scalar() or 0
+        db.commit()
+    except Exception:
+        db.rollback()
+        if artifact_path is not None:
+            try:
+                artifact_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove unpublished artifact for document=%s", document_id)
+        if vector_write_started:
+            try:
+                vectorstore.delete_chunks(bank_id, chunk_ids)
+            except vectorstore.VectorStoreError:
+                logger.warning("Failed to remove unpublished vectors for document=%s", document_id)
+        raise
+
+
+def _publish_scanned_sources(
+    db: Session, doc: Document, markdown: str, pages: dict[str, int], deepseek_api_key: str | None,
+) -> None:
+    try:
+        _publish_source(db, doc, _ordered_markdown_chunks(markdown, pages), "original")
+    except _IngestionStopped:
+        raise
+    except Exception as exc:
+        _require_ingestion(db, doc.id, lock=True)
+        logger.warning("Original ingestion failed document=%s type=%s", doc.id, type(exc).__name__)
+        doc.original_error = _source_failure_message(exc, _PARSE_ERROR)
+        db.commit()
+
+    try:
+        simplified_path = settings.upload_path() / doc.bank_id / f"{doc.id}_simplified.md"
+        manifest_name = simplified_path.with_suffix(".manifest.json").name
+        identity: dict[str, object] = {
+            "version": SIMPLIFIED_MANIFEST_VERSION, "kind": "knowledge_simplified",
+            "ocr_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+        }
+        cached = mineru._read_cached_markdown(
+            simplified_path.parent, identity, manifest_name=manifest_name,
+        )
+        if cached is None:
+            def progress(done: int, total: int) -> None:
+                _set_stage(db, doc, "chunking", f"正在概括知识点（{done}/{total} 章）",
+                           65 + int(10 * done / max(1, total)))
+
+            original_file = original_upload_path(doc)
+            name = original_file["name"] if original_file else doc.name
+            simplified, _ = knowledge_simplify.build_simplified_markdown(
+                markdown, name, progress, api_key=deepseek_api_key,
+            )
+            if not simplified.strip():
+                raise ValueError("empty simplified artifact")
+            _require_ingestion(db, doc.id, lock=True)
+            mineru._publish_markdown(
+                simplified_path.parent, simplified, identity, relative=Path(simplified_path.name),
+                manifest_name=manifest_name,
+            )
+            db.commit()
+        else:
+            simplified = cached[0]
+        _publish_source(
+            db, doc, _ordered_markdown_chunks(simplified), "simplified", artifact=simplified,
+        )
+    except _IngestionStopped:
+        raise
+    except Exception as exc:
+        db.rollback()
+        _require_ingestion(db, doc.id, lock=True)
+        logger.warning("Simplified ingestion failed document=%s type=%s", doc.id,
+                       type(exc).__name__)
+        doc.simplified_error = _source_failure_message(exc, _SIMPLIFY_ERROR)
+        db.commit()
+
+
+def _source_failure_message(exc: Exception, fallback: str) -> str:
+    if isinstance(exc, (embeddings.EmbeddingError, vectorstore.VectorStoreError)):
+        return str(exc)
+    return fallback
+
+
+def _native_chunks(file_path: Path) -> list[Chunk]:
+    blocks = get_parser(file_path).parse(file_path)
+    chunks = chunk_blocks(blocks)
+    suffix = file_path.suffix.lower()
+    if suffix in (".docx", ".txt", ".md", ".markdown"):
+        for paragraph, chunk in enumerate(chunks, start=1):
+            chunk.meta.setdefault("paragraph", paragraph)
+    if suffix != ".pdf":
+        return chunks
+    # 仅当切片文字唯一对应某一页时提供页码。跨页切片的正文仍可检索。
+    by_page = {int(block.meta["page"]): " ".join(block.text.split()) for block in blocks}
+    for chunk in chunks:
+        clean = re.sub(r"\[第\d+页\]\s*", "", chunk.text)
+        normalized = " ".join(clean.split())
+        matches = [page for page, text in by_page.items() if normalized and normalized in text]
+        if len(matches) == 1:
+            chunk.meta["page"] = matches[0]
+    return chunks
 
 
 @with_snapshot
 def run_ingestion(
     document_id: str, mineru_token: str | None = None, *, deepseek_api_key: str | None = None,
 ) -> None:
-    """使用操作者提交时的有效凭据入库；未提供个人凭据时使用服务端默认。"""
+    """解析原件，按来源独立发布 SQL、FTS 和向量版本。"""
     t0 = time.monotonic()
-
-    def _elapsed() -> str:
-        return f"{time.monotonic() - t0:.0f}s"
-
-    db = SessionLocal()
-    try:
+    with SessionLocal() as db:
+        claimed = db.execute(
+            update(Document).where(Document.id == document_id, Document.status == "uploaded")
+            .values(status="parsing", stage="正在解析文档", progress=10)
+            .returning(Document.id)
+        ).scalar_one_or_none()
+        db.commit()
+        if claimed is None:
+            return
         doc = db.get(Document, document_id)
         if doc is None:
             return
-        bank_id, doc_id = doc.bank_id, doc.id
-        file_path = Path(doc.storage_path)
-        if not file_path.is_absolute():
-            file_path = BASE_DIR / file_path
-        if not file_path.exists():
-            _fail(db, doc, "源文件不存在")
-            return
+        try:
+            _require_ingestion(db, document_id)
+            original = original_upload_path(doc)
+            if original is None and is_scanned_artifact(doc):
+                message = "原始 PDF 已不存在，无法验证并重新解析 OCR 原文"
+                doc.original_error = message
+                _fail(db, doc, message)
+                return
+            file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
+            if not file_path.is_file():
+                message = "源文件不存在"
+                doc.original_error = message
+                doc.simplified_error = message
+                _fail(db, doc, message)
+                return
 
-        _purge_chunks(db, doc)
-
-        # ---------- 1. 解析（PDF 先做扫描件检测） ----------
-        _set_stage(db, doc, "parsing", "正在解析文档", 10, error_message=None)
-        blocks: list[ParsedBlock]
-        if doc.format == "PDF":
-            is_scanned, page_count = mineru.detect_scanned_pdf(file_path)
-            doc.page_count = page_count
-            doc.is_scanned = is_scanned
-            db.commit()
-            if is_scanned:
-                # ---------- 2. 扫描件：MinerU OCR ----------
-                _set_stage(db, doc, "ocr", f"MinerU 正在识别（共 {page_count} 页）", 20, ocr_status="running")
-                token = mineru_token or local_secrets.MINERU_DEFAULT_TOKEN
-                if not token:
-                    _fail(db, doc, "未配置 MinerU Token，无法解析扫描版 PDF", ocr_error="token missing")
-                    return
-                # ---------- 2. OCR（已有缓存结果直接复用，避免重复消耗 MinerU 额度） ----------
-                result_dir = settings.ocr_path() / doc_id
-                cached = mineru.read_cached_markdown(file_path, result_dir)
-                if cached is not None:
-                    markdown = cached
-                    doc.ocr_result_path = str(result_dir)
-                    doc.ocr_task_id = "local"
-                    _set_stage(db, doc, "chunking", "复用已有 OCR 结果，正在生成简化知识点文档", 45, ocr_status="done", text_source="ocr")
-                else:
-                    def _ocr_progress(done: int, total: int) -> None:
-                        """分片识别进度：首片 15 页提目录，其余分片批量识别。"""
-                        pct = 20 + int(25 * done / max(1, total))
-                        _set_stage(db, doc, "ocr",
-                                   f"MinerU 正在识别（{done}/{total} 片，共 {page_count} 页）", pct)
-
-                    try:
-                        markdown, _ = mineru.extract_pdf(token, file_path, result_dir, _ocr_progress)
-                        doc.ocr_result_path = str(result_dir)
-                        doc.ocr_task_id = "local"
-                        logger.info("[ingest:%s] OCR 完成 用时 %s，正文 %d 字",
-                                    doc.id, _elapsed(), len(markdown))
-                        _set_stage(db, doc, "chunking", "OCR 完成，正在生成简化知识点文档", 45, ocr_status="done", text_source="ocr")
-                    except mineru.MinerUError as exc:
-                        code, message = _ocr_failure(exc)
-                        logger.warning("Ingestion failure document=%s type=%s code=%s detail=%s",
-                                       doc.id, type(exc).__name__, code, message)
-                        _fail(db, doc, message, ocr_error=message)
-                        return
-
-                # ---------- 2.5 简化层：OCR 全文 → 目录 → 按节定位 → 按章概括 → 简化 MD ----------
-                # 题库的入库、检索、向量化对象统一为简化版知识点文档，PDF 原件仅留作重新解析源
-                llm_usage: dict = {}
-                simplified_path = settings.upload_path() / doc.bank_id / f"{doc.id}_simplified.md"
-                manifest_name = simplified_path.with_suffix(".manifest.json").name
-                identity: dict[str, object] = {
-                    "version": 2, "kind": "knowledge_simplified",
-                    "ocr_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
-                }
-                simplified = ""
-                simplified_ok = True
-                # 重新解析时复用已生成的简化文档，避免重复消耗 LLM 额度（回退原文的产物不复用）
-                cached_simplified = mineru._read_cached_markdown(
-                    simplified_path.parent, identity, manifest_name=manifest_name,
-                )
-                if cached_simplified is not None:
-                    simplified = cached_simplified[0]
-                    _set_stage(db, doc, "chunking", "复用已生成的简化知识点文档，正在切片", 56)
-                    logger.info("[ingest:%s] 复用简化文档 %d 字", doc.id, len(simplified))
-                try:
-                    if simplified:
-                        pass
-                    else:
-                        def _simplify_progress(done: int, total: int) -> None:
-                            """按章概括进度：目录已解析，逐章生成知识点。"""
-                            _set_stage(db, doc, "chunking",
-                                       f"正在概括知识点（{done}/{total} 章）", 45 + int(10 * done / max(1, total)))
-
-                        simplified, llm_usage = knowledge_simplify.build_simplified_markdown(
-                            markdown, doc.name, _simplify_progress, api_key=deepseek_api_key,
-                        )
-                        logger.info("[ingest:%s] 简化层 token 用量: %s", doc.id, llm_usage)
-                except knowledge_simplify.SimplifyServiceError as exc:
-                    # LLM 服务不可用（余额不足/鉴权失败/超时）：明确失败并通知，处理后可重新解析
-                    logger.warning("Ingestion failure type=%s code=SIMPLIFY_SERVICE_UNAVAILABLE",
-                                   type(exc).__name__)
-                    _fail(db, doc, "简化知识点文档生成失败，请检查模型服务凭据、额度与连接后重新解析")
-                    return
-                except Exception as exc:
-                    # 内容类失败（如无法定位目录结构）：回退原文入库，保证文档可用
-                    logger.warning("Ingestion failure type=%s code=SIMPLIFY_CONTENT_FALLBACK",
-                                   type(exc).__name__)
-                    _set_stage(db, doc, "chunking", "简化生成失败，改用 OCR 原文入库", 46)
-                    simplified = markdown
-                    simplified_ok = False
-
-                logger.info("[ingest:%s] 简化文档生成完成 用时 %s", doc.id, _elapsed())
-                # 发布失败按入库失败处理；不能当成内容失败回退并覆盖旧的完整产物。
-                mineru._publish_markdown(
-                    simplified_path.parent, simplified,
-                    identity if simplified_ok else {**identity, "kind": "ocr_fallback"},
-                    relative=Path(simplified_path.name), manifest_name=manifest_name,
-                )
-                if simplified_ok:
-                    # 幂等：重复解析时避免后缀叠加
-                    base_name = Path(doc.name).stem.replace("_知识点简化版", "")
-                    doc.name = f"{base_name}_知识点简化版.md"
-                    doc.format = "MD"
-                    doc.size_bytes = simplified_path.stat().st_size
-                    try:
-                        doc.storage_path = simplified_path.relative_to(BASE_DIR).as_posix()
-                    except ValueError:
-                        doc.storage_path = simplified_path.as_posix()
-                    db.commit()
-                # 简化失败时保留原件条目（名称、格式、下载仍是 PDF），仅索引使用 OCR 文本
-                _set_stage(db, doc, "chunking", "简化知识点文档生成完成，正在切片", 56, ocr_status="done", text_source="ocr")
-
-                # OCR 结果是 Markdown，按标题切块
-                blocks = get_parser(simplified_path).parse(simplified_path)
+            if file_path.suffix.lower() == ".pdf":
+                doc.is_scanned, doc.page_count = mineru.detect_scanned_pdf(file_path)
             else:
-                doc.ocr_status = "not_needed"
-                blocks = get_parser(file_path).parse(file_path)
-                _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native")
-        else:
-            doc.ocr_status = "not_needed"
-            blocks = get_parser(file_path).parse(file_path)
-            _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native")
+                doc.is_scanned, doc.page_count = False, None
+            if doc.is_scanned:
+                markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
+                                                     mineru_token)
+                pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
+                _publish_scanned_sources(db, doc, markdown, pages, deepseek_api_key)
+            else:
+                _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",
+                           ocr_status="not_needed")
+                _publish_source(db, doc, _native_chunks(file_path), "original", shared=True)
 
-        if not blocks:
-            _fail(db, doc, "解析结果为空：文件内容为空或格式异常")
-            return
-
-        # ---------- 3. 切片 + 分词 + 写 SQLite/FTS5 ----------
-        chunks = chunk_blocks(blocks)
-        if not chunks:
-            _fail(db, doc, "切片结果为空")
-            return
-        _set_stage(db, doc, "chunking", f"正在写入切片（共 {len(chunks)} 块）", 57)
-        rows: list[DocumentChunk] = []
-        fts_rows: list[dict] = []
-        for i, c in enumerate(chunks):
-            chunk_id = new_id("chunk")
-            tokens = tokenize(c.text)
-            rows.append(
-                DocumentChunk(
-                    id=chunk_id,
-                    bank_id=bank_id,
-                    document_id=doc_id,
-                    chunk_index=i,
-                    chunk_type=c.meta.get("chunk_type", "general"),
-                    section=c.meta.get("section", ""),
-                    text=c.text,
-                    tokens=tokens,
-                    char_count=len(c.text),
-                )
-            )
-            fts_rows.append({"chunk_id": chunk_id, "bank_id": bank_id, "document_id": doc_id, "tokens": tokens})
-        db.add_all(rows)
-        fts.insert_rows(db, fts_rows)
-        db.commit()
-
-        # ---------- 4. 向量化 + 写 Chroma ----------
-        model = current_snapshot().config.embedding_model
-        _set_stage(db, doc, "embedding", f"正在向量化（{model}，共 {len(chunks)} 块）", 60)
-        vectors = embeddings.embed_texts([c.text for c in chunks])
-        vectorstore.add_chunks(
-            bank_id,
-            doc_id,
-            doc.name,
-            chunks,
-            vectors,
-            chunk_ids=[r.id for r in rows],
-        )
-
-        _set_stage(
-            db, doc, "ready", "入库完成", 100,
-            chunk_count=len(chunks),
-        )
-        logger.info("[ingest:%s] 入库完成 总用时 %s，切片 %d 块", doc.id, _elapsed(), len(chunks))
-        try:
-            notify_bank_ingest_done(db, doc, ok=True, message="")
-        except Exception:
-            pass  # 通知失败不影响状态落库
-    except Exception as exc:  # 兜底：任何异常都落到 failed，避免文档卡在中间状态
-        try:
+            message = "；".join(dict.fromkeys(
+                error for error in (doc.original_error, doc.simplified_error) if error
+            ))
+            if not doc.original_version and not doc.simplified_version:
+                _fail(db, doc, message or _PARSE_ERROR)
+                return
+            stage = "入库完成" if not message else "部分来源更新失败，保留已发布内容"
+            _set_stage(db, doc, "ready", stage, 100, error_message=message or None)
+            logger.info("Ingestion complete document=%s seconds=%.0f", doc.id, time.monotonic() - t0)
+            try:
+                notify_bank_ingest_done(db, doc, ok=True, message=message)
+            except Exception as exc:
+                logger.warning("Ingestion notification failed type=%s", type(exc).__name__)
+        except _IngestionStopped:
             db.rollback()
-            failed_doc = db.get(Document, document_id)
-            if failed_doc is not None:
-                if isinstance(exc, (embeddings.EmbeddingError, vectorstore.VectorStoreError)):
-                    message = str(exc)
-                    code = "INGEST_RAG_UNAVAILABLE"
-                elif failed_doc.ocr_status == "running":
-                    code, message = _ocr_failure(exc)
-                else:
-                    code = "INGEST_FAILED"
-                    message = "文档处理失败，请检查文件格式与内容后重新解析；仍失败请联系管理员"
-                logger.warning("Ingestion failure document=%s type=%s code=%s detail=%s",
-                               document_id, type(exc).__name__, code, message)
-                _fail(db, failed_doc, message)
-        except Exception as failure:
-            logger.warning("Ingestion failure type=%s code=INGEST_FAILURE_PERSIST_FAILED",
-                           type(failure).__name__)
-    finally:
-        db.close()
+        except Exception as exc:
+            db.rollback()
+            try:
+                _require_ingestion(db, document_id, lock=True)
+            except _IngestionStopped:
+                return
+            if isinstance(exc, AppError) and exc.code == "OCR_TOKEN_MISSING":
+                code = exc.code
+                message = "未配置 MinerU Token，无法解析扫描版 PDF"
+            elif doc.ocr_status == "running":
+                code, message = _ocr_failure(exc)
+            else:
+                code = "INGEST_FAILED"
+                message = _source_failure_message(exc, _PARSE_ERROR)
+            logger.warning("Ingestion failed document=%s type=%s code=%s", document_id,
+                           type(exc).__name__, code)
+            doc.original_error = message
+            doc.simplified_error = message
+            _fail(db, doc, message)
+
+
+def recover_interrupted_ingestions() -> None:
+    """报告重启中断，已有发布来源的资料恢复为可用于出题和重建的状态。"""
+    with SessionLocal() as db:
+        published = or_(
+            Document.original_version.is_not(None), Document.simplified_version.is_not(None),
+        )
+        ocr_running = Document.ocr_status == "running"
+        message = "服务重启导致任务中断，请重新解析"
+        db.execute(
+            update(Document).where(Document.status.in_(("uploaded", *_ACTIVE_INGESTION)))
+            .values(
+                status=case((published, "ready"), else_="failed"),
+                stage=case((published, "服务重启，已保留发布版本"), else_="服务重启，任务已中断"),
+                progress=100,
+                error_message=message,
+                ocr_status=case((ocr_running, "failed"), else_=Document.ocr_status),
+                ocr_error=case((ocr_running, message), else_=Document.ocr_error),
+            )
+        )
+        db.commit()

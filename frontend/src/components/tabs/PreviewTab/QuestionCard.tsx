@@ -7,6 +7,7 @@ import { Latex } from '../../../lib/latex'
 import AnswerPanel from './AnswerPanel'
 import ScoreEditor from './ScoreEditor'
 import FavoriteGroupModal from '../../ui/FavoriteGroupModal'
+import { QuestionSource } from '../../ui/QuestionSource'
 
 interface Props {
   q: Question
@@ -146,6 +147,7 @@ export default function QuestionCard({ q, index, snapshot, disableAnswer = false
               {TYPE_LABELS[q.type]}
             </span>
             <span className="text-xs text-ink-3">难度：{q.difficulty}</span>
+            <QuestionSource question={q} />
           </div>
 
           {editing ? (

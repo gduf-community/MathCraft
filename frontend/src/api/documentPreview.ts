@@ -8,12 +8,16 @@ import {
 } from './session'
 
 export type TextDocumentFormat = 'MD' | 'TXT'
+type DocumentDownloadSource = 'original' | 'simplified'
 const TEXT_LIMIT_BYTES = 2 * 1024 * 1024
 const TEXT_TIMEOUT_MS = 60_000
 const PDF_TIMEOUT_MS = 180_000
 
-function documentPath(bankId: string, docId: string, inline: boolean): string {
-  return `/api/banks/${encodeURIComponent(bankId)}/documents/${encodeURIComponent(docId)}/download${inline ? '?inline=1' : ''}`
+function documentPath(bankId: string, docId: string, inline: boolean, source?: DocumentDownloadSource): string {
+  const query = new URLSearchParams()
+  if (inline) query.set('inline', '1')
+  if (source) query.set('source', source)
+  return `/api/banks/${encodeURIComponent(bankId)}/documents/${encodeURIComponent(docId)}/download${query.size ? `?${query}` : ''}`
 }
 
 /** 主动关闭、切换文档或注销不作为预览错误向用户报告。 */
@@ -30,6 +34,7 @@ async function readDocument<T>(
   signal: AbortSignal | undefined,
   consume: (response: Response, signal: AbortSignal) => Promise<T>,
   inline = true,
+  source?: DocumentDownloadSource,
 ): Promise<T> {
   const started = getSessionGeneration()
   const controller = new AbortController()
@@ -47,7 +52,7 @@ async function readDocument<T>(
   try {
     controller.signal.throwIfAborted()
     return await Promise.race([cancelled, (async () => {
-      const response = await sessionFetch(documentPath(bankId, docId, inline), { signal: controller.signal })
+      const response = await sessionFetch(documentPath(bankId, docId, inline, source), { signal: controller.signal })
       controller.signal.throwIfAborted()
       assertCurrentSession(started)
       if (!response.ok) {
@@ -121,9 +126,11 @@ export async function fetchDocumentText(
 }
 
 /** 下载复用认证与注销取消；signal 可绑定预览窗口或弹窗生命周期。 */
-export async function downloadDocument(bankId: string, docId: string, name: string, signal?: AbortSignal): Promise<void> {
+export async function downloadDocument(
+  bankId: string, docId: string, name: string, signal?: AbortSignal, source?: DocumentDownloadSource,
+): Promise<void> {
   const started = getSessionGeneration()
-  const blob = await readDocument(bankId, docId, PDF_TIMEOUT_MS, signal, response => response.blob(), false)
+  const blob = await readDocument(bankId, docId, PDF_TIMEOUT_MS, signal, response => response.blob(), false, source)
   signal?.throwIfAborted()
   assertCurrentSession(started)
   const url = URL.createObjectURL(blob)
@@ -143,7 +150,7 @@ export async function downloadDocument(bankId: string, docId: string, name: stri
  * 必须从点击处理器直接调用：函数在第一次 await 前同步预开窗口。
  * 初次失败拒绝 Promise 供入口 toast 展示；窗口内可重试、下载，主动取消正常完成。
  */
-export async function openPdfDocument(bankId: string, docId: string): Promise<void> {
+export async function openPdfDocument(bankId: string, docId: string, source?: DocumentDownloadSource): Promise<void> {
   const preview = window.open('', '_blank')
   if (!preview) throw new ApiError('预览窗口被浏览器拦截，请允许弹出窗口后重试，或下载文档', 'DOCUMENT_POPUP_BLOCKED')
   preview.opener = null
@@ -223,7 +230,7 @@ export async function openPdfDocument(bankId: string, docId: string): Promise<vo
       request = new AbortController()
       try {
         if (asDownload) {
-          await downloadDocument(bankId, docId, `document-${docId}.pdf`, lifetime.signal)
+          await downloadDocument(bankId, docId, `document-${docId}.pdf`, lifetime.signal, source)
           if (!disposed) status.textContent = '已开始下载文档'
         } else {
           revoke()
@@ -234,7 +241,7 @@ export async function openPdfDocument(bankId: string, docId: string): Promise<vo
             }
             // PDF 只读取二进制 Blob，绝不进行文本解码。
             return new Blob([await response.blob()], { type: 'application/pdf' })
-          })
+          }, true, source)
           if (disposed || preview.closed) { dispose(); return }
           objectUrl = URL.createObjectURL(blob)
           frame.src = objectUrl

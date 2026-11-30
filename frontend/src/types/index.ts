@@ -4,6 +4,38 @@ export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute'
 /** 题目难度 */
 export type Difficulty = '低' | '中' | '高' | '地狱'
 
+export type QuestionClassification = 'original' | 'variant' | 'innovative'
+export type OriginalShortageChoice = 'original_only' | 'fill_with_variants'
+
+export interface QuestionProvenance {
+  source_role: 'original' | 'simplified'
+  document_id: string
+  document_name: string
+  chunk_ids: string[]
+  page: number | null
+  section: string
+  paragraph: number | null
+  question_number: string | null
+}
+
+export interface OriginalShortage {
+  scope: string
+  choices: OriginalShortageChoice[]
+  groups: {
+    type: QuestionType
+    difficulty: Difficulty
+    requested: number
+    available: number
+    reasons: Record<string, number>
+    items: {
+      question_number: string | null
+      excerpt: string
+      provenance: QuestionProvenance | null
+      reason: string | null
+    }[]
+  }[]
+}
+
 export interface OptionItem {
   label: string
   /** 选项内容，内联 LaTeX 用 $...$ 包裹 */
@@ -45,6 +77,8 @@ export interface Question {
   favGroupId?: string
   /** 生成时使用的文档名 */
   docName: string
+  classification?: QuestionClassification
+  provenance?: QuestionProvenance
 }
 
 export interface KnowledgeBase {
@@ -55,6 +89,11 @@ export interface KnowledgeBase {
 /** 文档入库状态，与后端文档契约一致。 */
 export type DocumentStatus = 'uploaded' | 'parsing' | 'ocr' | 'chunking' | 'embedding' | 'ready' | 'failed' | 'deleting'
 
+export interface DocumentSourceAvailability {
+  simplified?: boolean
+  original?: boolean
+}
+
 export interface KbDocument {
   id: string
   kbId: string
@@ -62,6 +101,7 @@ export interface KbDocument {
   status?: DocumentStatus
   stage?: string | null
   progress?: number
+  sourceAvailability?: DocumentSourceAvailability
 }
 
 export interface StudySpace {
@@ -173,6 +213,7 @@ export interface ChatAttachment {
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
+  original_shortage?: OriginalShortage | null
   text: string
   revision?: QuestionRevision
   attachments?: ChatAttachment[] | null
@@ -204,6 +245,7 @@ export interface ChatReply {
   done: boolean
   batch_id: string | null
   slot_state: Record<string, unknown>
+  original_shortage?: OriginalShortage | null
   kind: 'reply' | 'mode_mismatch' | 'mode_confirm'
   mode: ChatMode
   mode_changed: boolean

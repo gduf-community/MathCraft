@@ -43,5 +43,7 @@ class Question(Base, TimestampMixin):
     analysis: Mapped[str] = mapped_column(Text, nullable=False)
     knowledge_point: Mapped[Optional[str]] = mapped_column(String(255))
     source_mode: Mapped[Optional[str]] = mapped_column(String(32))
+    classification: Mapped[Optional[str]] = mapped_column(String(16))
+    provenance_json: Mapped[Optional[str]] = mapped_column(Text)
     retrieval_chunk_ids: Mapped[Optional[str]] = mapped_column(Text)            # 命中 chunk id，逗号分隔
     created_by: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), nullable=False, index=True)

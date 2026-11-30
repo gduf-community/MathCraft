@@ -8,6 +8,7 @@ import { useApp } from '../../../store/AppContext'
 import { TYPE_LABELS } from '../../../constants'
 import type { AssembleRecord, Question } from '../../../types'
 import { Latex } from '../../../lib/latex'
+import { QuestionSource } from '../../ui/QuestionSource'
 import * as api from '../../../api/backend'
 
 interface Props {
@@ -310,6 +311,7 @@ export default function AnswerView({ record, spaceId }: Props) {
                   {TYPE_LABELS[q.type]}
                 </span>
                 <span className="text-xs text-ink-3">难度：{q.difficulty}</span>
+                <QuestionSource question={q} />
                 <span className="ml-auto text-xs text-ink-3">分值 {q.score}</span>
                 {phase === 'review' && (
                   <span

@@ -152,6 +152,10 @@ def generate_sync(
                 allow_partial=True,
                 on_failure=initial_events.record,
             )
+            questions, review = generation.review_generated_questions(
+                db, user_id, questions, params, doc_name, api_key, hyde_text,
+                initial_events=initial_events,
+            )
         except question_gen.NeedConfirmError as exc:
             run.fail(RunErrorCode.NEED_CONFIRM)
             raise AppError(
@@ -159,13 +163,8 @@ def generate_sync(
                 f"材料中「{exc.type_label}」的原题只有 {exc.available} 道，不足 {exc.requested} 道",
                 status_code=422,
                 kind="need_confirm",
-                available=exc.available,
-                requested=exc.requested,
+                **exc.details(),
             ) from exc
-        questions, review = generation.review_generated_questions(
-            db, user_id, questions, params, doc_name, api_key, hyde_text,
-            initial_events=initial_events,
-        )
         db.rollback()
         auth.assert_version(db, user_id, auth_version)
         rag_settings.assert_mutations_allowed(db)

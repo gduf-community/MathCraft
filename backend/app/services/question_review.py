@@ -1416,7 +1416,9 @@ def _review_candidate(
     """候选及其唯一一次修订共用验收链。"""
     candidate = question.model_copy(deep=True)
     scope = params.scope
-    original = params.source_mode == "original"
+    original = question.classification == "original" or (
+        question.classification is None and params.source_mode == "original"
+    )
     if (original and question.type in (QuestionType.single, QuestionType.multiple)
             and not question.options):
         return _CandidateResult(reason="原题选项缺失")

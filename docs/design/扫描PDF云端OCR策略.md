@@ -1,12 +1,12 @@
 # 扫描 PDF 云端 OCR 策略
 
-> 本文记录当前 `backend/app/` 与根 [openapi.json](../../openapi.json) 的 MinerU 云 OCR、知识点简化及简化稿索引。2026-11-10 的个人 DeepSeek Key 修复及其隔离回归作为历史记录保留在第 8 节；当前 MinerU 修复与真实重解析结果见第 8.1 节。通用权限、文档和检索契约见 [知识库模块说明](知识库模块说明.md)。
+> 本文记录当前 `backend/app/` 与根 [openapi.json](../../openapi.json) 的 MinerU 云 OCR、原文段落、简化稿及其索引。2026-11-10 的个人 DeepSeek Key 修复及其隔离回归作为历史记录保留在第 8 节；当前 MinerU 修复与真实重解析结果见第 8.1 节。通用权限、文档和检索契约见 [知识库模块说明](知识库模块说明.md)。
 
 > 2026-11-13 更新：MinerU 探测成功判定、安全 OCR 诊断和个人设置页提示已修复；原失败 PDF 已保留缓存各重解析一次，均再次失败在云端解析。上册失败分片的单片复现返回 `parsing failed, please try again later`，没有业务码。实现与验收见第 1.1、3.4、6.1、8.1 节；本结果不代表 OCR 或后续模型链路已通过。
 
 ## 1. 目标、范围与历史边界
 
-扫描 PDF 通过题库文档上传进入后台任务后，先调用 MinerU 云端取得 Markdown，再尝试生成知识点简化文档，供 SQL/FTS5/Chroma 检索与单文档出题使用。当前不提供本地 MinerU、LiteParse、Docling 切换入口。
+扫描 PDF 通过题库文档上传进入后台任务后，通过 MinerU 云端取得 Markdown，发布原文段落，再生成并发布知识点简化稿。两者可独立检索。当前不提供本地 MinerU、LiteParse、Docling 切换入口。
 
 实际入口为 `services/documents.py:run_ingestion`、`services/mineru.py` 和 `services/knowledge_simplify.py`。旧 `backend/src/MathCraft/services/parsing/ParseService`、LlamaIndex provider、统一解析 IR、`document_parsing.json`、`MINERU_MODE` 云/本地切换及历史 `/api/settings` 均不是当前契约。旧文档中的 `scanned_pdf_mineru_cloud_not_configured/scanned_pdf_mineru_cloud_failed` 也不是当前实现的稳定错误码。
 
@@ -114,12 +114,12 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 ## 4. 核心流程、分片与缓存
 
 1. 保存源文件和 uploaded 文档行，向 FastAPI BackgroundTasks 传入 document_id、有效 MinerU Token，以及请求受理时按操作者解析的有效 DeepSeek Key。
-2. 后台确认文件存在，先调用 Chroma 删除旧向量，成功后再删旧 SQL chunks、FTS 并提交；之后才进入 parsing 和扫描检测。Chroma 清理失败时保留 SQL／FTS，但不承诺外部向量操作原子回滚。
+2. 后台领取排队任务，确认源文件后做扫描检测。已发布来源在本轮处理期间继续提供查询。
 3. 扫描命中则记录 page_count/is_scanned，进入 ocr、ocr_status=running。
 4. 先检查有效 Token；为空则 failed，提示“未配置 MinerU Token，无法解析扫描版 PDF”，内部 ocr_error 为 token missing。即使存在 full.md，也先经过 Token 检查。
 5. 在 `settings.ocr_path()/{document_id}/` 校验整本 OCR 的完成清单，命中时直接读取清单指向的 Markdown；未命中时进入 MinerU 流程。单文件申请上传 URL、PUT 文件、轮询结果并下载 ZIP 提取 `full.md`；分片流程先检查每片清单，只提交缺少有效缓存的分片。
-6. OCR 完成后尝试复用或生成知识点简化稿，按 Markdown 章节解析为 ParsedBlock；生成时将已传入的有效 DeepSeek Key 显式传至目录提取、线程池概括与补写，命中简化缓存仍可跳过 LLM。
-7. 切片与 jieba 分词，写 SQL/FTS5 并提交；调用 bge-m3 写 Chroma，完成后才 ready，发送入库通知。
+6. OCR 完成后按正文顺序切分原文段落并发布。简化稿按当前简化规则独立生成和发布。有效缓存可以复用。
+7. 各来源先生成向量并写入 Chroma，再在 SQL 事务内写入切片、全文索引并更新发布版本。
 
 单文件云流程轮询间隔 5 秒，上限 600 秒。超过 200 页时当前代码先拆 PDF：首片前 15 页用来提目录，其余按 `max(30, ceil((页数-15)/15))` 页切片，计划总片数最多 16；同批申请、上传并轮询，按顺序合并为顶层 full.md。分片轮询上限为 `min(3600, max(600, 240×待识别片数))` 秒；上传和结果下载有局部重试，不能据此宣称完整任务自动重试。极大页数时分片公式也不保证每片均不超过 200 页。
 
@@ -129,27 +129,11 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 `doc.ocr_task_id="local"` 是取得 OCR 结果时写入的本地标记。客户端将最近一次申请成功的批次编号写入对应 OCR 目录的 `last_batch_id.txt`，供失败后只读核查。该文件只保存受限格式的编号，云端任务仍需通过正常流程提交和轮询。
 
-## 5. 简化 MD 替换与原件预览缺口
+## 5. 原文段落与简化稿
 
-`knowledge_simplify.build_simplified_markdown` 清洗 OCR 文本，提取目录，定位章节，分批概括，再按章组装；产物目标是保留核心公式、排除例题习题的知识点文档。生成步骤可能补写缺失小节，但不能承诺内容完整性、公式准确度或原 PDF 页码映射。
+原文段落依次保留 OCR Markdown 的正文、公式、题目和随文解答。能与 MinerU 页序可靠对应的段落记录 PDF 页码，其余按章节和段落序号定位。
 
-章、节定位识别整行及相邻行续写的标题，包括拆成两个 Markdown 标题的章号和章名。在候选章范围内按节标题验证正文，允许证据跨越同章重复页眉。章首选择参考拆行结构、目录页码引导符和多节标题重复出现的顺序。正文续接时保留较早的章首。选定章首后，按目录节序定位，以后一节或下一章为切片边界，保留页眉两侧正文。判定正文证据时排除页码和目录引导符。关键词兜底限定在所选章内，确实缺少正文的节保留缺失提示。验收覆盖目录、拆行章首、重复页眉及其前后各节的正文切片。参见 [#27](https://github.com/gduf-community/MathCraft/issues/27)。
-
-成功时：
-
-- 简化稿写 `uploads/{bank_id}/{document_id}_simplified.md`；
-- 保持相同 Document ID，name 改 `<原名>_知识点简化版.md`、format 改 MD、storage_path 和 size_bytes 指向简化稿；
-- 原 PDF 仍通常保留在 `uploads/{bank_id}/{document_id}.pdf`，没有另建公开文档记录；
-- 后续入库、FTS、向量和出题参考均使用简化稿，而非同时索引原 PDF。
-
-简化稿使用同目录的 `{document_id}_simplified.manifest.json`，沿用第 4 节的清单校验和发布顺序。命中要求身份为 `kind=knowledge_simplified`、`version=2`，且 `ocr_sha256` 等于本轮 OCR Markdown 的 UTF-8 字节 SHA-256。命中时跳过 LLM。用于回退入库的 OCR 全文以 `kind=ocr_fallback` 发布，下一次仍会尝试生成简化稿。
-
-版本升级在扫描件下次进入简化阶段时按需生效。旧版 `version=1` 触发重新生成简化稿，之后可复用发布成功的 v2 产物。已有文档与索引在各自重解析时更新。通过校验的整本与分片 OCR 缓存继续复用。
-
-下载/查看只读取当前 storage_path，所以简化成功后返回 MD；`inline=true` 使用 `text/plain; charset=utf-8`。当前没有 original/simplified 切换参数或独立原 PDF 预览接口，不能把“物理保留 PDF”写成“用户可预览原件”。
-
-重解析通过 MD 格式、名称后缀和固定 PDF 路径寻找原件；存在时还原 PDF 属性后重跑并可能复用缓存。如果原件不存在，按当前 MD 处理，不保证提示原件丢失，也不会自动重建原 PDF。
-
+简化稿按原书的章和小节保留定义、适用条件、关键结论、方法步骤和必要公式。长小节分段处理后按原顺序合并，缺少可定位正文的小节保留提示。缓存清单校验 OCR 摘要和简化规则版本，旧版简化稿在重新解析时更新。出处和访问边界见[双来源知识库设计](知识库模块说明.md#双来源知识库设计)。
 ## 6. 异常、后台任务与一致性边界
 
 | 情况 | 当前结果 |
@@ -157,16 +141,15 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 | 无有效 OCR Token | 文档 failed，error_message 为缺少 Token，内部 ocr_error=token missing；没有历史 scanned_pdf_* 稳定码 |
 | MinerUError（如云端失败、超时、缺产物） | `_ocr_failure` 保持安全分类，failed，内部记录安全 ocr_error；增加阶段、业务码与片号的诊断见第 6.1 节 |
 | HTTP/ZIP/解析等其他异常 | 沿用外层失败处理；不能保证都归类为 MinerUError，OCR 结构化包装与脱敏验收要求见第 6.1 节 |
-| 简化服务错误 SimplifyServiceError | failed，提示简化生成失败；不回退原文 |
-| 简化目录/内容类一般异常 | 写临时 Markdown 为 OCR 全文并用于索引，保留原 PDF 名称、格式和下载路径；后续仍可能因嵌入等失败 |
+| 简化服务、目录或内容错误 | 原文段落仍可使用。已有发布的简化稿在新稿失败时保留 |
 | 解析结果/切片为空 | failed，不发布 ready |
-| 嵌入/Chroma 失败 | failed，SQL/FTS 可能已经提交，没有完整回滚 |
+| 嵌入或 Chroma 失败 | 停止发布对应来源，保留已发布版本 |
 
 当前 `_fail` 会把 running 的 ocr_status 改为 failed；OCR 已 done 后的简化或嵌入失败仍可保留 done。progress=100 也可表示失败。应组合 status、stage、error_message 判断，不能只看 OCR 子状态或百分比。
 
-入库使用进程内 BackgroundTasks，进度写 SQL 与 Redis `ingest:task:{document_id}`（默认 7200 秒），详情从 SQL 读取。重启时只将 parsing/ocr/chunking/embedding 改 failed，要求重新解析；不会自动续跑、同步 Redis 或处理 uploaded。当前无完整入库互斥、取消和任务版本防旧写保障。
+入库使用进程内 BackgroundTasks，进度写 SQL 与 Redis `ingest:task:{document_id}`（默认 7200 秒），详情从 SQL 读取。重启时结束未完成的入库。已有发布来源的文档继续提供查询，其余标记为失败。当前无完整入库互斥、取消和任务版本防旧写保障。
 
-解析前先调用 Chroma 清理旧向量，成功后才删除并提交旧 SQL chunks／FTS；因此 Chroma 初始化或清理失败仍可在扫描检测前阻断流程，但此时尚未删除 SQL／FTS。清理成功后的后续失败没有旧索引恢复；新 SQL／FTS 与向量写入也不是同一事务。不能宣称重解析失败始终保留旧可用版本。
+每种来源在切片和向量写入成功后发布。检索按已发布版本过滤。
 
 删除接口只沿当前 storage_path 清理文件，不能保证原 PDF、OCR/分片目录、临时稿、Redis 记录全部同步回收。此处记录当前边界，不在本次文档任务中修改代码。
 
@@ -187,11 +170,10 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 ## 7. 待实现目标
 
-1. 为原 PDF、OCR 全文、简化稿建立显式关联，分别授权预览/下载并标明来源。
-2. 使用持久化任务队列，覆盖 uploaded 等所有中断状态，支持互斥、取消、重试和任务版本校验。
-3. 新索引完成后切换，失败保留旧版本，提供 SQL/FTS/Chroma 一致性修复。
-4. 以源文件哈希、解析/模型配置和产物完整性校验缓存，提供显式强制刷新与统一结果目录。
-5. 提供扫描/混合 PDF 质量门禁、公式与章节完整性验收、页码溯源和派生文件完整回收。
+1. 使用持久化任务队列，覆盖 uploaded 等所有中断状态，支持互斥、取消、重试和任务版本校验。
+2. 增加跨存储一致性检查与索引修复入口。
+3. 提供显式强制刷新与统一结果目录。
+4. 提供扫描与混合 PDF 的质量门禁，校验公式和章节完整性。
 
 操作者个人 DeepSeek Key 优先、服务端兜底的简化修复已完成，验收记录见第 8 节；以上目标仍待实现。
 
@@ -210,10 +192,10 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 | 个人优先与服务端兜底 | 个人和部署默认同时存在时用个人 Key；仅个人 Key 存在且无简化缓存时能完成假模型简化；无个人值或清除后沿用部署默认，两者皆无时沿用缺配置处理 |
 | 简化全阶段传参 | 目录提取、线程池概括、缺失小节补写及最终模型调用收到同一有效 Key；受理后修改设置不改写在途任务的已传入值 |
 | 缓存与兼容 | 既有 OCR／简化缓存继续复用，简化命中可跳过 LLM；普通文档不新增简化调用；请求响应、权限及管理员配置规则不变，无页面新字段或迁移 |
-| 简化成功 | 同一文档 ID 替换为 MD，索引引用简化稿；下载/inline 返回 MD，原 PDF 预览缺口明确 |
-| 简化失败 | 服务错误 failed；内容错误回退 OCR 全文且保留 PDF 条目，不能混为同一策略 |
+| 简化成功 | 同一文档独立发布原文段落和简化稿，可分别检索 |
+| 简化失败 | 原文段落继续可用。简化稿保留已发布版本，并报告本轮错误 |
 | 重解析与重启 | ready/failed 才能重解析；恢复原件依赖固定路径；处理中重启变 failed，uploaded 缺口明确 |
-| 一致性 | Chroma 前置清理失败可能阻断 OCR，此时 SQL／FTS 尚未删除；清理后的重建失败不承诺恢复旧索引，不将百分比 100 视为成功 |
+| 一致性 | 未发布版本不可检索。单来源发布失败保留该来源此前的已发布版本 |
 
 自动化回归只使用假模型、假凭据和隔离数据。当前 [conftest.py](../../backend/tests/conftest.py) 使用每测试独立 `fakeredis.FakeRedis` 替换 cache.get_redis，不需要连接或清空本机 Redis 15 号库。
 
@@ -238,7 +220,7 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 ## 9. 当前实现入口
 
-- [文档入库服务](../../backend/app/services/documents.py)：上传、状态、OCR/简化分支、索引先删后建。
+- [文档入库服务](../../backend/app/services/documents.py)：上传、状态和来源独立发布。
 - [MinerU 客户端](../../backend/app/services/mineru.py)：检测、v4 云请求、分片、轮询与缓存。
 - [知识点简化](../../backend/app/services/knowledge_simplify.py)、[LLM 客户端](../../backend/app/services/rag/llm.py)：本轮有效 DeepSeek Key 的显式传递目标、模型调用与简化产物。
 - [文档路由](../../backend/app/api/documents.py)、[题库依赖](../../backend/app/deps.py)：权限、轮询、重解析和当前文件下载。

@@ -1,6 +1,4 @@
 """文档接口：上传（异步入库）、状态轮询、重新解析、下载、删除、混合检索测试（v2 5.4）。"""
-from pathlib import Path
-
 from fastapi import APIRouter, BackgroundTasks, Depends, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -16,6 +14,7 @@ from app.deps import (
 )
 from app.errors import AppError
 from app.models import Document
+from app.models.bank import RetrievalSource
 from app.schemas.auth import ErrorResponse
 from app.schemas.bank import DocumentResponse, SearchBody
 from app.services import banks as bank_service
@@ -45,6 +44,12 @@ def _doc_payload(doc: Document) -> dict:
         "ocr_status": doc.ocr_status,
         "error_message": doc.error_message,
         "created_at": doc.created_at,
+        "original_status": doc.original_status,
+        "simplified_status": doc.simplified_status,
+        "original_version": doc.original_version,
+        "simplified_version": doc.simplified_version,
+        "original_error": doc.original_error,
+        "simplified_error": doc.simplified_error,
     }
 
 
@@ -90,7 +95,7 @@ def upload_document(
     return result
 
 
-@router.get("/documents/{document_id}")
+@router.get("/documents/{document_id}", response_model=DocumentResponse)
 def get_document_status(
     document_id: str,
     access: BankAccess = Depends(get_bank_access),
@@ -122,7 +127,7 @@ def reprocess_document(
     response_class=FileResponse,
     responses={
         200: {
-            "description": "当前 storage_path 指向的文件；inline 参数决定内联展示或附件下载",
+            "description": "当前文件或指定来源的文件，inline 决定内联展示或附件下载",
             "headers": {
                 "Content-Disposition": {
                     "description": "inline 或 attachment，附带 filename 或 filename* 文件名",
@@ -148,16 +153,23 @@ def reprocess_document(
 def download_document(
     document_id: str,
     inline: bool = False,
+    source: RetrievalSource | None = None,
     access: BankAccess = Depends(get_bank_access),
     db: Session = Depends(get_db),
 ):
-    """下载当前 storage_path 指向的产物；inline=1 供浏览器直接查看。"""
+    """下载当前文件或指定来源；inline=1 供浏览器直接查看。"""
     doc = _get_document(access.bank.id, document_id, db)
     if doc.status == "deleting":
         raise AppError("DOCUMENT_NOT_FOUND", "文档正在删除，不可下载", status_code=404)
-    p = Path(doc.storage_path)
-    if not p.is_absolute():
-        p = BASE_DIR / p
+    name, format_name, path = doc.name, doc.format, doc.storage_path
+    if source == "original" and doc_service.is_scanned_artifact(doc):
+        original = doc_service.original_upload_path(doc)
+        if original is None:
+            raise AppError("DOCUMENT_NOT_FOUND", "源文件已不存在", status_code=404)
+        name, format_name, path = original["name"], "PDF", original["rel"]
+    if source == "simplified" and doc.simplified_version is None:
+        raise AppError("DOCUMENT_SOURCE_UNAVAILABLE", "简化稿当前不可用", status_code=404)
+    p = BASE_DIR / path
     if not p.exists():
         raise AppError("DOCUMENT_NOT_FOUND", "源文件已不存在", status_code=404)
     media_types = {
@@ -168,7 +180,7 @@ def download_document(
         "XLSX": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }
     return FileResponse(
-        p, filename=doc.name, media_type=media_types.get(doc.format, "application/octet-stream"),
+        p, filename=name, media_type=media_types.get(format_name, "application/octet-stream"),
         content_disposition_type="inline" if inline else "attachment",
     )
 
@@ -199,7 +211,7 @@ def search_bank(
     body: SearchBody,
     access: BankAccess = Depends(get_bank_access),
 ):
-    """仅检索 ready 文档；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。"""
+    """仅检索指定来源的已发布切片；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。"""
     try:
         return _search_bank(body, access)
     except vectorstore.VectorStoreError as exc:
@@ -209,8 +221,7 @@ def search_bank(
 
 
 def _search_bank(body: SearchBody, access: BankAccess) -> dict:
-    from app.services.rag import fts, retrieval
-    from app.services.rag import embeddings
+    from app.services.rag import retrieval
 
     if body.mode in ("hybrid", "hybrid_rerank"):
         result = retrieval.hybrid_retrieve(
@@ -219,18 +230,20 @@ def _search_bank(body: SearchBody, access: BankAccess) -> dict:
             document_id=body.document_id,
             rerank_top_k=body.top_k if body.mode == "hybrid_rerank" else None,
             skip_rerank=body.mode == "hybrid",
+            source=body.source,
         )
-        # 精简 dense 字段
-        result["dense"] = [{k: h[k] for k in ("chunk_id", "doc_name", "chunk_index", "distance")} | {"text": h["text"]} for h in result["dense"]]
         return result
 
     if body.mode == "dense":
         vec = embeddings.embed_one(body.query)
         hits = retrieval.dense_search(
             access.bank.id, vec, top_k=body.top_k, document_id=body.document_id,
+            source=body.source,
         )
         return {"mode": "dense", "results": hits}
 
-    # sparse
-    rows = fts.search(access.bank.id, body.query, top_k=body.top_k, document_id=body.document_id)
-    return {"mode": "sparse", "results": [{"chunk_id": c, "bm25": s} for c, s in rows]}
+    hits = retrieval.sparse_search(
+        access.bank.id, body.query, top_k=body.top_k, document_id=body.document_id,
+        source=body.source,
+    )
+    return {"mode": "sparse", "results": hits}

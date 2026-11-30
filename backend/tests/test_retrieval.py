@@ -94,7 +94,7 @@ def retrieval_store(monkeypatch, tmp_path):
 def test_ingestion_only_publishes_ready_chunks(
     client, teacher, db, monkeypatch, retrieval_store, mode, document_scope,
 ):
-    """SQL/FTS 已提交时仍隐藏 processing/failed 切片，ready 对照始终可见。"""
+    """已提交的残留 SQL/FTS/向量在发布前和失败后都不可见。"""
     bank_id = create_bank(client, teacher)["id"]
     ready_id = upload_markdown(client, teacher, bank_id, "ready.md")["document_id"]
     ready_chunks = {
@@ -114,35 +114,50 @@ def test_ingestion_only_publishes_ready_chunks(
         )
         return {name: {hit["chunk_id"] for hit in payload[name]} for name in groups}
 
-    def fail_after_sql_commit(contents):
-        # 在真实 embed 调用边界观察已提交的 SQL、FTS 与 processing 状态。
-        with type(db)(bind=db.get_bind()) as observer:
-            pending = observer.query(Document).filter_by(bank_id=bank_id, status="embedding").one()
-            chunks = observer.query(DocumentChunk).filter_by(document_id=pending.id).all()
-            assert chunks and contents
-            assert observer.execute(text(
-                "SELECT count(*) FROM document_chunks_fts WHERE document_id=:id"
-            ), {"id": pending.id}).scalar_one() == len(chunks)
-            # 模拟中断留下的向量；可见性必须依赖 SQL ready 状态而非向量存在。
-            collection = vectorstore.get_collection(bank_id)
-            for chunk in chunks:
-                collection.add(
-                    ids=[chunk.id], documents=[chunk.text],
-                    embeddings=[embeddings.embed_one(chunk.text)],
-                    metadatas=[{"chunk_id": chunk.id, "doc_id": pending.id,
-                                "doc_name": pending.name, "chunk_index": chunk.chunk_index}],
-                )
-            observations.append(search(pending.id if document_scope else None))
-        raise embeddings.EmbeddingError("假嵌入失败", "server")
+    add_chunks = vectorstore.add_chunks
 
-    monkeypatch.setattr(embeddings, "embed_texts", fail_after_sql_commit)
+    def fail_after_vector_write(bank, document_id, name, chunks, vectors, *, chunk_ids):
+        add_chunks(bank, document_id, name, chunks, vectors, chunk_ids=chunk_ids)
+        # 模拟旧入库或中断留下的 SQL/FTS，在发布指针前让它们和残留向量同时可见。
+        with type(db)(bind=db.get_bind()) as observer:
+            pending = observer.get(Document, document_id)
+            assert pending.status == "embedding"
+            assert pending.simplified_version is None
+            sql_chunks = [
+                DocumentChunk(
+                    id=chunk_id, bank_id=bank, document_id=document_id,
+                    chunk_index=index, source_version=chunk.meta["source_version"],
+                    text=chunk.text, tokens="导数", char_count=len(chunk.text),
+                )
+                for index, (chunk_id, chunk) in enumerate(zip(chunk_ids, chunks, strict=True))
+            ]
+            observer.add_all(sql_chunks)
+            fts.insert_rows(observer, [
+                {"chunk_id": row.id, "bank_id": bank, "document_id": document_id,
+                 "tokens": row.tokens}
+                for row in sql_chunks
+            ])
+            observer.commit()
+        assert set(chunk_ids) & {
+            hit["chunk_id"] for hit in vectorstore.search(
+                bank, embeddings.embed_one("导数"), len(chunk_ids), doc_id=document_id,
+            )
+        }
+        observations.append(search(document_id if document_scope else None))
+        raise vectorstore.VectorStoreError("write", "InjectedFailure")
+
+    def fail_vector_rollback(*args):
+        raise vectorstore.VectorStoreError("delete", "InjectedFailure")
+
+    monkeypatch.setattr(vectorstore, "add_chunks", fail_after_vector_write)
+    monkeypatch.setattr(vectorstore, "delete_chunks", fail_vector_rollback)
     failed_id = upload_markdown(client, teacher, bank_id, "failed.md")["document_id"]
     db.expire_all()
     assert db.get(Document, failed_id).status == "failed"
     failed_chunks = {
         row.id for row in db.query(DocumentChunk).filter_by(document_id=failed_id).all()
     }
-    assert failed_chunks, "失败切片应保留用于诊断与重建"
+    assert failed_chunks, "故障注入必须留下无发布指针的切片"
     assert db.execute(text(
         "SELECT count(*) FROM document_chunks_fts WHERE document_id=:id"
     ), {"id": failed_id}).scalar_one() == len(failed_chunks)
@@ -249,6 +264,7 @@ def test_search_keeps_ready_results_within_sql_scope(
             DocumentChunk(
                 id=f"{document_id}_scope_{index}", bank_id=owner_bank,
                 document_id=document_id, chunk_index=next_index + index,
+                source_version=document.simplified_version,
                 text=tokens.strip(), tokens=tokens.strip(), char_count=len(tokens.strip()),
             )
             for index in range(max(0, count - len(chunks)))
@@ -287,6 +303,8 @@ def test_search_keeps_ready_results_within_sql_scope(
             DocumentChunk(
                 id=chunk_id, bank_id=chunk_bank, document_id=document_id,
                 chunk_index=1000, text="导数 " * 16, tokens="导数 " * 16, char_count=48,
+                source_version=chunks_by_document[document_id][0].source_version
+                if document_id in chunks_by_document else "unpublished",
             )
             for chunk_id, chunk_bank, document_id in (
                 ("scope_wrong_document_bank", bank_id, foreign_id),
@@ -307,9 +325,10 @@ def test_search_keeps_ready_results_within_sql_scope(
                 for chunk in candidates
             ] + [[1.0, 0.0]],
             metadatas=[
-                {"chunk_id": chunk_id, "bank_id": bank_id, "doc_id": target_id}
-                for chunk_id in [chunk.id for chunk in candidates] + ["scope_orphan"]
-            ],
+                {"chunk_id": chunk.id, "bank_id": bank_id, "doc_id": target_id,
+                 "source_version": chunk.source_version}
+                for chunk in candidates
+            ] + [{"chunk_id": "scope_orphan", "bank_id": bank_id, "doc_id": target_id}],
         )
         fts.insert_rows(db, [
             {"chunk_id": chunk.id, "bank_id": bank_id,

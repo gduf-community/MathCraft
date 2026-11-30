@@ -5,6 +5,7 @@ import { TYPE_LABELS } from '../../constants'
 import { useApp } from '../../store/AppContext'
 import type { TabKey } from '../../store/AppContext'
 import ConfirmDialog from '../ui/ConfirmDialog'
+import { OriginalShortageNotice } from '../ui/OriginalShortageNotice'
 
 const TABS: { key: TabKey; label: string; icon: LucideIcon }[] = [
   { key: 'generate', label: 'Agent出题', icon: MessagesSquare },
@@ -15,7 +16,8 @@ export default function TabBar() {
   const {
     role, activeTab, setActiveTab, startNewChat, clearQuestions, botThinking, chatPauseStatus, sessionLoading,
     confirmBusy, pendingConfirm, generating, generationClearing, questionsClearing,
-    generationRecoveryError, generationSummary, resetGenerationRecovery, retryGenerationCleanup,
+    generationRecoveryError, generationSummary, generationShortage, confirmGenerationShortage, genProgress,
+    resetGenerationRecovery, retryGenerationCleanup,
     questionRevision, revisionBusy, questions,
   } = useApp()
   const revising = activeTab === 'generate' && questionRevision !== null
@@ -110,6 +112,22 @@ export default function TabBar() {
           />
         )}
       </div>
+      {!revising && role === 'teacher' && generationShortage && (
+        <section aria-label="参数化出题结果" className="max-h-[28vh] overflow-y-auto border-b border-line bg-page px-4 pb-3 sm:px-6">
+          <OriginalShortageNotice
+            shortage={generationShortage.shortage}
+            onChoose={generationShortage.canChoose
+              ? choice => void confirmGenerationShortage(generationShortage.requestId, choice)
+              : undefined}
+            disabled={clearDisabled || questionRevision !== null}
+          />
+        </section>
+      )}
+      {!revising && role === 'teacher' && generating && !generationClearing && genProgress && (
+        <p role="status" className="border-b border-line bg-page px-4 py-2 text-sm text-ink-2 sm:px-6">
+          {genProgress.stage} · {genProgress.percent}%
+        </p>
+      )}
       {!revising && role === 'teacher' && generationSummary.length > 0 && (
         <section aria-labelledby="generation-summary-title" className="border-b border-line bg-page px-4 py-3 sm:px-6">
           <h2 id="generation-summary-title" className="text-sm font-semibold text-ink">

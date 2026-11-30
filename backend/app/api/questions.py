@@ -11,6 +11,7 @@ from app.models import Bank, Document, Favorite, Question, User
 from app.models.base import as_utc
 from app.schemas.api import BatchDeleteBody, ChatSavedQuestion, QuestionUpdateBody
 from app.schemas.auth import ErrorResponse
+from app.services.rag.original_source import is_source_edit
 from app.services.generation import question_to_api
 from app.services.rag_settings import assert_mutations_allowed
 
@@ -125,6 +126,15 @@ def update_question(
         raise AppError("QUESTION_UPDATE_VERSION_REQUIRED", "请刷新题卡后再保存", 428)
     if expected is not None and expected != as_utc(q.updated_at):
         raise AppError("QUESTION_UPDATE_CONFLICT", "题目已更新，请刷新后重试", 409)
+    if q.classification == "original":
+        old_options = json.loads(q.options_json or "[]")
+        if is_source_edit(
+            q.type, q.stem, old_options,
+            body.type if body.type is not None else q.type,
+            body.stem if body.stem is not None else q.stem,
+            body.options if body.options is not None else old_options,
+        ):
+            q.classification = "variant"
     if body.type is not None:
         q.type = body.type
     if body.score is not None:

@@ -605,9 +605,12 @@ def get_session(
             ChatMessage.created_at, ChatMessage.id,
         ).all()
     attachments = _attachment_metadata(db, s.id)
+    mode = _normalize_stored_mode(s.mode)
+    shortage = json.loads(s.slot_state_json or "{}").get("original_shortage_pending")
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
-        "mode": _normalize_stored_mode(s.mode),
+        "mode": mode,
+        "original_shortage": shortage if mode == "generate" and isinstance(shortage, dict) else None,
         "revision": revision.preview if revision is not None else None,
         "messages": [
             _history_message(m, attachments.get(m.id, [])) for m in messages
@@ -1038,12 +1041,13 @@ def _run_message(
             raise ChatCanceled
 
     _write_progress(session_id, run_id, 1, "正在准备")
+    shortage_choice = chat_flow.original_shortage_choice(state.slots, body.message)
     detected = (
         run_checked(
             check_canceled, detect_intent, body.message, state.mode,
             api_key=api_key, cancel_check=check_canceled,
         )
-        if body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments)
+        if not shortage_choice and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
     )
     if (not guard_skip and detected["intent"] != state.mode
@@ -1143,7 +1147,7 @@ def _run_message(
         result = base_result(**get_skill(state.mode).run(ctx))
     except chat_flow.NeedConfirmError as exc:
         failure_code = RunErrorCode.NEED_CONFIRM
-        result = base_result(reply=f"材料中原题不足（{exc.available}/{exc.requested}），请调整数量或来源模式")
+        result = base_result(**chat_flow.original_shortage_result(state.slots, exc))
     except LLMError as exc:
         failure_code = error_code(exc)
         result = base_result(reply=friendly_error(exc))
@@ -1204,11 +1208,8 @@ def _run_message(
             result["questions"] = []
             result["generation_error"] = failure_code
             if isinstance(exc, chat_flow.NeedConfirmError):
-                result["slot_state"].pop("source_mode", None)
-                result["done"] = False
-                result["reply"] = switch_prefix + chat_flow.CONFIRM_REPLY.format(
-                    type_label=exc.type_label, available=exc.available, requested=exc.requested,
-                )
+                result.update(chat_flow.original_shortage_result(result["slot_state"], exc))
+                result["reply"] = switch_prefix + result["reply"]
             else:
                 result["reply"] = switch_prefix + friendly_error(exc)
         else:
@@ -1313,6 +1314,7 @@ def _commit_turn(
     s.last_message_at = utcnow()
     s.run_status = "failed" if retryable_failure else "done"
     s.run_progress, s.run_stage = (0, "请求未完成，请重试") if retryable_failure else (100, "")
+    shortage = result.get("original_shortage")
     response = ChatMessageResponse.model_validate({
         "reply": result["reply"], "slot_state": json.loads(s.slot_state_json or "{}"),
         "questions": result["questions"], "done": result["done"], "batch_id": batch_id,
@@ -1320,6 +1322,7 @@ def _commit_turn(
         "mode_changed": not state.preserve_session_state and result.get("mode_changed", False),
         "suggested_template": result.get("suggested_template"), "confirm": result.get("confirm"),
         "revision": preview,
+        "original_shortage": shortage.model_dump(mode="json") if shortage is not None else None,
     })
     if user_message_id is not None:
         response.user_message = _stored_user_message(db, session_id, user_message_id)

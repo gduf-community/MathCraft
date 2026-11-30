@@ -10,6 +10,7 @@ from sqlalchemy import bindparam, text as sql_text
 
 from app.config import settings
 from app.db import SessionLocal
+from app.models.bank import RetrievalSource
 from app.services.rag_runtime import with_snapshot
 from app.services.rag import embeddings, fts, rerank, vectorstore
 from app.services.rag.chunking import ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO
@@ -33,50 +34,48 @@ def _rrf_fuse(dense_hits: list[dict], sparse_hits: list[tuple[str, float]]) -> l
     ][: settings.fused_top_k]
 
 
+_CHUNK_SELECT = (
+    "SELECT c.id AS chunk_id, c.text, COALESCE(c.chunk_type, 'general') AS chunk_type, "
+    "COALESCE(c.section, '') AS section, c.document_id, d.name AS doc_name, "
+    "c.chunk_index, c.source_version, c.page, c.paragraph, :source AS source "
+    "FROM document_chunks c JOIN documents d ON d.id = c.document_id "
+    "AND d.bank_id = c.bank_id WHERE c.bank_id = :bank_id AND "
+)
+
+
 def _fetch_chunks(
-    chunk_ids: list[str], bank_id: str, document_id: str | None = None,
+    chunk_ids: list[str], bank_id: str, document_id: str | None = None, *,
+    source: RetrievalSource = "simplified", version: str | None = None,
 ) -> dict[str, dict]:
-    """分批读取 ready 切片，给 SQLite 的绑定参数上限预留作用域参数。"""
-    if not chunk_ids:
+    """读取当前来源切片或已发布的固定版本，保留检索排序所需的切片 ID。"""
+    unique_ids = list(dict.fromkeys(chunk_ids))
+    if not unique_ids:
         return {}
-    db = SessionLocal()
-    try:
-        unique_ids = list(dict.fromkeys(chunk_ids))
-        chunks: dict[str, dict] = {}
+    query = _CHUNK_SELECT + fts.source_visibility(source, version) + " AND c.id IN :chunk_ids"
+    if document_id is not None:
+        query += " AND c.document_id = :document_id"
+    statement = sql_text(query).bindparams(bindparam("chunk_ids", expanding=True))
+    params = dict(bank_id=bank_id, source=source, version=version, document_id=document_id)
+    chunks: dict[str, dict] = {}
+    with SessionLocal() as db:
         for start in range(0, len(unique_ids), _CHUNK_LOOKUP_BATCH_SIZE):
             batch = unique_ids[start:start + _CHUNK_LOOKUP_BATCH_SIZE]
-            placeholders = ", ".join(f":i{n}" for n in range(len(batch)))
-            params = {f"i{n}": cid for n, cid in enumerate(batch)}
-            params["bank_id"] = bank_id
-            scope = ""
-            if document_id:
-                scope = " AND d.id = :document_id"
-                params["document_id"] = document_id
-            rows = db.execute(
-                sql_text(
-                    "SELECT c.id, c.text, c.chunk_type, c.section, c.document_id, "
-                    "d.name AS doc_name "
-                    "FROM document_chunks c JOIN documents d ON d.id = c.document_id "
-                    "AND d.bank_id = c.bank_id "
-                    f"WHERE c.id IN ({placeholders}) AND c.bank_id = :bank_id "
-                    "AND d.status = 'ready'" + scope
-                ),
-                params,
-            ).fetchall()
-            chunks.update({
-                r[0]: {
-                    "chunk_id": r[0],
-                    "text": r[1],
-                    "chunk_type": r[2] or "general",
-                    "section": r[3] or "",
-                    "document_id": r[4],
-                    "doc_name": r[5] or "",
-                }
-                for r in rows
-            })
-        return chunks
-    finally:
-        db.close()
+            rows = db.execute(statement, {**params, "chunk_ids": batch}).mappings()
+            chunks.update((row["chunk_id"], dict(row)) for row in rows)
+    return chunks
+
+
+def ordered_blocks(
+    bank_id: str, document_id: str, *, source: RetrievalSource, version: str | None = None,
+) -> list[dict]:
+    """按文档顺序返回来源切片，供组装相邻段落或固定版本阅读。"""
+    query = _CHUNK_SELECT + fts.source_visibility(source, version)
+    query += " AND c.document_id = :document_id ORDER BY c.chunk_index"
+    with SessionLocal() as db:
+        rows = db.execute(sql_text(query), {
+            "bank_id": bank_id, "document_id": document_id, "source": source, "version": version,
+        }).mappings()
+        return [dict(row) for row in rows]
 
 
 def _has_source_overlap(current_text: str, next_text: str) -> bool:
@@ -103,17 +102,21 @@ def annotate_source_boundaries(hits: list[dict], bank_id: str) -> list[dict]:
     if not chunk_ids:
         return annotated
 
+    simplified = fts.source_visibility("simplified", None)
+    original = fts.source_visibility("original", None)
     query = sql_text(
         "SELECT c.id, c.document_id, c.text, c.chunk_type, n.chunk_index AS next_index, "
         "CASE WHEN n.bank_id = c.bank_id THEN n.text END AS next_text "
         "FROM document_chunks c JOIN documents d ON d.id = c.document_id "
         "AND d.bank_id = c.bank_id "
         "LEFT JOIN document_chunks n ON n.document_id = c.document_id "
+        "AND n.source_version = c.source_version "
         "AND n.chunk_index = ("
         "    SELECT MIN(s.chunk_index) FROM document_chunks s "
-        "    WHERE s.document_id = c.document_id AND s.chunk_index > c.chunk_index"
+        "    WHERE s.document_id = c.document_id AND s.source_version = c.source_version "
+        "    AND s.chunk_index > c.chunk_index"
         ") "
-        "WHERE c.id IN :chunk_ids AND c.bank_id = :bank_id AND d.status = 'ready'"
+        f"WHERE c.id IN :chunk_ids AND c.bank_id = :bank_id AND ({simplified} OR {original})"
     ).bindparams(bindparam("chunk_ids", expanding=True))
 
     boundaries: dict[str, tuple[str, str]] = {}
@@ -152,6 +155,9 @@ def dense_search(
     query_embedding: list[float],
     top_k: int,
     document_id: str | None = None,
+    *,
+    source: RetrievalSource = "simplified",
+    version: str | None = None,
 ) -> list[dict]:
     """校验 SQL 发布状态并补召回，避免未发布或孤立向量占用 top_k。"""
     candidate_k = top_k
@@ -159,8 +165,13 @@ def dense_search(
         candidates = vectorstore.search(
             bank_id, query_embedding, top_k=candidate_k, doc_id=document_id,
         )
-        visible = _fetch_chunks([hit["chunk_id"] for hit in candidates], bank_id, document_id)
-        hits = [hit for hit in candidates if hit["chunk_id"] in visible]
+        visible = _fetch_chunks(
+            [hit["chunk_id"] for hit in candidates], bank_id, document_id,
+            source=source, version=version,
+        )
+        hits = [
+            {**hit, **visible[hit["chunk_id"]]} for hit in candidates if hit["chunk_id"] in visible
+        ]
         if len(hits) >= top_k or len(candidates) < candidate_k:
             return hits[:top_k]
         candidate_k *= 2
@@ -178,8 +189,10 @@ def hybrid_retrieve(
     rerank_top_k: int | None = None,
     *,
     skip_rerank: bool = False,
+    source: RetrievalSource = "simplified",
+    version: str | None = None,
 ) -> dict:
-    """仅召回 ready 切片；默认执行重排，skip_rerank 显式跳过重排服务调用。"""
+    """仅召回指定来源的已发布切片；默认执行重排，skip_rerank 显式跳过重排服务调用。"""
     dense_k = dense_top_k or settings.dense_top_k
     sparse_k = sparse_top_k or settings.sparse_top_k
     fused_k = fused_top_k or settings.fused_top_k
@@ -190,21 +203,27 @@ def hybrid_retrieve(
     dense_hits: list[dict] = []
     try:
         vec = embeddings.embed_one(dense_query)
-        dense_hits = dense_search(bank_id, vec, top_k=dense_k, document_id=document_id)
+        dense_hits = dense_search(
+            bank_id, vec, top_k=dense_k, document_id=document_id,
+            source=source, version=version,
+        )
     except embeddings.EmbeddingError:
         dense_hits = []
 
     # 稀疏：BM25，始终用原始查询
     sparse_hits: list[tuple[str, float]] = []
     try:
-        sparse_hits = fts.search(bank_id, query, top_k=sparse_k, document_id=document_id)
+        sparse_hits = fts.search(
+            bank_id, query, top_k=sparse_k, document_id=document_id,
+            source=source, version=version,
+        )
     except Exception:
         sparse_hits = []
 
     # 融合前再次核对全部候选，四段响应都不得保留已失效的 hit。
     chunk_map = _fetch_chunks(
         [hit["chunk_id"] for hit in dense_hits] + [cid for cid, _ in sparse_hits],
-        bank_id, document_id,
+        bank_id, document_id, source=source, version=version,
     )
     dense_hits = [hit for hit in dense_hits if hit["chunk_id"] in chunk_map]
     sparse_hits = [(cid, score) for cid, score in sparse_hits if cid in chunk_map]
@@ -232,7 +251,31 @@ def hybrid_retrieve(
     }
 
 
-def retrieve_for_generation(bank_id: str, query: str, document_id: str | None, hyde_text: str | None) -> list[dict]:
-    """出题用入口：返回重排后的最终参考片段。"""
-    result = hybrid_retrieve(bank_id, query, document_id=document_id, hyde_text=hyde_text)
+def retrieve_for_generation(
+    bank_id: str, query: str, document_id: str | None, hyde_text: str | None, *,
+    source: RetrievalSource = "simplified", version: str | None = None,
+) -> list[dict]:
+    """返回特定来源的重排结果。"""
+    result = hybrid_retrieve(
+        bank_id, query, document_id=document_id, hyde_text=hyde_text,
+        source=source, version=version,
+    )
     return result["reranked"]
+
+
+def sparse_search(
+    bank_id: str, query: str, top_k: int, document_id: str | None = None, *,
+    source: RetrievalSource = "simplified", version: str | None = None,
+) -> list[dict]:
+    """为 BM25 命中补充已发布切片的出处。"""
+    sparse_hits = fts.search(
+        bank_id, query, top_k, document_id, source=source, version=version,
+    )
+    visible = _fetch_chunks(
+        [chunk_id for chunk_id, _ in sparse_hits], bank_id, document_id,
+        source=source, version=version,
+    )
+    return [
+        {**visible[chunk_id], "bm25": score}
+        for chunk_id, score in sparse_hits if chunk_id in visible
+    ]

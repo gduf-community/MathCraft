@@ -4,13 +4,15 @@ import { Latex } from '../../../lib/latex'
 import { useApp } from '../../../store/AppContext'
 import type { Question, QuestionRevision } from '../../../types'
 import ConfirmDialog from '../../ui/ConfirmDialog'
+import { QuestionSource } from '../../ui/QuestionSource'
 
 export function RevisionQuestion({ question }: { question: Question }) {
   return (
     <div className="min-w-0 space-y-3 break-words text-sm leading-6 text-ink [&_.katex-display]:overflow-x-auto">
-      <p className="text-xs text-ink-2">
-        {TYPE_LABELS[question.type]} · {question.difficulty} · {question.score} 分
-      </p>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-2">
+        <span>{TYPE_LABELS[question.type]} · {question.difficulty} · {question.score} 分</span>
+        <QuestionSource question={question} />
+      </div>
       <div className="whitespace-pre-wrap"><Latex text={question.stem} /></div>
       {question.options.length > 0 && (
         <ul className="space-y-1">

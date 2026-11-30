@@ -1,5 +1,7 @@
 /** 题库真实 API 适配层：保留题库页原有数据结构，数据全部来自后端。 */
 import type { ApiBank, ApiBankMember, ApiDocument } from './backend'
+import type { DocumentSourceAvailability } from '../types'
+import { mapDocumentSourceAvailability } from './documentSourceAvailability'
 import { assertCurrentSession, getSessionGeneration } from './session'
 import {
   createBank as createBankApi,
@@ -31,12 +33,14 @@ export interface BankDoc {
   name: string
   format: string
   size: string
+  isScanned: boolean
   status?: string
   /** 当前处理阶段描述（如「正在解析文档」「OCR 完成，正在切片」） */
   stage?: string | null
   progress?: number
   errorMessage?: string | null
   ocrStatus?: string | null
+  sourceAvailability?: DocumentSourceAvailability
 }
 
 export interface BankMember {
@@ -85,11 +89,13 @@ function mapDoc(d: ApiDocument): BankDoc {
     name: d.name,
     format: d.format,
     size: formatFileSize(d.size_bytes),
+    isScanned: d.is_scanned,
     status: d.status,
     stage: d.stage,
     progress: d.progress,
     errorMessage: d.error_message,
     ocrStatus: d.ocr_status,
+    sourceAvailability: mapDocumentSourceAvailability(d),
   }
 }
 

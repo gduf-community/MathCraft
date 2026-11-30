@@ -183,6 +183,7 @@ def _document_paths(doc: Document) -> list[str]:
         paths.append(original["rel"])
     simplified = settings.upload_path() / doc.bank_id / f"{doc.id}_simplified.md"
     paths.extend((simplified.as_posix(), simplified.with_suffix(".manifest.json").as_posix()))
+    paths.extend(path.as_posix() for path in simplified.parent.glob(f"{doc.id}_src_*.md"))
     return paths
 
 

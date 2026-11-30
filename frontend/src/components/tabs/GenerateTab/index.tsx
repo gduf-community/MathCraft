@@ -2,13 +2,19 @@ import { useEffect, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
 import { Bot, Copy, Download, FileText, Image, Loader2, Paperclip, Pencil, RotateCcw } from 'lucide-react'
 import { downloadChatAttachment } from '../../../api/backend'
-import type { ChatAttachment } from '../../../types'
+import type { ChatAttachment, OriginalShortageChoice } from '../../../types'
 import { CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
 import { Latex } from '../../../lib/latex'
+import { OriginalShortageNotice } from '../../ui/OriginalShortageNotice'
 import RobotAvatar from './RobotAvatar'
 import ChatInput from './ChatInput'
 import { QuestionRevisionPanel, RevisionQuestion } from './QuestionRevisionPanel'
+
+const SHORTAGE_REPLIES: Record<OriginalShortageChoice, string> = {
+  original_only: '只交付可用原题',
+  fill_with_variants: '同意用变式题补齐缺额',
+}
 
 function MessageAttachment({ sessionId, attachment }: { sessionId: string; attachment: ChatAttachment }) {
   const { showToast } = useApp()
@@ -60,6 +66,7 @@ export default function GenerateTab() {
     messages, botThinking, profile, retryChat, editChat, activeSessionId, failedChatTurns, questionRevision,
     showToast, chatProgress, chatStartedAt, addChatAttachments, pendingConfirm, confirmBusy,
     sessionLoading, questionsClearing, generating, generationRecoveryError, chatStatusUnconfirmed,
+    chatPauseStatus, sendChat, sessionMode,
   } = useApp()
   const showWelcome = !questionRevision && messages.length === 0 && !botThinking
     && pendingConfirm === null && !sessionLoading
@@ -171,7 +178,17 @@ export default function GenerateTab() {
                             ))}
                           </ul>
                         ) : null}
-                        {m.role === 'assistant' ? <Latex text={m.text} /> : m.text}
+                        {m.role === 'assistant' && m.original_shortage
+                          ? (
+                            <OriginalShortageNotice
+                              shortage={m.original_shortage}
+                              onChoose={i === lastAssistantIndex ? (choice) => {
+                                void sendChat(SHORTAGE_REPLIES[choice], [], { mode: sessionMode, consumeDraft: false })
+                              } : undefined}
+                              disabled={interactionBusy || chatPauseStatus !== null}
+                            />
+                          )
+                          : m.role === 'assistant' ? <Latex text={m.text} /> : m.text}
                       </div>
                       {m.revision && (
                         <details className="mt-2 min-w-0 rounded-xl border border-line bg-white">

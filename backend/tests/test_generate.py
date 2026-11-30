@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.models import Document
 from app.models.base import new_id
+from app.schemas.question import Difficulty, OriginalAvailability, QuestionType
 from app.services import generation
 from app.services.rag import llm, question_gen
 from conftest import create_bank, upload_markdown
@@ -241,3 +242,25 @@ def test_generation_confirmation_preserves_counts_without_exception_text(
     assert error["requested"] == 2
     assert error["message"]
     assert marker not in response.text + caplog.text
+
+
+
+def test_sync_generation_reports_structured_shortage_from_delivery(client, teacher, monkeypatch):
+    bank, doc = _setup(client, teacher)
+
+    def fail(*args, **kwargs):
+        raise question_gen.NeedConfirmError.from_groups("导数", [
+            OriginalAvailability(
+                type=QuestionType.single, difficulty=Difficulty.mid, requested=2,
+                available=1, items=[], reasons={"题设不足": 1},
+            ),
+        ])
+
+    monkeypatch.setattr(question_gen, "generate_questions", lambda *args, **kwargs: [])
+    monkeypatch.setattr(generation, "review_generated_questions", fail)
+    response = client.post("/api/generate", headers=teacher, json=_body(bank, doc))
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "NEED_CONFIRM"
+    assert detail["original_shortage"]["scope"] == "导数"
+    assert detail["original_shortage"]["groups"][0]["reasons"] == {"题设不足": 1}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from '../api/backend'
 import { DIFFICULTIES, TYPE_ORDER } from '../constants'
+import type { OriginalShortage, OriginalShortageChoice } from '../types'
 
 interface PendingGeneration {
   requestId: string
@@ -12,6 +13,12 @@ interface PendingGeneration {
   sessionId: string | null
   body: api.GenerateBody | null
   cleanupCaptured: boolean
+}
+
+export interface GenerationShortage {
+  requestId: string
+  shortage: OriginalShortage
+  canChoose: boolean
 }
 
 class GenerationRecoveryError extends Error {}
@@ -38,10 +45,15 @@ function requestBody(value: unknown): api.GenerateBody | null {
     if (!isRecord(item)) return null
     const type = TYPE_ORDER.find(type => type === item.type)
     if (!type || typeof item.count !== 'number' || !Number.isInteger(item.count) || item.count < 1) return null
-    types.push({ type, count: item.count })
+    const itemDifficulty = DIFFICULTIES.find(difficulty => difficulty === item.difficulty)
+    if (item.difficulty != null && !itemDifficulty) return null
+    types.push({ type, count: item.count, difficulty: itemDifficulty })
   }
   if (value.scope !== undefined && typeof value.scope !== 'string') return null
+  if (value.doc_name !== undefined && typeof value.doc_name !== 'string') return null
   if (value.source_mode !== undefined && typeof value.source_mode !== 'string') return null
+  const choice = value.original_shortage_choice
+  if (choice !== undefined && choice !== 'original_only' && choice !== 'fill_with_variants') return null
   if (value.existing_stems !== undefined && (!Array.isArray(value.existing_stems)
     || !value.existing_stems.every((stem: unknown) => typeof stem === 'string'))) return null
   const existingQuestions: api.QuestionPreview[] = []
@@ -61,7 +73,8 @@ function requestBody(value: unknown): api.GenerateBody | null {
     }
   }
   return { bank_id: value.bank_id, document_id: value.document_id, types, difficulty,
-    scope: value.scope, source_mode: value.source_mode, existing_stems: value.existing_stems,
+    scope: value.scope, source_mode: value.source_mode, original_shortage_choice: choice, doc_name: value.doc_name,
+    existing_stems: value.existing_stems,
     existing_questions: value.existing_questions === undefined ? undefined : existingQuestions }
 }
 
@@ -107,6 +120,16 @@ export function useGenerationTask(
   const [generationRecoveryError, setRecoveryError] = useState<string | null>(null)
   const [genProgress, setProgress] = useState<{ percent: number; stage: string } | null>(null)
   const [generationSummary, setGenerationSummary] = useState<api.GenerationReviewGroup[]>([])
+  const [generationShortage, setGenerationShortage] = useState<GenerationShortage | null>(null)
+  const showResult = useCallback((operation: PendingGeneration, state: api.GenerateProgress) => {
+    const shortage = state.error?.original_shortage
+    setGenerationSummary(state.review?.groups ?? [])
+    setGenerationShortage(shortage ? {
+      requestId: operation.requestId,
+      shortage,
+      canChoose: operation.body?.source_mode === 'original',
+    } : null)
+  }, [])
   const assertActive = useCallback(() => {
     if (!sessionIsCurrent()) throw new Error('会话已结束，请重新登录后恢复任务')
   }, [sessionIsCurrent])
@@ -175,7 +198,7 @@ export function useGenerationTask(
         operation.finished = true
         save(operation)
         if (!cancel && state.status !== 'canceled') {
-          setGenerationSummary(state.review?.groups ?? [])
+          showResult(operation, state)
         }
         return state
       }
@@ -196,7 +219,7 @@ export function useGenerationTask(
         await delay()
       }
     }
-  }, [assertActive, locate, save])
+  }, [assertActive, locate, save, showResult])
 
   const clear = useCallback((ids: string[], sessionId: string | null): Promise<void> => {
     if (clearFlight.current) return clearFlight.current
@@ -213,6 +236,7 @@ export function useGenerationTask(
       setGenerating(true)
       setGenerationClearing(true)
       setGenerationSummary([])
+      setGenerationShortage(null)
       setProgress({ percent: 0, stage: '正在取消，等待后台退出…' })
       try {
         if (!operation.rejected && !operation.cleanupCaptured) {
@@ -262,7 +286,10 @@ export function useGenerationTask(
     return flight
   }, [assertActive, generationRecoveryError, onDeleted, poll, save, sessionIsCurrent])
 
-  const start = useCallback(async (body: api.GenerateBody) => {
+  const start = useCallback(async (
+    body: api.GenerateBody,
+    retry?: { operation: PendingGeneration; notice: GenerationShortage },
+  ) => {
     assertActive()
     if (!userId || !loaded.current || clearFlight.current
       || (pending.current && (!pending.current.finished || pending.current.clearing))) {
@@ -278,6 +305,7 @@ export function useGenerationTask(
     save(operation)
     setGenerating(true)
     setGenerationSummary([])
+    setGenerationShortage(null)
     setProgress({ percent: 0, stage: '准备生成' })
     try {
       try {
@@ -301,8 +329,15 @@ export function useGenerationTask(
       if (operation.clearing) return null
       return await poll(operation, false)
     } catch (error) {
-      if (sessionIsCurrent() && pending.current === operation && error instanceof GenerationRecoveryError) {
-        setRecoveryError(error.message)
+      if (sessionIsCurrent() && pending.current === operation && !operation.clearing) {
+        if (retry && operation.rejected) {
+          save(retry.operation)
+          setGenerationShortage(retry.notice)
+          setGenerating(false)
+          setProgress(null)
+        } else if (error instanceof GenerationRecoveryError) {
+          setRecoveryError(error.message)
+        }
       }
       throw error
     } finally {
@@ -313,6 +348,21 @@ export function useGenerationTask(
     }
   }, [assertActive, poll, save, sessionIsCurrent, userId])
 
+  const chooseGenerationShortage = useCallback(async (requestId: string, choice: OriginalShortageChoice) => {
+    const operation = pending.current
+    if (!generationShortage || generationShortage.requestId !== requestId
+      || !generationShortage.shortage.choices.includes(choice)
+      || operation?.requestId !== requestId || operation.body?.source_mode !== 'original'
+      || !operation.finished || operation.clearing || !userId) return null
+    if (readPending(userId)?.requestId !== requestId) {
+      throw new Error('上次出题已在其他页面更新，请刷新后查看')
+    }
+    return start(
+      { ...operation.body, original_shortage_choice: choice },
+      { operation, notice: generationShortage },
+    )
+  }, [generationShortage, start, userId])
+
   const resetGenerationRecovery = useCallback(() => {
     assertActive()
     if (!generationRecoveryError) return
@@ -321,6 +371,7 @@ export function useGenerationTask(
     setRecoveryError(null)
     setGenerating(false)
     setGenerationClearing(false)
+    setGenerationShortage(null)
     setProgress(null)
   }, [assertActive, generationRecoveryError, save])
 
@@ -341,7 +392,7 @@ export function useGenerationTask(
             try {
               const state = await api.getGenerationProgress(taskId)
               if (canRestore() && state.done && state.execution_finished && state.status !== 'canceled') {
-                setGenerationSummary(state.review?.groups ?? [])
+                showResult(operation, state)
               }
               return
             } catch (error) {
@@ -374,9 +425,9 @@ export function useGenerationTask(
         }
       }
     })()
-  }, [clear, poll, sessionIsCurrent, userId])
+  }, [clear, poll, sessionIsCurrent, showResult, userId])
 
   const isClearing = useCallback(() => pending.current?.clearing ?? false, [])
   return { generating, generationClearing, generationRecoveryError, resetGenerationRecovery,
-    genProgress, generationSummary, start, clear, isClearing }
+    genProgress, generationSummary, generationShortage, chooseGenerationShortage, start, clear, isClearing }
 }

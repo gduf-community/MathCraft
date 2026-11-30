@@ -4,7 +4,29 @@ import type { ReactNode } from 'react'
 import { useId, useRef, useState } from 'react'
 import { FileUp } from 'lucide-react'
 import type { BankDoc } from '../../../api/banks'
+import { openPdfDocument } from '../../../api/documentPreview'
+import { useToast } from '../../../store/ToastContext'
 import { DOCUMENT_ACCEPT } from './uploadFiles'
+
+export function OriginalPdfButton({ bankId, doc, disabled }: { bankId: string; doc: BankDoc; disabled: boolean }) {
+  const { showToast } = useToast()
+  if (!doc.isScanned || doc.format.toUpperCase() !== 'MD' || doc.sourceAvailability?.original !== true) return null
+  return (
+    <button
+      type="button"
+      aria-label={`查看原始 PDF：${doc.name}`}
+      disabled={disabled}
+      onClick={() => {
+        void openPdfDocument(bankId, doc.id, 'original').catch((error: unknown) => {
+          showToast(error instanceof Error ? error.message : '打开原始 PDF 失败', 'error')
+        })
+      }}
+      className="min-h-11 rounded px-2 text-xs font-medium text-primary underline hover:bg-primary-weak focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
+    >
+      查看原始 PDF
+    </button>
+  )
+}
 
 /** 原生按钮提供键盘选择入口；拖放只由虚线区接收。 */
 export function DocumentDropZone({

@@ -16,7 +16,8 @@ import type { BankDoc, ManagedBank } from '../../../api/banks'
 import { openPdfDocument } from '../../../api/documentPreview'
 import { assertCurrentSession, getSessionGeneration } from '../../../api/session'
 import { useApp } from '../../../store/AppContext'
-import { Avatar, DocumentDropZone, DocumentFailure, FormatBadge, SectionTitle } from './shared'
+import { Avatar, DocumentDropZone, DocumentFailure, FormatBadge, OriginalPdfButton, SectionTitle } from './shared'
+import { DocumentSources } from '../../ui/DocumentSources'
 import { useDocUpload } from './useDocUpload'
 import { useDocDeletion } from './useDocDeletion'
 import DocPreviewModal from './DocPreviewModal'
@@ -218,6 +219,10 @@ export default function BankViewModal({
                   )}
                     </div>
                     {!deleting && !deletingNow && ['DOCX', 'XLSX'].includes(d.format.toUpperCase()) && <p className="mt-1 text-xs text-ink-3">暂不支持内联预览，请使用下载按钮。</p>}
+                    <div className="flex flex-wrap items-center gap-x-2">
+                      <DocumentSources availability={d.sourceAvailability} />
+                      <OriginalPdfButton bankId={bank.id} doc={d} disabled={deleting || deletingNow} />
+                    </div>
                     <DocumentFailure doc={d} onRetry={bank.canUpload && !deletingNow ? async () => {
                       try {
                         await bankApi.reprocessDoc(bank.id, d.id)
