@@ -40,19 +40,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+function storedDifficulty(value: unknown): api.GenerateBody['difficulty'] | undefined {
+  return value === '地狱' ? '高' : DIFFICULTIES.find(item => item === value)
+}
+
 function requestBody(value: unknown): api.GenerateBody | null {
   if (!isRecord(value) || typeof value.bank_id !== 'string'
     || typeof value.document_id !== 'string' || !Array.isArray(value.types)) return null
-  const difficulty = DIFFICULTIES.find(item => item === value.difficulty)
+  const difficulty = storedDifficulty(value.difficulty)
   if (!difficulty) return null
   const types: api.GenerateBody['types'] = []
   for (const item of value.types) {
     if (!isRecord(item)) return null
     const type = TYPE_ORDER.find(type => type === item.type)
     if (!type || typeof item.count !== 'number' || !Number.isInteger(item.count) || item.count < 1) return null
-    const itemDifficulty = DIFFICULTIES.find(difficulty => difficulty === item.difficulty)
-    if (item.difficulty != null && !itemDifficulty) return null
-    types.push({ type, count: item.count, difficulty: itemDifficulty })
+    const typeDifficulty = storedDifficulty(item.difficulty)
+    if (item.difficulty != null && !typeDifficulty) return null
+    types.push({ type, count: item.count, ...(typeDifficulty ? { difficulty: typeDifficulty } : {}) })
   }
   if (value.scope !== undefined && typeof value.scope !== 'string') return null
   if (value.doc_name !== undefined && typeof value.doc_name !== 'string') return null

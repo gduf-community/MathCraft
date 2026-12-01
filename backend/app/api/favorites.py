@@ -8,6 +8,7 @@ from app.errors import AppError
 from app.models import Document, Favorite, FavoriteGroup, Question, User
 from app.models.base import new_id
 from app.schemas.api import FavoriteAddBody, FavoriteGroupBody, FavoriteMoveBody
+from app.schemas.question import difficulty_filter_values
 from app.services.generation import question_to_api
 
 router = APIRouter(prefix="/api", tags=["favorites"])
@@ -133,7 +134,7 @@ def list_favorites(
     if type:
         q = q.filter(Question.type == type)
     if difficulty:
-        q = q.filter(Question.difficulty == difficulty)
+        q = q.filter(Question.difficulty.in_(difficulty_filter_values(difficulty)))
     rows = q.order_by(Favorite.created_at.desc()).all()
     doc_ids = {row.document_id for _fav, row in rows}
     doc_names = (

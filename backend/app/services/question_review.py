@@ -43,19 +43,19 @@ from app.services.phoenix_tracing import TracingThreadPoolExecutor as ThreadPool
 
 logger = logging.getLogger("app.review")
 
-# 加权总分到档位的映射：1—2 低，2—3 中，3—4 高，4—5 地狱
+# 加权总分到档位的映射：[1, 2) 低，[2, 3) 中，[3, 5] 高
 TIER_RANGES: dict[Difficulty, tuple[float, float]] = {
     Difficulty.low: (1.0, 2.0),
     Difficulty.mid: (2.0, 3.0),
-    Difficulty.high: (3.0, 4.0),
-    Difficulty.hell: (4.0, 5.0),
+    Difficulty.high: (3.0, 5.0),
 }
 # 定向修补的目标档参数
 TIER_PARAMS: dict[Difficulty, str] = {
     Difficulty.low: "步骤 1—2 步、只考 1 个知识点、计算量小、不设陷阱",
     Difficulty.mid: "步骤 2—3 步、综合 2 个知识点、计算量中等、至多 1 个常见易错点",
-    Difficulty.high: "步骤 3—5 步、综合 3 个知识点、计算量偏大、至少 1 个真实陷阱",
-    Difficulty.hell: "步骤 4 步以上、综合 3 个以上知识点、计算量大、至少 2 个陷阱、解法非常规",
+    Difficulty.high: (
+        "步骤通常 3 步以上、综合多个知识点，需要转化、分类讨论或较复杂的计算，合理设置真实易错点"
+    ),
 }
 
 EVAL_PROMPT = """你是独立数学审题人。给定一道题、它所属的知识点范围和目标难度档，请先独立解题，再评分。
@@ -73,16 +73,16 @@ EVAL_PROMPT = """你是独立数学审题人。给定一道题、它所属的知
 
 难度总分 = (20×steps + 20×abstraction + 15×computation + 15×trap) / 70。
 knowledge 和 unique 用于质量审核。
-判定档：[1, 2) 低，[2, 3) 中，[3, 4) 高，[4, 5] 地狱。
+判定档：[1, 2) 低，[2, 3) 中，[3, 5] 高。
 一票否决：不可解、答案不确定、超纲、题干歧义，此时 passed 必须为 false。
-methods 写出关键解法。目标档为「高」或「地狱」时，提供两种解法或一种数值验证。
+methods 写出关键解法。目标档为「高」时，提供两种解法或一种数值验证。
 
 只输出 JSON，包含以下评分字段：
 {"independentAnswer": "独立解出的答案",
  "scores": {"knowledge": 1, "steps": 1, "abstraction": 1,
             "computation": 1, "trap": 1, "unique": 1},
  "total": 难度总分（保留两位小数）,
- "tier": "低|中|高|地狱",
+ "tier": "低|中|高",
  "defectCodes": ["K|S|C|T|A|O"],
  "primarySuggestion": "参数级修改建议",
  "methods": ["解法或验证一", "解法或验证二"],
@@ -378,14 +378,12 @@ def _drop_duplicates(
 
 
 def tier_of(total: float) -> Difficulty:
-    """加权总分映射到档位，4 分及以上算地狱。"""
+    """按加权总分划分低、中、高三档。"""
     if total < TIER_RANGES[Difficulty.mid][0]:
         return Difficulty.low
     if total < TIER_RANGES[Difficulty.high][0]:
         return Difficulty.mid
-    if total < TIER_RANGES[Difficulty.hell][0]:
-        return Difficulty.high
-    return Difficulty.hell
+    return Difficulty.high
 
 
 def in_target(total: float, target: Difficulty) -> bool:

@@ -95,6 +95,8 @@ def main() -> int:
         "参数化确认携带 `original_shortage_choice` 和服务端返回的 `original_shortage_request_id`，",
         "异步确认使用新的 `request_id`。会话详情通过消息 ID 恢复对应确认卡。\n\n",
         "参数化出题完成后，轮询响应的 `review.groups` 按题型和目标难度汇总交付与缺额。",
+        "对话和参数化出题的难度统一为低、中、高。旧值「地狱」按高档兼容，",
+        "题目和收藏的高档筛选也包含历史地狱档题目。",
         "旧同步出题默认返回题目数组，设置 `include_review=true` 时返回 `questions` 与 `review`。",
         "候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。",
         "对话消息和参数化出题可通过 `existing_questions` 提交最多 200 道已展示题目，",

@@ -58,11 +58,40 @@ class QuestionType(str, Enum):
     essay = "essay"        # 简答题
 
 
+LEGACY_HIGH_DIFFICULTY = "地狱"
+
+
 class Difficulty(str, Enum):
     low = "低"
     mid = "中"
     high = "高"
-    hell = "地狱"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "Difficulty | None":
+        """Read old persisted and requested values as the current high tier."""
+        return cls.high if value == LEGACY_HIGH_DIFFICULTY else None
+
+
+def normalize_difficulty(value: str) -> str:
+    """Expose the current tier for historical rows without rewriting stored values."""
+    return Difficulty.high.value if value == LEGACY_HIGH_DIFFICULTY else value
+
+
+def difficulty_filter_values(value: str) -> tuple[str, ...]:
+    """Include historical top-tier rows when querying the current high tier."""
+    difficulty = normalize_difficulty(value)
+    if difficulty == Difficulty.high.value:
+        return difficulty, LEGACY_HIGH_DIFFICULTY
+    return (difficulty,)
+
+
+def normalize_review_difficulty(
+    review: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Map the historical tier in saved review details to the current high tier."""
+    if isinstance(review, dict) and review.get("tier") == LEGACY_HIGH_DIFFICULTY:
+        return {**review, "tier": Difficulty.high.value}
+    return review
 
 
 class OptionItem(BaseModel):
@@ -170,6 +199,8 @@ class Question(BaseModel):
         for key in ("blueprint", "selfCheck", "difficultyReview"):
             if key in out:
                 out[key] = _as_dict(out[key])
+        if "difficultyReview" in out:
+            out["difficultyReview"] = normalize_review_difficulty(out["difficultyReview"])
         if "scoringPoints" in out:
             out["scoringPoints"] = _as_str_list(out["scoringPoints"])
         options = out.get("options")

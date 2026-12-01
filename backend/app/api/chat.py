@@ -56,6 +56,7 @@ from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import TYPE_LABELS
 from app.services.rag.skills import ChatContext, get_skill
+from app.services.rag.slots import normalize_difficulty_slots
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -341,7 +342,7 @@ def _end_failed_run(
 def _paused_response(session: ChatSession | None) -> ChatMessageResponse:
     return ChatMessageResponse.model_validate({
         "reply": chat_flow.PAUSED_REPLY, "questions": [], "done": False, "batch_id": None,
-        "slot_state": json.loads(session.slot_state_json or "{}") if session else {},
+        "slot_state": normalize_difficulty_slots(json.loads(session.slot_state_json or "{}")) if session else {},
         "kind": "reply", "mode": _normalize_stored_mode(session.mode if session else None),
         "mode_changed": False, "suggested_template": None, "confirm": None,
     })
@@ -443,6 +444,7 @@ def _request_response(
     if result is not None:
         if chat_question_revision.read_state(db, s, user, history=True) is None:
             resolve_bank_access(db, user, s.bank_id)
+        result.slot_state = normalize_difficulty_slots(result.slot_state)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
     response = ChatRequestResponse(
@@ -980,7 +982,7 @@ def _run_message(
     base_mode = retry_input.session_mode if retry_input is not None else s.mode
     slots = retry_input.slot_state if retry_input is not None else json.loads(s.slot_state_json or "{}")
     state = _TurnState(
-        slots=slots, mode=_normalize_stored_mode(base_mode),
+        slots=normalize_difficulty_slots(slots), mode=_normalize_stored_mode(base_mode),
         pending_message=s.pending_message,
         pending_images=json.loads(s.pending_images_json or "[]"),
         pending_user_message_id=s.pending_user_message_id,

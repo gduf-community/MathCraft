@@ -1,6 +1,7 @@
 """出题、题目、收藏、对话的请求模型。"""
 import base64
 from binascii import Error as Base64Error
+from collections import Counter
 from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
@@ -18,7 +19,7 @@ class TypeCountBody(BaseModel):
     # 高压长任务：单题型上限放宽到 100，与 TypeCount 一致
     count: int = Field(ge=1, le=100)
     # 题型级难度；缺省回退整体 difficulty
-    difficulty: str | None = Field(default=None, pattern="^(低|中|高|地狱)$")
+    difficulty: Difficulty | None = None
 
 
 class GenerateStartBody(BaseModel):
@@ -27,7 +28,7 @@ class GenerateStartBody(BaseModel):
     bank_id: str = Field(default="", max_length=40)
     document_id: str = Field(default="", max_length=40)
     types: list[TypeCountBody] = Field(min_length=1)
-    difficulty: str = Field(default="中", pattern="^(低|中|高|地狱)$")
+    difficulty: Difficulty = Difficulty.mid
     scope: str = Field(default="", max_length=512)
     source_mode: str = Field(default="variant_data", pattern="^(original|variant_data|variant_context|new)$")
     original_shortage_choice: OriginalShortageChoice | None = None
@@ -66,6 +67,32 @@ class GenerationReviewStats(BaseModel):
     regenerated: int
     solved: int
     groups: list[GenerationReviewGroup] | None = None
+
+    @field_validator("groups")
+    @classmethod
+    def _merge_equivalent_groups(
+        cls, groups: list[GenerationReviewGroup] | None,
+    ) -> list[GenerationReviewGroup] | None:
+        """Add the old high and top-tier quotas when both map to high."""
+        if groups is None:
+            return None
+        by_tier: dict[tuple[QuestionType, Difficulty], GenerationReviewGroup] = {}
+        for group in groups:
+            key = (group.type, group.difficulty)
+            if previous := by_tier.get(key):
+                rejections = Counter(previous.rejections)
+                rejections.update(group.rejections)
+                events = Counter(previous.generation_events)
+                events.update(group.generation_events)
+                group = group.model_copy(update={
+                    "requested": previous.requested + group.requested,
+                    "delivered": previous.delivered + group.delivered,
+                    "missing": previous.missing + group.missing,
+                    "rejections": dict(rejections),
+                    "generation_events": dict(events),
+                })
+            by_tier[key] = group
+        return list(by_tier.values())
 
 
 class GenerateSyncResult(BaseModel):
@@ -129,7 +156,7 @@ class QuestionUpdateBody(BaseModel):
     expected_updated_at: AwareDatetime | None = None
     type: str | None = Field(default=None, pattern="^(single|multiple|judge|blank|compute|essay)$")
     score: int | None = Field(default=None, ge=1, le=100)
-    difficulty: str | None = Field(default=None, pattern="^(低|中|高|地狱)$")
+    difficulty: Difficulty | None = None
     stem: str | None = Field(default=None, min_length=1)
     options: list[dict] | None = None
     answer: str | None = None

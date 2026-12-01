@@ -530,6 +530,27 @@ export async function runGenerationTaskCases({providerCase, settleRender}) {
     finished:false, rejected:false, clearing:true, questionIds:[], sessionId:null, body, ...overrides})
   const taskCase = (name, run) => providerCase(name, run, 'task')
 
+  await taskCase('legacy fourth-tier recovery replays the same request as high difficulty', async page => {
+    const operation = persisted({taskId:null, clearing:false, body:{
+      ...body, difficulty:'地狱', types:[{...body.types[0], difficulty:'地狱'}],
+    }})
+    await page.evaluate(record => {
+      const h = window.mergeHarness
+      localStorage.setItem('mathcraft-generation:A', JSON.stringify(record))
+      h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
+      h.backend.startGeneration = () => ({task_id:'replayed-task'})
+      h.held.getGenerationProgress = true
+      h.generation++
+      window.remountMerge()
+    }, operation)
+    await page.waitForFunction(() => window.mergeHarness.pending.getGenerationProgress?.length === 1)
+    const starts = await page.evaluate(() => JSON.stringify(window.mergeHarness.calls
+      .filter(c => c.name === 'startGeneration').map(c => c.args[0])))
+    assert.deepEqual(JSON.parse(starts), [{
+      ...body, difficulty:'高', types:[{...body.types[0], difficulty:'高'}], request_id:operation.requestId,
+    }])
+  })
+
   await providerCase('teacher sees zero-delivery reasons after finished-task restore retries a 503', async page => {
     await page.evaluate(operation => {
       const h = window.mergeHarness

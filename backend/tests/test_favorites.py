@@ -3,18 +3,19 @@ import json
 
 from app.models import GenerationBatch, Question
 from app.models.base import new_id
+from conftest import create_bank, upload_markdown
 
 
 def _teacher_id(client, teacher):
     return client.get("/api/auth/me", headers=teacher).json()["user"]["id"]
 
 
-def _insert_questions(db, user_id, count=3):
+def _insert_questions(db, user_id, count=3, *, bank_id="bank_test", document_id="doc_test"):
     batch = GenerationBatch(
         id=new_id("batch"),
         user_id=user_id,
-        bank_id="bank_test",
-        document_id="doc_test",
+        bank_id=bank_id,
+        document_id=document_id,
         mode="parametric",
         params_json="{}",
         question_count=count,
@@ -27,8 +28,8 @@ def _insert_questions(db, user_id, count=3):
         q = Question(
             id=new_id("q"),
             batch_id=batch.id,
-            bank_id="bank_test",
-            document_id="doc_test",
+            bank_id=bank_id,
+            document_id=document_id,
             type="single",
             score=5,
             difficulty="中",
@@ -55,6 +56,39 @@ def test_default_group_exists(client, teacher):
     assert len(groups) == 1
     assert groups[0]["is_default"] is True
     assert groups[0]["name"] == "默认"
+
+
+def test_high_difficulty_filters_include_legacy_questions(client, teacher, db):
+    tid = _teacher_id(client, teacher)
+    bank = create_bank(client, teacher)
+    document = upload_markdown(client, teacher, bank["id"])
+    legacy_id, high_id, _ = _insert_questions(
+        db, tid, bank_id=bank["id"], document_id=document["document_id"],
+    )
+    legacy = db.get(Question, legacy_id)
+    legacy.difficulty = "地狱"
+    legacy.review_json = json.dumps({"tier": "地狱", "total": 4.5}, ensure_ascii=False)
+    db.get(Question, high_id).difficulty = "高"
+    db.commit()
+    for question_id in (legacy_id, high_id):
+        assert client.post(
+            "/api/favorites", json={"question_id": question_id}, headers=teacher,
+        ).status_code == 201
+
+    for filter_value in ("高", "地狱"):
+        questions = client.get(
+            "/api/questions", params={"difficulty": filter_value}, headers=teacher,
+        ).json()["items"]
+        favorites = client.get(
+            "/api/favorites", params={"difficulty": filter_value}, headers=teacher,
+        ).json()
+        for items in (questions, favorites):
+            assert {q["id"] for q in items} == {legacy_id, high_id}
+            assert all(q["difficulty"] == "高" for q in items)
+            old, = (q for q in items if q["id"] == legacy_id)
+            assert old["difficulty_review"] == {"tier": "高", "total": 4.5}
+    db.refresh(legacy)
+    assert legacy.difficulty == "地狱"
 
 
 def test_create_favorite_and_move_group(client, teacher, db):

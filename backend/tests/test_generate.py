@@ -1,9 +1,12 @@
 """出题任务、批次落库、题目 CRUD 测试。"""
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.models import Document
 from app.models.base import new_id
+from app.models.generation_task import GenerationShortage
 from app.schemas.question import Difficulty, OriginalAvailability, QuestionType
 from app.services import generation
 from app.services.rag import llm, question_gen
@@ -189,16 +192,19 @@ def test_sync_generation_non_member(client, teacher, student):
 
 
 def test_sync_shortage_confirmation_is_bound_to_the_original_parameters(
-    client, teacher, monkeypatch,
+    client, teacher, db, monkeypatch,
 ):
     bank, doc = _setup(client, teacher)
-    body = _body(bank, doc, source_mode="original")
+    body = _body(
+        bank, doc, source_mode="original", difficulty=Difficulty.high.value,
+        types=[{"type": "single", "count": 2, "difficulty": Difficulty.high.value}],
+    )
     calls = []
 
     def generate(*_args, **_kwargs):
         calls.append("generated")
         raise question_gen.NeedConfirmError.from_groups(body["scope"], [
-            OriginalAvailability(type=QuestionType.single, difficulty=Difficulty.mid,
+            OriginalAvailability(type=QuestionType.single, difficulty=Difficulty.high,
                                  requested=2, available=0, reasons={"库存不足": 2}, items=[]),
         ])
 
@@ -206,6 +212,14 @@ def test_sync_shortage_confirmation_is_bound_to_the_original_parameters(
     first = client.post("/api/generate", json=body, headers=teacher)
     assert first.status_code == 422, first.text
     reference = first.json()["detail"]["original_shortage_request_id"]
+    saved = db.get(GenerationShortage, reference)
+    assert saved is not None
+    legacy_params = json.loads(saved.params_json)
+    legacy_tier = "地狱"
+    legacy_params["difficulty"] = legacy_tier
+    legacy_params["types"][0]["difficulty"] = legacy_tier
+    saved.params_json = json.dumps(legacy_params, sort_keys=True)
+    db.commit()
     continuation = dict(body, original_shortage_choice="original_only",
                         original_shortage_request_id=reference)
     mismatched = client.post(

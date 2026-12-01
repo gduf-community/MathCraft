@@ -31,6 +31,7 @@ from app.models import (
     User,
 )
 from app.models.base import new_id, utcnow
+from app.schemas.question import normalize_difficulty
 from app.services import papers
 from app.services.generation_cancellation import GenerationCanceled
 from app.services.paper_state import lock_paper
@@ -97,14 +98,15 @@ def _collect_rows(
              .filter(Favorite.user_id == user.id)
              .order_by(Favorite.created_at.desc()))
         for fav, question, group in q:
+            difficulty = normalize_difficulty(question.difficulty)
             rows.append({
                 "id": fav.id,
                 "sort": question.difficulty_score,
-                "raw": {"type": question.type, "difficulty": question.difficulty,
+                "raw": {"type": question.type, "difficulty": difficulty,
                         "knowledge_point": question.knowledge_point or "", "group": group.name,
                         "difficulty_score": question.difficulty_score},
                 "cells": {"题目": _stem_summary(question.stem), "题型": TYPE_LABELS.get(question.type, question.type),
-                          "难度": question.difficulty, "知识点": question.knowledge_point or "—",
+                          "难度": difficulty, "知识点": question.knowledge_point or "—",
                           "分组": group.name},
             })
         field_map = {"type": "type", "difficulty": "difficulty",
@@ -114,13 +116,14 @@ def _collect_rows(
         q = (db.query(Question).filter(Question.created_by == user.id)
              .order_by(Question.created_at.desc()))
         for question in q:
+            difficulty = normalize_difficulty(question.difficulty)
             rows.append({
                 "sort": question.difficulty_score,
-                "raw": {"type": question.type, "difficulty": question.difficulty,
+                "raw": {"type": question.type, "difficulty": difficulty,
                         "knowledge_point": question.knowledge_point or "",
                         "difficulty_score": question.difficulty_score},
                 "cells": {"题目": _stem_summary(question.stem), "题型": TYPE_LABELS.get(question.type, question.type),
-                          "难度": question.difficulty, "难度分": round(question.difficulty_score, 2),
+                          "难度": difficulty, "难度分": round(question.difficulty_score, 2),
                           "知识点": question.knowledge_point or "—"},
             })
         field_map = {"type": "type", "difficulty": "difficulty", "knowledge_point": "knowledge_point",
@@ -182,7 +185,10 @@ def _collect_rows(
         if not raw_key:
             continue
         op = str(f.get("op") or "eq")
-        rows = [r for r in rows if _match(r["raw"].get(raw_key), op, f.get("value"))]
+        expected = f.get("value")
+        if raw_key == "difficulty" and isinstance(expected, str):
+            expected = normalize_difficulty(expected)
+        rows = [r for r in rows if _match(r["raw"].get(raw_key), op, expected)]
 
     order_by = str(dsl.get("order_by") or "none")
     if order_by != "none":

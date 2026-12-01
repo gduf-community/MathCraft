@@ -7,7 +7,10 @@ import logging
 import math
 import re
 
-from app.schemas.question import Difficulty, GenerateParams, QuestionType, TypeCount
+from app.schemas.question import (
+    LEGACY_HIGH_DIFFICULTY, Difficulty, GenerateParams, QuestionType, TypeCount,
+    normalize_difficulty,
+)
 from app.services.rag.llm import chat_json, chat_text
 from app.services.rag.prompts import FOLLOWUP_SYSTEM, SLOT_EXTRACT_SYSTEM
 
@@ -22,10 +25,13 @@ SOURCE_ALIASES = {
     "改背景": "variant_context", "换背景": "variant_context",
     "全新": "new", "新题": "new", "全新的": "new",
 }
-DIFFICULTY_ALIASES = {"简单": "低", "容易": "低", "基础": "低", "中等": "中", "常规": "中", "难": "高", "很难": "高", "地狱": "地狱"}
+DIFFICULTY_ALIASES = {
+    "简单": "低", "容易": "低", "基础": "低", "中等": "中", "常规": "中", "难": "高", "很难": "高",
+}
+DIFFICULTY_VALUES = frozenset(tier.value for tier in Difficulty)
 # 子串扫描用：按长度降序匹配并消耗原文，避免「中等」里的「中」、「高难」里的「难」被重复命中
 DIFFICULTY_TOKENS = (
-    ("地狱", "地狱"), ("简单", "低"), ("容易", "低"), ("偏易", "低"), ("较易", "低"),
+    (LEGACY_HIGH_DIFFICULTY, "高"), ("简单", "低"), ("容易", "低"), ("偏易", "低"), ("较易", "低"),
     ("基础", "低"), ("中等", "中"), ("中档", "中"), ("常规", "中"), ("高难", "高"),
     ("较难", "高"), ("很难", "高"), ("困难", "高"), ("偏难", "高"), ("难题", "高"),
     ("难", "高"), ("高", "高"), ("中", "中"), ("低", "低"),
@@ -117,8 +123,8 @@ def _norm_source(raw) -> str | None:
 
 def _norm_single(raw: str) -> str | None:
     """归一化单个难度描述段；先查精确别名，再剥修饰词后按长度降序扫同义词。"""
-    s = raw.strip()
-    direct = DIFFICULTY_ALIASES.get(s, s if s in ("低", "中", "高", "地狱") else None)
+    s = normalize_difficulty(raw.strip())
+    direct = DIFFICULTY_ALIASES.get(s, s if s in DIFFICULTY_VALUES else None)
     if direct:
         return direct
     cleaned = s.removeprefix("难度").strip("的度请帮我要想出题生成一点些")
@@ -144,23 +150,49 @@ def _levels_in(text: str) -> list[str]:
     return list(dict.fromkeys(levels))
 
 
+def normalize_difficulty_slots(state: dict) -> dict:
+    """Normalize historical difficulty fields without altering the conversation text."""
+    normalized = dict(state)
+    if state.get("difficulty") == LEGACY_HIGH_DIFFICULTY:
+        normalized["difficulty"] = Difficulty.high.value
+    if isinstance(types := state.get("types"), list):
+        normalized["types"] = [
+            {**item, "difficulty": Difficulty.high.value}
+            if isinstance(item, dict) and item.get("difficulty") == LEGACY_HIGH_DIFFICULTY
+            else item
+            for item in types
+        ]
+    note = state.get("difficulty_note")
+    if isinstance(note, str) and LEGACY_HIGH_DIFFICULTY in note:
+        normalized["difficulty_note"] = note.replace(LEGACY_HIGH_DIFFICULTY, Difficulty.high.value)
+        levels = _levels_in(note)
+        if len(levels) == 1:
+            normalized["difficulty"] = levels[0]
+            normalized.pop("mixed_difficulty", None)
+            normalized.pop("difficulty_note", None)
+    return normalized
+
+
 def merge_slots(state: dict, extracted: dict) -> dict:
     """合并新抽取的槽位；types 逐条合并，数量缺失时保持 None 交给追问。"""
     extracted = _coerce_extracted(extracted)
-    new = dict(state)
+    new = normalize_difficulty_slots(state)
     types = _norm_types(extracted.get("types"))
     if types:
         existing = [dict(t) for t in new.get("types", [])
                     if isinstance(t, dict) and t.get("type") in TYPE_LABELS]
-        multi = {t["type"] for t in types if len({
-            row["difficulty"] for row in types
-            if row["type"] == t["type"] and row["difficulty"]
-        }) > 1}
+        # 分开声明的配额保留数量，即使两个旧难度归到了同一档。
+        multi = {t["type"] for t in types if sum(
+            row["type"] == t["type"] and bool(row["difficulty"]) for row in types
+        ) > 1}
         existing = [row for row in existing if row["type"] not in multi]
         for t in types:
+            if t["type"] in multi:
+                existing.append(t)
+                continue
             peers = [row for row in existing if row["type"] == t["type"]]
             old = next((row for row in peers if row.get("difficulty") == t["difficulty"]), None)
-            if old is None and len(peers) == 1 and t["type"] not in multi:
+            if old is None and len(peers) == 1:
                 old = peers[0]
             if old:
                 if t["count"]:
@@ -176,9 +208,9 @@ def merge_slots(state: dict, extracted: dict) -> dict:
     if raw_diff:
         levels = _levels_in(raw_diff)
         if len(set(levels)) >= 2:
-            # 用户一次说了多个难度档：按混合难度处理，保留原始描述供生成指令使用，不再追问
+            # 混合难度继续沿用用户的描述，历史档名统一成当前档名。
             new["mixed_difficulty"] = True
-            new["difficulty_note"] = raw_diff[:120]
+            new["difficulty_note"] = raw_diff.replace(LEGACY_HIGH_DIFFICULTY, Difficulty.high.value)[:120]
             new["difficulty"] = "中" if "中" in levels else levels[-1]
         elif v := _norm_difficulty(raw_diff):
             new["difficulty"] = v
@@ -252,7 +284,7 @@ def missing_keys(state: dict) -> list[str]:
 
 FOLLOWUP_LINES = {
     "types": "生成哪些题型（选择题、多选题、判断题、填空题、计算题、简答题）",
-    "difficulty": "题目的难度（低、中、高、地狱）",
+    "difficulty": "题目的难度（低、中、高）",
     "scope": "考查哪些知识点，或书中哪些章节",
 }
 FOLLOWUP_HEAD = "生成题目还需要了解以下信息哦"
@@ -339,7 +371,7 @@ def build_natural_followup(
     except Exception as exc:  # 追问是辅助路径，失败回退模板并记日志
         logger.warning("自然追问生成失败，回退模板：%s", exc)
         return None
-    return (text or "").strip() or None
+    return (text or "").replace(LEGACY_HIGH_DIFFICULTY, Difficulty.high.value).strip() or None
 
 
 def build_params(
@@ -350,6 +382,7 @@ def build_params(
     题型级难度优先：types 条目自带难度时写入 TypeCount.difficulty，
     整体难度缺省时取第一个题型难度，再缺省回退中档。
     """
+    state = normalize_difficulty_slots(state)
     missing = missing_keys(state)
     if missing:
         raise ValueError("出题信息不完整：" + "、".join(missing))

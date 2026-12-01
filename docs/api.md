@@ -18,7 +18,7 @@
 
 扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。出题请求须指定 `source_mode`，结果提供 `classification` 和 `provenance`。原题不足时，同步请求返回 HTTP 422，缺额位于 `detail.original_shortage`，异步轮询使用 `error.original_shortage`，对话使用顶层 `original_shortage`。参数化确认携带 `original_shortage_choice` 和服务端返回的 `original_shortage_request_id`，异步确认使用新的 `request_id`。会话详情通过消息 ID 恢复对应确认卡。
 
-参数化出题完成后，轮询响应的 `review.groups` 按题型和目标难度汇总交付与缺额。旧同步出题默认返回题目数组，设置 `include_review=true` 时返回 `questions` 与 `review`。候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。对话消息和参数化出题可通过 `existing_questions` 提交最多 200 道已展示题目，每项含 `type`、`stem` 和可选的有序 `options`。旧字段 `existing_stems` 继续接受明确排除的题干。参见[出题审核设计](design/出题审核中间件设计.md)。
+参数化出题完成后，轮询响应的 `review.groups` 按题型和目标难度汇总交付与缺额。对话和参数化出题的难度统一为低、中、高。旧值「地狱」按高档兼容，题目和收藏的高档筛选也包含历史地狱档题目。旧同步出题默认返回题目数组，设置 `include_review=true` 时返回 `questions` 与 `review`。候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。对话消息和参数化出题可通过 `existing_questions` 提交最多 200 道已展示题目，每项含 `type`、`stem` 和可选的有序 `options`。旧字段 `existing_stems` 继续接受明确排除的题干。参见[出题审核设计](design/出题审核中间件设计.md)。
 
 运维 V2 提供管理员只读概览、运行列表及基本详情，响应 `schema_version` 为 `v2`。查询仅投影正式 SQL 台账，支持受理时间、账号、入口、状态及会话／任务／批次筛选，列表使用 `limit`/`offset`；未知与空值保留，不返回正文或质量结论。`from`/`to` 只接受带时区的 ISO 8601 字符串；数字时间戳、无效日期及 UTC 范围溢出返回 `422 VALIDATION_ERROR`。SQLAlchemy Enum 结果解码失败返回 `503 OPS_DATA_UNAVAILABLE`，不回显内部值或 SQL。`error_code` 仅展示已确认的 RunErrorCode 安全分类；未知值显示 `UNKNOWN`，无错误保留 `null`，旧分类和自由文本不直接透传。正式模型、增量迁移和两类出题入口已在 V2 分支与查询层整合；部署须先核验并升级迁移，表缺失、契约不兼容或读取失败返回 `503 OPS_DATA_UNAVAILABLE`，不回退合成数据。前端 V2 适配及隔离页面联调已完成，合并后及部署仍需验收。完整字段、错误和交接边界见[运维查询 V2 接口与查询设计](design/运维查询V2接口与查询设计.md)，职责见[三人分工](implementation/运维后台三人实施分工方案.md)。依赖监测、告警、质量统计、复杂清理、自监控和正文审计不属于当前接口范围。
 

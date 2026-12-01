@@ -411,6 +411,8 @@ export interface GenerateBody {
   existing_questions?: QuestionPreview[]
 }
 
+type ApiQuestionDifficulty = Difficulty | '地狱'
+
 export interface ApiQuestion {
   id: string
   updated_at?: string | null
@@ -418,7 +420,7 @@ export interface ApiQuestion {
   source_question_id?: string | null
   type: QuestionType
   score: number
-  difficulty: Difficulty
+  difficulty: ApiQuestionDifficulty
   /** 盲评加权总分 1~5，0 表示未评估（列表接口用 snake_case，出题结果用 camelCase） */
   difficulty_score?: number
   difficultyScore?: number
@@ -455,7 +457,7 @@ export function mapQuestion(q: ApiQuestion): Question {
     no: q.no,
     type: q.type,
     score: q.score,
-    difficulty: q.difficulty,
+    difficulty: q.difficulty === '地狱' ? '高' : q.difficulty,
     difficultyScore: q.difficulty_score ?? q.difficultyScore ?? 0,
     difficultyReview: q.difficulty_review ?? undefined,
     stem: q.stem,
@@ -989,7 +991,7 @@ export interface ApiAttemptQuestion extends Pick<ApiQuestion, 'classification' |
   no: number
   type: QuestionType
   score: number
-  difficulty: Difficulty
+  difficulty: ApiQuestionDifficulty
   stem: string
   options: OptionItem[]
   knowledge_point: string

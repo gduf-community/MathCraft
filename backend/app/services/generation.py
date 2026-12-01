@@ -21,7 +21,10 @@ from app.models.base import as_utc, new_id, utcnow
 from app.models.generation_task import GenerationShortage, GenerationTask
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.schemas.api import GenerateStartBody, GenerationReviewStats
-from app.schemas.question import Difficulty, GenerateParams, QuestionType, TypeCount
+from app.schemas.question import (
+    Difficulty, GenerateParams, QuestionType, TypeCount, normalize_difficulty,
+    normalize_review_difficulty,
+)
 from app.schemas.question import Question as GeneratedQuestion
 from app.services import auth, cache, question_review, rag_settings
 from app.services.generation_lifecycle import GenerationRun, error_code, rollback_business
@@ -135,6 +138,18 @@ def _shortage_params(body: GenerateStartBody) -> str:
     }, sort_keys=True)
 
 
+def _matches_shortage_params(saved_json: str, body: GenerateStartBody) -> bool:
+    expected = _shortage_params(body)
+    if saved_json == expected:
+        return True
+    saved = json.loads(saved_json)
+    saved["difficulty"] = normalize_difficulty(saved["difficulty"])
+    for item in saved["types"]:
+        if item.get("difficulty") is not None:
+            item["difficulty"] = normalize_difficulty(item["difficulty"])
+    return json.dumps(saved, sort_keys=True) == expected
+
+
 def save_shortage(
     db: Session, user_id: str, body: GenerateStartBody, params: GenerateParams,
     approved: list[GeneratedQuestion],
@@ -159,7 +174,8 @@ def get_shortage(
         return None
     saved = db.get(GenerationShortage, str(reference), populate_existing=True)
     if (saved is None or saved.user_id != user_id or saved.consumed_at is not None
-            or saved.params_json != _shortage_params(body) or body.source_mode != "original"):
+            or body.source_mode != "original"
+            or not _matches_shortage_params(saved.params_json, body)):
         raise AppError("ORIGINAL_SHORTAGE_EXPIRED", "原题缺额确认已经失效，请重新出题", 409)
     params.source_version = saved.source_version
     params.original_version = saved.source_version
@@ -368,7 +384,7 @@ def get_hyde(
 ) -> str | None:
     """可选 HyDE 缓存故障不阻断题目生成。"""
     return get_cached_hyde(
-        params.kb_id, params.doc_id, body.scope, body.difficulty, api_key,
+        params.kb_id, params.doc_id, body.scope, body.difficulty.value, api_key,
         **cancellation_kwargs(cancel_check),
     )
 
@@ -478,9 +494,11 @@ def question_to_api(
         "id": row.id,
         "type": row.type,
         "score": row.score,
-        "difficulty": row.difficulty,
+        "difficulty": normalize_difficulty(row.difficulty),
         "difficulty_score": round(float(row.difficulty_score or 0), 2),
-        "difficulty_review": json.loads(row.review_json) if row.review_json else None,
+        "difficulty_review": (
+            normalize_review_difficulty(json.loads(row.review_json)) if row.review_json else None
+        ),
         "classification": row.classification,
         "provenance": json.loads(row.provenance_json) if row.provenance_json else None,
         "stem": row.stem,
@@ -509,11 +527,11 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
         types=[
             TypeCount(
                 type=QuestionType(t.type), count=t.count,
-                difficulty=Difficulty(t.difficulty) if t.difficulty else None,
+                difficulty=t.difficulty,
             )
             for t in body.types
         ],
-        difficulty=Difficulty(body.difficulty),
+        difficulty=body.difficulty,
         source_mode=body.source_mode,
         original_shortage_choice=body.original_shortage_choice,
         scope=body.scope,

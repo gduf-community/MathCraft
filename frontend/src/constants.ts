@@ -12,7 +12,7 @@ export const TYPE_LABELS: Record<QuestionType, string> = {
 /** 题型的固定排列顺序，组卷模块排序以此为基准 */
 export const TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'judge', 'blank', 'compute', 'essay']
 
-export const DIFFICULTIES: Difficulty[] = ['低', '中', '高', '地狱']
+export const DIFFICULTIES: Difficulty[] = ['低', '中', '高']
 
 /** 各题型的默认分值 */
 export const DEFAULT_SCORES: Record<QuestionType, number> = {

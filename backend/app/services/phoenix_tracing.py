@@ -21,6 +21,8 @@ from uuid import uuid4
 import httpx
 from openai import DefaultHttpxClient
 
+from app.schemas.question import Difficulty
+
 if TYPE_CHECKING:
     from httpx._client import UseClientDefault
     from httpx._types import AuthTypes
@@ -97,7 +99,7 @@ _QUESTION_FAILURE_CODES = frozenset(_QUESTION_FAILURE_PRIORITY)
 _SAFE_REASON_CODES |= _QUESTION_FAILURE_CODES
 _REPAIR_MODES = frozenset({"explanation_only", "full"})
 _QUESTION_TYPES = frozenset({"single", "multiple", "judge", "blank", "compute", "essay"})
-_DIFFICULTIES = frozenset({"低", "中", "高", "地狱"})
+_DIFFICULTIES = frozenset(tier.value for tier in Difficulty)
 _CANDIDATE_ID = re.compile(r"q-[a-f0-9]{10}\Z")
 _question_parent: ContextVar["Span | None"] = ContextVar("phoenix_question_parent", default=None)
 _refill_round: ContextVar[int] = ContextVar("phoenix_refill_round", default=0)

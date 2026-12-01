@@ -116,13 +116,14 @@ def test_exact_tier_boundaries():
     for lower, higher, cutoff in [
         (Difficulty.low, Difficulty.mid, 2.0),
         (Difficulty.mid, Difficulty.high, 3.0),
-        (Difficulty.high, Difficulty.hell, 4.0),
     ]:
         assert question_review.in_target(cutoff - 0.01, lower)
         assert not question_review.in_target(cutoff, lower)
         assert question_review.in_target(cutoff, higher)
         assert not question_review.in_target(cutoff - 0.01, higher)
-    assert question_review.in_target(5.0, Difficulty.hell)
+    assert question_review.in_target(4.0, Difficulty.high)
+    assert question_review.in_target(5.0, Difficulty.high)
+    assert not question_review.in_target(5.01, Difficulty.high)
 
 
 def test_parse_review_veto_on_unsolvable():
@@ -810,7 +811,7 @@ def test_counterexample_repair_restarts_complete_review(db, monkeypatch, outcome
 def test_missing_or_invalid_multiple_choice_is_never_delivered(db, monkeypatch, solve_status, reason):
     qtype = QuestionType.multiple
     eligible = Question(type=qtype, difficulty=Difficulty.low, stem="以下正确的说法有哪些？")
-    other_tier = eligible.model_copy(update={"difficulty": Difficulty.hell, "stem": "不在本组配额"})
+    other_tier = eligible.model_copy(update={"difficulty": Difficulty.high, "stem": "不在本组配额"})
     progress = []
 
     def solve(messages, **_):

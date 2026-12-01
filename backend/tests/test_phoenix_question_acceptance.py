@@ -72,7 +72,7 @@ def phoenix(client, monkeypatch, prohibit_network):
 
 def _candidate(stem):
     return {
-        "type": "essay", "score": 10, "difficulty": "地狱", "stem": stem,
+        "type": "essay", "score": 10, "difficulty": "高", "stem": stem,
         "options": [], "answer": "结论成立",
         "analysis": f"由导数定义直接验证结论。{PRIVATE}",
         "knowledgePoint": "导数",
@@ -247,7 +247,7 @@ def test_teacher_question_trace(client, teacher, phoenix, monkeypatch, scenario)
     model_settings = client.put("/api/users/me/model-settings", headers=teacher,
                                 json={"deepseek_api_key": FAKE_KEY})
     assert model_settings.status_code == 200
-    params = {"types": [{"type": "essay", "count": 1}], "difficulty": "地狱",
+    params = {"types": [{"type": "essay", "count": 1}], "difficulty": "高",
               "source_mode": "variant_data", "scope": "导数"}
     resources = {"bank_id": bank["id"], "document_id": doc_id}
     if scenario == "shortfall":
@@ -258,7 +258,7 @@ def test_teacher_question_trace(client, teacher, phoenix, monkeypatch, scenario)
         session = client.post("/api/chat/sessions", headers=teacher, json=resources)
         session_id = session.json()["session_id"]
         response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                               json={"message": "出一道地狱档导数简答题，改数据"})
+                               json={"message": "出一道高档导数简答题，改数据"})
         assert response.status_code == 200, response.text
         result = response.json()
         assert "请求 1 道，交付 0 道，缺额 1 道" in result["reply"], result
@@ -283,7 +283,7 @@ def test_teacher_question_trace(client, teacher, phoenix, monkeypatch, scenario)
     if delivered:
         group, = result["review"]["groups"]
         assert (group["requested"], group["delivered"], group["missing"]) == (1, 1, 0)
-        assert result["questions"][0]["difficulty"] == "地狱"
+        assert result["questions"][0]["difficulty"] == "高"
     with SessionLocal() as db:
         run, = db.scalars(select(OpsRun)).all()
     assert run.requested_count == 1 and run.delivered_count == delivered
@@ -308,7 +308,7 @@ def test_teacher_question_trace(client, teacher, phoenix, monkeypatch, scenario)
     summary, = stage("summary")
     assert [_attr(summary, f"mathcraft.{key}") for key in
             ("question_type", "target_difficulty", "decision", "requested", "delivered",
-             "missing")] == ["essay", "地狱", "committed", 1, delivered, 1 - delivered]
+             "missing")] == ["essay", "高", "committed", 1, delivered, 1 - delivered]
 
     generated = [span for span in stage("generation")
                  if _attr(span, "mathcraft.candidates.requested") is not None]
