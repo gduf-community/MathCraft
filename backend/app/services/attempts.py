@@ -17,6 +17,7 @@ from app.models import (
 )
 from app.models.base import new_id, utcnow
 from app.schemas.paper import AttemptAnswerBody
+from app.schemas.question import normalize_difficulty
 from app.services import grading
 from app.services.paper_state import lock_paper
 from app.services.model_settings import get_effective_deepseek_key
@@ -190,7 +191,7 @@ def preview_payload(db: Session, paper: Paper, space: StudySpace | None) -> dict
                 "no": pq.order_no,
                 "type": pq.type,
                 "score": pq.score,
-                "difficulty": pq.difficulty,
+                "difficulty": normalize_difficulty(pq.difficulty),
                 "stem": pq.stem,
                 "options": json.loads(pq.options_json) if pq.options_json else [],
                 "knowledge_point": pq.knowledge_point or "",
@@ -221,7 +222,7 @@ def attempt_payload(
             "no": pq.order_no,
             "type": pq.type,
             "score": pq.score,
-            "difficulty": pq.difficulty,
+            "difficulty": normalize_difficulty(pq.difficulty),
             "stem": pq.stem,
             "options": json.loads(pq.options_json) if pq.options_json else [],
             "knowledge_point": pq.knowledge_point or "",

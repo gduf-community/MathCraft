@@ -9,6 +9,7 @@ from app.deps import get_current_user
 from app.errors import AppError
 from app.models import Bank, Document, Favorite, Question, User
 from app.schemas.api import BatchDeleteBody, QuestionUpdateBody
+from app.schemas.question import difficulty_filter_values
 from app.services.generation import question_to_api
 from app.services.rag_settings import assert_mutations_allowed
 
@@ -66,7 +67,7 @@ def list_questions(
     if type:
         q = q.filter(Question.type == type)
     if difficulty:
-        q = q.filter(Question.difficulty == difficulty)
+        q = q.filter(Question.difficulty.in_(difficulty_filter_values(difficulty)))
     total = q.count()
     rows = q.order_by(Question.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
 
@@ -112,7 +113,7 @@ def update_question(
     if body.score is not None:
         q.score = body.score
     if body.difficulty is not None:
-        q.difficulty = body.difficulty
+        q.difficulty = body.difficulty.value
     if body.stem is not None:
         q.stem = body.stem
     if body.options is not None:

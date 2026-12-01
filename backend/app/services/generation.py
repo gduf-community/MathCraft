@@ -20,7 +20,10 @@ from app.models.base import new_id, utcnow
 from app.models.generation_task import GenerationTask
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.schemas.api import GenerateStartBody, GenerationReviewStats
-from app.schemas.question import Difficulty, GenerateParams, QuestionType, TypeCount
+from app.schemas.question import (
+    Difficulty, GenerateParams, QuestionType, TypeCount, normalize_difficulty,
+    normalize_review_difficulty,
+)
 from app.schemas.question import Question as GeneratedQuestion
 from app.services import auth, cache, question_review, rag_settings
 from app.services.generation_lifecycle import GenerationRun, error_code, rollback_business
@@ -287,7 +290,7 @@ def get_hyde(
 ) -> str | None:
     """可选 HyDE 缓存故障不阻断题目生成。"""
     return get_cached_hyde(
-        params.kb_id, params.doc_id, body.scope, body.difficulty, api_key,
+        params.kb_id, params.doc_id, body.scope, body.difficulty.value, api_key,
         **cancellation_kwargs(cancel_check),
     )
 
@@ -394,9 +397,11 @@ def question_to_api(
         "id": row.id,
         "type": row.type,
         "score": row.score,
-        "difficulty": row.difficulty,
+        "difficulty": normalize_difficulty(row.difficulty),
         "difficulty_score": round(float(row.difficulty_score or 0), 2),
-        "difficulty_review": json.loads(row.review_json) if row.review_json else None,
+        "difficulty_review": (
+            normalize_review_difficulty(json.loads(row.review_json)) if row.review_json else None
+        ),
         "stem": row.stem,
         "options": json.loads(row.options_json) if row.options_json else [],
         "answer": row.answer,
@@ -422,11 +427,11 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
         types=[
             TypeCount(
                 type=QuestionType(t.type), count=t.count,
-                difficulty=Difficulty(t.difficulty) if t.difficulty else None,
+                difficulty=t.difficulty,
             )
             for t in body.types
         ],
-        difficulty=Difficulty(body.difficulty),
+        difficulty=body.difficulty,
         source_mode=body.source_mode,
         scope=body.scope,
         existing_stems=body.existing_stems,

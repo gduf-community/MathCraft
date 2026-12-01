@@ -2,7 +2,7 @@
 export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute' | 'essay'
 
 /** 题目难度 */
-export type Difficulty = '低' | '中' | '高' | '地狱'
+export type Difficulty = '低' | '中' | '高'
 
 export interface OptionItem {
   label: string

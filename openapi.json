@@ -9427,8 +9427,7 @@
         "enum": [
           "低",
           "中",
-          "高",
-          "地狱"
+          "高"
         ],
         "title": "Difficulty"
       },
@@ -10142,9 +10141,7 @@
             "title": "Types"
           },
           "difficulty": {
-            "type": "string",
-            "pattern": "^(低|中|高|地狱)$",
-            "title": "Difficulty",
+            "$ref": "#/components/schemas/Difficulty",
             "default": "中"
           },
           "scope": {
@@ -11961,14 +11958,12 @@
           "difficulty": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(低|中|高|地狱)$"
+                "$ref": "#/components/schemas/Difficulty"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Difficulty"
+            ]
           },
           "stem": {
             "anyOf": [
@@ -12532,14 +12527,12 @@
           "difficulty": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(低|中|高|地狱)$"
+                "$ref": "#/components/schemas/Difficulty"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Difficulty"
+            ]
           }
         },
         "type": "object",

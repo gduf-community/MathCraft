@@ -21,6 +21,7 @@ from app.models import (
     User,
 )
 from app.models.base import new_id, utcnow
+from app.schemas.question import normalize_difficulty
 from app.services.paper_state import lock_paper
 
 TYPE_ORDER = ["single", "multiple", "judge", "blank", "compute", "essay"]
@@ -63,7 +64,7 @@ def _snapshot_rows(paper_id: str, questions: list[Question]) -> list[PaperQuesti
                 module_type=q.type,
                 type=q.type,
                 score=q.score,
-                difficulty=q.difficulty,
+                difficulty=normalize_difficulty(q.difficulty),
                 difficulty_score=q.difficulty_score,
                 stem=q.stem,
                 options_json=q.options_json,
@@ -93,7 +94,7 @@ def paper_question_payload(pq: PaperQuestion, include_answer: bool = True) -> di
         "no": pq.order_no,
         "type": pq.type,
         "score": pq.score,
-        "difficulty": pq.difficulty,
+        "difficulty": normalize_difficulty(pq.difficulty),
         "stem": pq.stem,
         "options": json.loads(pq.options_json) if pq.options_json else [],
         "knowledge_point": pq.knowledge_point or "",

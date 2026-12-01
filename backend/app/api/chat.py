@@ -42,6 +42,7 @@ from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import TYPE_LABELS
 from app.services.rag.skills import ChatContext, get_skill
+from app.services.rag.slots import normalize_difficulty_slots
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
@@ -273,7 +274,7 @@ def _paused_result(db: Session, session_id: str) -> dict:
     s = db.get(ChatSession, session_id, populate_existing=True)
     return {
         "reply": chat_flow.PAUSED_REPLY, "questions": [], "done": False, "batch_id": None,
-        "slot_state": json.loads(s.slot_state_json or "{}") if s else {},
+        "slot_state": normalize_difficulty_slots(json.loads(s.slot_state_json or "{}")) if s else {},
         "kind": "reply", "mode": (s.mode or DEFAULT_MODE) if s else DEFAULT_MODE,
         "mode_changed": False, "suggested_template": None, "confirm": None,
     }
@@ -316,6 +317,7 @@ def _request_response(
     )
     if result is not None:
         resolve_bank_access(db, user, s.bank_id)
+        result.slot_state = normalize_difficulty_slots(result.slot_state)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
     return ChatRequestResponse(
@@ -461,7 +463,8 @@ def _run_message(
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
     doc_name = doc.name
     state = _TurnState(
-        slots=json.loads(s.slot_state_json or "{}"), mode=s.mode or DEFAULT_MODE,
+        slots=normalize_difficulty_slots(json.loads(s.slot_state_json or "{}")),
+        mode=s.mode or DEFAULT_MODE,
         pending_message=s.pending_message,
         pending_images=json.loads(s.pending_images_json or "[]"),
         auth_version=user.auth_version,

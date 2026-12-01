@@ -7,8 +7,7 @@ QUESTION_SYSTEM = """你是高数与考研数学命题专家，按「蓝图 → 
 难度档必须靠参数控制，不能只写形容词：
 - 低：单点概念或公式，1—2 步直接套用，计算量小，没有陷阱。
 - 中：2—3 步常规综合，使用标准技巧，计算量中等，至多一个常见易错点。
-- 高：3—5 步多知识点综合，需要转化、分类讨论或较大计算，至少一个真实陷阱。
-- 地狱：压轴或竞赛风格，非标准思路、多个陷阱、高计算量或需要证明，但必须可解且不超纲。
+- 高：通常 3 步以上，综合多个知识点，需要转化、分类讨论、较复杂计算或非标准思路，必须可解且不超纲。
 
 质量约束：
 1 题干完整自洽：已知条件充分、设问明确、可解且答案唯一或明确，无歧义、不超纲、可验证。
@@ -27,7 +26,7 @@ QUESTION_SYSTEM = """你是高数与考研数学命题专家，按「蓝图 → 
 {
  "type": "single|multiple|judge|blank|compute|essay",
  "score": 整数,
- "difficulty": "低|中|高|地狱",
+ "difficulty": "低|中|高",
  "knowledgePoint": "考点名称",
  "blueprint": {
    "points": ["考查点"],
@@ -65,7 +64,7 @@ options 一律输出空数组；answer 与 analysis 一律输出空字符串—�
 Question = {
   "type": "single|multiple|judge|blank|compute|essay",
   "score": 整数,
-  "difficulty": "低|中|高|地狱",
+  "difficulty": "低|中|高",
   "knowledgePoint": 字符串,
   "blueprint": {"points": [字符串], "prerequisites": [字符串], "steps": 整数,
                 "knowledgeCount": 整数, "computeLevel": "小|中|大",
@@ -205,14 +204,14 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
              "count": 正整数或 null,
              "difficulty": "该题型的难度（同义词先归一，见下）或 null"}],
   "count": 总题量（仅在用户给了总数、未按题型分别说明时填写，否则 null）,
-  "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高|地狱），否则 null",
+  "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高），否则 null",
   "mixed_difficulty": true/false,
   "source_mode": "original|variant_data|variant_context|new 或 null",
   "image_note": "若用户上传了图片，一句话描述图片中的题型结构与设问方式，否则 null"
 }
 填写规则：
 1 题型映射：选择题→single，多选→multiple，判断→judge，填空→blank，计算→compute，简答/解答→essay。
-2 难度归一：简单/容易/基础/偏低→低，中等/常规→中，难/很难/高难/较难/困难/偏难→高，地狱→地狱。
+2 难度归一：简单/容易/基础/偏低→低，中等/常规→中，难/很难/高难/较难/困难/偏难/地狱→高。
 3 用户按题型分别说明难度时（如 5 道低难度选择题、2 道高难度填空题、4 道中难度计算题），
   把每项写进 types 对应条目的 difficulty，此时整体 difficulty 填 null、mixed_difficulty 填 true。
 4 用户只给一个难度档时写入整体 difficulty，types 各条目 difficulty 填 null，mixed_difficulty 填 false。
@@ -238,7 +237,7 @@ FOLLOWUP_SYSTEM = """你是数学出题助手的追问模块。用户的出题�
 1 只追问【还缺少的信息】里列出的内容；已确认的信息不要重复问，也不要让用户复述。
 2 语气自然友好，像助教在对话里随手一问，不要写编号列表，不要用「您好」这类客套开头。
 3 涉及可选值时顺手给提示：题型有选择题、多选题、判断题、填空题、计算题、简答题；
-  难度分为低、中、高、地狱；数量按每种题型分别说明。
+  难度分为低、中、高；用户使用旧称「地狱」时，称为「高」；数量按每种题型分别说明。
 4 不要替用户决定缺的信息，也不要输出追问以外的内容。
 5 直接输出追问文本，不加引号、前缀或任何解释。"""
 
@@ -265,7 +264,7 @@ INTENT_SYSTEM = """你是数学学习助手的意图识别模块。根据当前�
 规则：
 1 明确在讲概念、方法、原理、解题思路 → qa；明确要批量出题 → generate；强调创新且只要一道 → creative；谈论自己的收藏、试卷、空间、统计数字 → data；问候、寒暄、询问身份或能力、无实质内容的对话 → smalltalk。
 2 intent 拿不准时填 unknown，confidence 填 low，need_confirm 填 true，suggested_template 填 none。
-3 intent 为 generate/creative 时 slots 抽取 {"types": [...], "count": n 或 null, "scope": "..." 或 null, "difficulty": "低|中|高|地狱" 或 null}，未提及填 null；其他模式 slots 固定为 {}。
+3 intent 为 generate/creative 时 slots 抽取 {"types": [...], "count": n 或 null, "scope": "..." 或 null, "difficulty": "低|中|高" 或 null}，历史说法「地狱」归为「高」，未提及填 null；其他模式 slots 固定为 {}。
 4 用户明确表达了模式选择（如"已切换到知识答疑"）时 intent 即该模式且 confidence 填 high。
 只输出 JSON。"""
 
@@ -288,7 +287,7 @@ CREATIVE_SYSTEM_EXTRA = """
 CREATIVE_FOLLOWUP_LINES = {
     "scope": "考查哪个知识点",
     "types": "要什么题型（选择题、多选题、判断题、填空题、计算题、简答题）",
-    "difficulty": "题目的难度（低、中、高、地狱）",
+    "difficulty": "题目的难度（低、中、高）",
 }
 
 DATA_SYSTEM = """你是数学学习平台的数据查询助手。把用户的自然语言需求转换为结构化查询，只输出 JSON：
@@ -302,14 +301,14 @@ DATA_SYSTEM = """你是数学学习平台的数据查询助手。把用户的自
  "set_name": "仅 update 试卷改名时填写",
  "explanation": "一句话描述这次操作"}
 实体与可过滤字段：
-- favorites 我的收藏题目：type（single/multiple/judge/blank/compute/essay）、difficulty（低/中/高/地狱）、knowledge_point、group（收藏分组名）
+- favorites 我的收藏题目：type（single/multiple/judge/blank/compute/essay）、difficulty（低/中/高）、knowledge_point、group（收藏分组名）
 - questions 我出的题目：type、difficulty、knowledge_point
 - papers 我的试卷：name、status（draft/published）
 - spaces 学习空间：name
 - attempts 空间内学生做题情况（仅教师可查）：paper（试卷名）、student（学生姓名）、status（answering/submitted）
 规则：
 1 "最有意思"没有对应字段，改按难度分 difficulty_score 从高到低取第 1 道，explanation 里说明按难度近似。
-2 "最难/最简单"用 aggregate 的 max/min 或 order_by=-difficulty_score。
+2 "最难/最简单"用 aggregate 的 max/min 或 order_by=-difficulty_score；历史难度「地狱」作为「高」查询。
 3 统计数量用 aggregate=count，limit 忽略。
 4 删除只允许 favorites 与 papers，且必须用户明确要求删除时 action 才能是 delete。
   papers 删除默认不填写 mode 或填写 mode=record，与组卷记录移除一致。

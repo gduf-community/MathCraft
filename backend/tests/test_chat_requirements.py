@@ -178,7 +178,7 @@ def test_multi_level_difficulty_phrase_becomes_mixed_without_followup(complete_s
 
 @pytest.mark.parametrize("phrase,expected", [
     ("简单", "低"), ("容易", "低"), ("基础", "低"), ("中等", "中"), ("常规", "中"),
-    ("偏难", "高"), ("高难", "高"), ("困难", "高"), ("地狱", "地狱"), ("难度偏低", "低"),
+    ("偏难", "高"), ("高难", "高"), ("困难", "高"), ("地狱", "高"), ("难度偏低", "低"),
 ])
 def test_single_difficulty_synonyms_normalize(phrase, expected):
     assert slots._norm_difficulty(phrase) == expected
@@ -246,3 +246,35 @@ def test_chat_preserves_separate_quotas_for_the_same_question_type(complete_stat
     assert [(item.difficulty, item.count) for item in params.types] == [
         (Difficulty.low, 2), (Difficulty.high, 1),
     ]
+
+
+def test_legacy_difficulty_quotas_preserve_total_after_merging_tiers(complete_state):
+    state = slots.merge_slots(complete_state, {"types": [
+        {"type": "single", "count": 2, "difficulty": "高"},
+        {"type": "single", "count": 3, "difficulty": "地狱"},
+    ]})
+    params, _ = slots.build_params(state, "bank-test", "doc-test")
+    assert sum(item.count for item in params.types) == 5
+    assert all(item.difficulty == Difficulty.high for item in params.types)
+
+
+def test_legacy_mixed_note_collapses_to_high_without_adding_mid(complete_state):
+    state = {**complete_state, "difficulty": "地狱", "mixed_difficulty": True,
+             "difficulty_note": "高、地狱"}
+    normalized = slots.normalize_difficulty_slots(state)
+    assert normalized["difficulty"] == "高"
+    assert "mixed_difficulty" not in normalized
+    params, _ = slots.build_params(state, "bank-test", "doc-test")
+    assert params.difficulty == Difficulty.high
+    assert all(item.difficulty in (None, Difficulty.high) for item in params.types)
+
+
+def test_natural_followup_uses_high_when_model_echoes_legacy_difficulty(monkeypatch):
+    monkeypatch.setattr(slots, "chat_text", Mock(return_value="地狱难度计算题需要几道？"))
+    reply = slots.build_natural_followup(
+        "请按地狱难度出计算题",
+        {"types": [{"type": "compute", "count": None, "difficulty": "高"}]},
+        ["count"],
+        api_key="fake-key",
+    )
+    assert reply == "高难度计算题需要几道？"
