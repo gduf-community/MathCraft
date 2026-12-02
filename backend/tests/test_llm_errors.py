@@ -228,9 +228,11 @@ def test_generation_sdk_error_is_redacted_in_progress(
         storage_path="fake-unused-document.md", status="ready", uploader_id=user_id,
     ))
     db.flush()
+    stem = "函数 $f(x)=x^2$ 在 $x=3$ 处的导数是多少？"
+    exercise = f"# 导数与求导法则\n## 单项选择题\n1. {stem}\nA. 3\nB. 6\nC. 9\nD. 12"
     db.add(DocumentChunk(
-        id=chunk_id, bank_id=bank["id"], document_id=document_id, chunk_index=0,
-        text="导数与求导法则", tokens="导数 求导 法则", char_count=8,
+        id=chunk_id, bank_id=bank["id"], document_id=document_id, chunk_index=0, page=1,
+        text=exercise, tokens="导数 求导 法则", char_count=len(exercise),
     ))
     fts.insert_rows(db, [{
         "chunk_id": chunk_id, "bank_id": bank["id"], "document_id": document_id,
@@ -242,24 +244,24 @@ def test_generation_sdk_error_is_redacted_in_progress(
     assert client.put(
         "/api/users/me/model-settings", headers=teacher, json={"deepseek_api_key": FAKE_KEY},
     ).status_code == 200
-    requests: list[httpx.Request] = []
+    generation_prompts: list[str] = []
 
     def reject(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if failure == "stream":
-            # HyDE 使用非流接口，直接失败并降级；出题的流在交付增量后失败。
-            if json.loads(request.content).get("stream"):
+        payload = json.loads(request.content)
+        if payload.get("stream"):
+            generation_prompts.append(payload["messages"][-1]["content"])
+            if failure == "stream":
                 return httpx.Response(
                     200, headers={"content-type": "text/event-stream"},
                     stream=ResponseStream("sse"),
                 )
-            return _reject(request, 400)
-        return _reject(request, failure)
+        return _reject(request, 400 if failure == "stream" else failure)
 
     sdk_transport(reject)
     body = {
         "bank_id": bank["id"], "document_id": document_id,
         "types": [{"type": "single", "count": 1}], "difficulty": "中", "scope": "导数",
+        "source_mode": "variant_data",
     }
     started = client.post("/api/generate/start", headers=teacher, json=body)
     assert started.status_code == 202, started.text
@@ -267,7 +269,7 @@ def test_generation_sdk_error_is_redacted_in_progress(
 
     response = client.get(f"/api/generate/progress/{task_id}", headers=teacher)
 
-    assert requests, "必须到达真实 SDK 的假传输边界"
+    assert generation_prompts and all(stem in prompt for prompt in generation_prompts)
     assert response.status_code == 200
     progress = response.json()
     assert progress["done"] is True

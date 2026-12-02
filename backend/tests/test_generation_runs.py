@@ -382,9 +382,9 @@ def test_non_generation_messages_never_create_runs(client, teacher, resources, m
     assert records() == []
 
 
-@pytest.mark.parametrize("mode,count", [("generate", 2), ("creative", 1)])
+@pytest.mark.parametrize("mode", ["generate", "creative"])
 def test_same_session_multiple_actual_generations_have_distinct_runs(
-    client, teacher, resources, monkeypatch, mode, count,
+    client, teacher, resources, monkeypatch, mode,
 ):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
         "intent": mode, "confidence": "high",
@@ -395,8 +395,7 @@ def test_same_session_multiple_actual_generations_have_distinct_runs(
     assert len(rows) == 2 and rows[0].run_id != rows[1].run_id
     assert all(row.status == "completed" and row.session_id == resources["session_id"]
                for row in rows)
-    assert all(row.requested_count == count for row in rows)
-    assert all(row.delivered_count == count for row in rows)
+    assert all(row.requested_count == row.delivered_count == 2 for row in rows)
     assert rows[0].batch_id != rows[1].batch_id
 
 
