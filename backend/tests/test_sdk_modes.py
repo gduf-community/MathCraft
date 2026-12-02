@@ -83,3 +83,17 @@ def test_data_tools_query_then_preview_without_mutating_paper(
     db.refresh(paper)
     assert paper.name == "导数测验"
     assert [set(call.tools) for call in sdk_model.calls] == [DATA_TOOLS, DATA_TOOLS]
+
+
+def test_qa_uses_published_original_when_simplified_has_no_match(sdk_model, monkeypatch):
+    sources = []
+
+    def retrieve(*args, source, **kwargs):
+        sources.append(source)
+        return [{"text": "原文例题 f(x)=x²"}] if source == "original" else []
+
+    monkeypatch.setattr(qa, "retrieve_for_generation", retrieve)
+    answer = qa.answer_question("bank", "doc", "解释原文例题", [], has_original=True)
+    assert answer == "根据材料可知。"
+    assert sources == ["simplified", "original"]
+    assert "原文例题 f(x)=x²" in sdk_model.calls[0].input[-1]["content"]

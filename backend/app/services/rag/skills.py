@@ -46,6 +46,7 @@ class ChatContext:
     resuming_originals: bool = False
     extracted_slots: dict | None = None
     qa_source: RetrievalSource = "simplified"
+    has_original: bool = False
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -122,7 +123,7 @@ def run_qa(ctx: ChatContext) -> dict:
             ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
             mode="qa", doc_name=ctx.doc_name, cancel_check=check,
             images=ctx.images, attachment_context=attachment_context, material_source=ctx.qa_source,
-            make_tools=partial(material_tools, ctx),
+            has_original=ctx.has_original, make_tools=partial(material_tools, ctx),
         )
     except ChatCanceled:
         raise

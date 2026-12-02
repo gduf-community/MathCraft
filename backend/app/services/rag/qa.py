@@ -76,6 +76,7 @@ def answer_question(
     images: list[str] | None = None,
     attachment_context: str = "",
     material_source: RetrievalSource = "simplified",
+    has_original: bool = False,
     make_tools: Callable[[Callable[[dict, str], None]], list[FunctionTool]] | None = None,
 ) -> str:
     """结合知识库检索、对话附件和图片回答，并标注资料来源。"""
@@ -104,6 +105,11 @@ def answer_question(
             cancel_check, retrieve_for_generation, bank_id, message, document_id, hyde_text=None,
             source=material_source,
         )
+        if not chunks and has_original and material_source == "simplified":
+            chunks = run_checked(
+                cancel_check, retrieve_for_generation, bank_id, message, document_id, hyde_text=None,
+                source="original",
+            )
     with question_stage("answer") as observation:
         if not (chunks or attachment_context or images):
             observation.decision("skipped", "no_context")
