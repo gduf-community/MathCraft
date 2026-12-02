@@ -7,7 +7,7 @@ import type {
   ChatMode,
   ChatReply,
   Difficulty,
-  DocumentSourceMode,
+  GenerationSourceMode,
   DocumentStatus,
   ExamWindow,
   FavoriteGroup,
@@ -403,7 +403,7 @@ export interface GenerateBody {
   types: { type: QuestionType; count: number; difficulty?: Difficulty | null }[]
   difficulty: Difficulty
   scope?: string
-  source_mode?: DocumentSourceMode | 'variant_context' | 'new'
+  source_mode?: GenerationSourceMode
   doc_name?: string
   original_shortage_choice?: OriginalShortageChoice
   original_shortage_request_id?: string
@@ -1226,7 +1226,7 @@ export async function sendChatMessage(
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
-  options?: { retryOf?: string; revisionVersion?: number; sourceMode?: DocumentSourceMode },
+  options?: { retryOf?: string; revisionVersion?: number; sourceMode?: GenerationSourceMode },
 ): Promise<ChatMessageResult> {
   const { retryOf, revisionVersion, sourceMode } = options ?? {}
   const files = attachments.filter((attachment) => attachment instanceof File)

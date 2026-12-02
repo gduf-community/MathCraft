@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from '../api/backend'
 import { documentSourceIssue, mapDocumentSourceAvailability } from '../api/documentSourceAvailability'
 import { DIFFICULTIES, TYPE_ORDER } from '../constants'
+import { isGenerationSourceMode } from '../types'
 import type { OriginalShortage, OriginalShortageChoice } from '../types'
 
 interface PendingGeneration {
@@ -61,8 +62,7 @@ function requestBody(value: unknown): api.GenerateBody | null {
   if (value.scope !== undefined && typeof value.scope !== 'string') return null
   if (value.doc_name !== undefined && typeof value.doc_name !== 'string') return null
   const source = value.source_mode
-  if (source !== undefined && source !== 'original' && source !== 'variant_data'
-    && source !== 'variant_context' && source !== 'new') return null
+  if (source !== undefined && !isGenerationSourceMode(source)) return null
   const confirmationId = value.original_shortage_request_id
   if (confirmationId !== undefined && !isRequestId(confirmationId)) return null
   const choice = value.original_shortage_choice
@@ -318,7 +318,7 @@ export function useGenerationTask(
     if (!persistedBody) throw new Error('出题参数无效，请重新选择资料和题型')
     if (!retry) {
       const source = persistedBody.source_mode
-      if (source !== 'original' && source !== 'variant_data') throw new Error('请选择原文段落或简化稿')
+      if (!source) throw new Error('请选择出题意图')
       const document = await api.getDocument(persistedBody.bank_id, persistedBody.document_id)
       assertActive()
       const current = readPending(userId)

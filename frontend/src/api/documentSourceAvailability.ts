@@ -1,4 +1,4 @@
-import type { DocumentSourceAvailability, DocumentSourceMode, DocumentStatus } from '../types'
+import type { DocumentSourceAvailability, DocumentStatus, GenerationSourceMode } from '../types'
 import type { ApiDocument } from './backend'
 
 export function mapDocumentSourceAvailability(
@@ -15,21 +15,13 @@ export function mapDocumentSourceAvailability(
   }
 }
 
-export const DOCUMENT_SOURCE_LABELS = {
-  variant_data: '按知识点出题（简化稿）',
-  original: '取用教材原题（原文段落）',
-} as const satisfies Record<DocumentSourceMode, string>
-
 export function documentSourceIssue(
   document: { status?: DocumentStatus; sourceAvailability?: DocumentSourceAvailability } | undefined,
-  source: DocumentSourceMode,
+  source: GenerationSourceMode,
 ): string | undefined {
   const availability = document?.sourceAvailability
-  const label = source === 'original' ? '原文段落' : '简化稿'
   if (!document) return '文档来源状态暂不可用'
   if (document.status === 'deleting') return '文档正在删除'
-  const ready = source === 'original' ? availability?.original : availability?.simplified
-  if (ready === true) return undefined
-  const error = source === 'original' ? availability?.originalError : availability?.simplifiedError
-  return error ? label + '不可用：' + error : label + '尚未就绪'
+  if (source !== 'original' || availability?.original) return undefined
+  return availability?.originalError ? `原文段落不可用：${availability.originalError}` : '原文段落尚未就绪'
 }

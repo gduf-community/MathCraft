@@ -2,9 +2,8 @@ import { useId, useRef } from 'react'
 import { CheckCircle2, FileText, Image, LoaderCircle, Paperclip, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
 import { CHAT_ATTACHMENT_ACCEPT, CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
-import { CHAT_MODE_LABELS } from '../../../types'
+import { CHAT_MODE_LABELS, GENERATION_SOURCE_LABELS, isGenerationMode, isGenerationSourceMode } from '../../../types'
 import SegmentedControl from '../../ui/SegmentedControl'
-import { DOCUMENT_SOURCE_LABELS } from '../../../api/documentSourceAvailability'
 import { ChatSourcePicker } from './ChatSourcePicker'
 
 /** 数据管理高危操作的输入框附着审批弹窗：简洁说明操作内容，同意执行 / 拒绝取消 */
@@ -70,7 +69,7 @@ export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
     selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
-    mode, setMode, sessionMode, modeVisible, messages, confirmBusy, pendingConfirm,
+    mode, setMode, sessionMode, modeSuggested, modeVisible, messages, confirmBusy, pendingConfirm,
     sessionLoading, questionsClearing, generating, generationRecoveryError,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
@@ -80,7 +79,7 @@ export default function ChatInput() {
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
-  const showSource = !revising && mode === 'generate' && Boolean(selectedDocId)
+  const showSource = !revising && isGenerationMode(mode) && Boolean(selectedDocId)
   const canSend = (inputDraft.trim().length > 0 || (!revising && chatAttachments.length > 0))
     && !interactionBusy && !chatStatusUnconfirmed && deepseekReady && !(showSource && chatSourceIssue)
 
@@ -99,10 +98,12 @@ export default function ChatInput() {
 
   const onModeChange = (next: typeof mode) => {
     if (interactionBusy || chatStatusUnconfirmed) return
-    setMode(next)
-    if (!botThinking && messages.length > 0 && next !== sessionMode) {
-      // 切换完成后立即告知 AI；模式作为显式参数传递，后端确认后控制器隐藏
-      void sendChat(`已切换到${CHAT_MODE_LABELS[next]}模式`, [], { switchOnly: true, mode: next })
+    // 统一按钮仍按服务端建议续跑被冻结的旧模式请求。
+    const target = next === 'generate' && isGenerationMode(modeSuggested) ? modeSuggested
+      : next === 'generate' && isGenerationMode(sessionMode) ? sessionMode : next
+    setMode(target)
+    if (messages.length > 0 && (target !== sessionMode || target === modeSuggested)) {
+      void sendChat(`已切换到${CHAT_MODE_LABELS[target]}`, [], { switchOnly: true, mode: target })
     }
   }
 
@@ -215,20 +216,21 @@ export default function ChatInput() {
               <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />
               {showSource && (
                 <label className="flex items-center gap-1.5 text-xs text-ink-2">
-                  <span>出题来源</span>
+                  <span>出题意图</span>
                   <select
                     value={chatSourceMode ?? ''}
                     aria-describedby={chatSourceIssue ? sourceIssueId : undefined}
                     disabled={interactionBusy || chatStatusUnconfirmed}
                     onChange={(event) => {
                       const source = event.currentTarget.value
-                      if (source === 'original' || source === 'variant_data') setChatSourceMode(source)
+                      setChatSourceMode(isGenerationSourceMode(source) ? source : null)
                     }}
                     className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
                   >
-                    <option value="" disabled>请选择</option>
-                    <option value="variant_data">{DOCUMENT_SOURCE_LABELS.variant_data}</option>
-                    <option value="original">{DOCUMENT_SOURCE_LABELS.original}</option>
+                    <option value="">用自然语言描述</option>
+                    {Object.entries(GENERATION_SOURCE_LABELS).map(([source, label]) => (
+                      <option key={source} value={source}>{label}</option>
+                    ))}
                   </select>
                 </label>
               )}

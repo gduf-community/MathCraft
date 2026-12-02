@@ -10,7 +10,7 @@ import type {
   ChatMessage,
   ChatMode,
   Difficulty,
-  DocumentSourceMode,
+  GenerationSourceMode,
   ExamWindow,
   FavoriteGroup,
   KbDocument,
@@ -26,7 +26,7 @@ import type {
 import { orderQuestionsByModules } from '../lib/order'
 import { validateDraftAttachments } from '../lib/chatAttachments'
 import type { DraftAttachment } from '../lib/chatAttachments'
-import { CHAT_MODE_LABELS } from '../types'
+import { CHAT_MODE_LABELS, isGenerationMode } from '../types'
 
 import { useAuth } from './AuthContext'
 import { useGenerationTask } from './useGenerationTask'
@@ -80,6 +80,7 @@ async function waitForChatTurn(
 }
 
 interface ChatDraft {
+  sourceMode?: GenerationSourceMode
   text: string
   textVersion: number
   attachments: DraftAttachment[]
@@ -233,8 +234,8 @@ interface AppState {
   spaces: StudySpace[]
   selectedKbId: string
   selectedDocId: string
-  chatSourceMode: DocumentSourceMode | null
-  setChatSourceMode: (source: DocumentSourceMode) => void
+  chatSourceMode: GenerationSourceMode | null
+  setChatSourceMode: (source: GenerationSourceMode | null) => void
   chatSourceIssue: string | undefined
   sourceDocumentsStatus: 'loading' | 'error' | null
   retrySourceDocuments: () => void
@@ -421,7 +422,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [spaces, setSpaces] = useState<StudySpace[]>([])
   const [selectedKbId, setSelectedKbId] = useState('')
   const [selectedDocId, setSelectedDocId] = useState('')
-  const [chatSourceMode, setChatSourceMode] = useState<DocumentSourceMode | null>(null)
   const [sourceDocumentsLoad, setSourceDocumentsLoad] = useState<{
     bankId: string
     status: 'loading' | 'error'
@@ -469,7 +469,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const draftKey = activeSessionId
     ? sessionDraftKey(activeSessionId)
     : documentDraftKey(selectedKbId, selectedDocId)
-  const { text: inputDraft, attachments: chatAttachments } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
+  const { text: inputDraft, attachments: chatAttachments, sourceMode: chatSourceMode = null } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
   const failedChatTurns = activeSessionId ? chatFailures.get(activeSessionId) : undefined
   const chatStatusUnconfirmed = activeSessionId !== null && unconfirmedChatTurns.has(activeSessionId)
   const updateDraft = useCallback((key: string, update: (draft: ChatDraft) => ChatDraft) => {
@@ -478,7 +478,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const next = update(previous)
     if (next === previous) return
     const drafts = new Map(current)
-    if (next.text || next.attachments.length) drafts.set(key, next)
+    if (next.text || next.attachments.length || next.sourceMode) drafts.set(key, next)
     else drafts.delete(key)
     draftStore.current = drafts
     setChatDrafts(drafts)
@@ -598,6 +598,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!sessionIsCurrent()) return
     showSharedToast(text, variant)
   }, [sessionIsCurrent, showSharedToast])
+
+  const setChatSourceMode = useCallback((source: GenerationSourceMode | null) => {
+    updateDraft(getDraftKey(), draft => ({ ...draft, sourceMode: source ?? undefined }))
+  }, [getDraftKey, updateDraft])
 
   const setInputDraft = useCallback((text: string) => {
     if (!sessionIsCurrent()) return
@@ -722,7 +726,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setChatStartedAt(null)
     setMessages([])
     setPendingOriginalShortageMessageId(null)
-    setChatSourceMode(null)
     setModeState('generate')
     setSessionMode('generate')
     setModeVisible(true)
@@ -1051,10 +1054,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [loadSourceDocuments, processingDocuments, selectedKbId, sessionIsCurrent, sourceDocumentsStatus])
 
   const currentDocument = docs.find(doc => doc.id === selectedDocId && doc.kbId === selectedKbId)
-  const chatSourceIssue = !selectedDocId ? undefined
+  const chatSourceIssue = !selectedDocId || !chatSourceMode ? undefined
     : sourceDocumentsStatus === 'loading' ? '正在检查文档来源…'
     : sourceDocumentsStatus === 'error' ? '加载文档来源失败，请重试加载'
-    : chatSourceMode ? documentSourceIssue(currentDocument, chatSourceMode) : '请选择出题来源'
+    : documentSourceIssue(currentDocument, chatSourceMode)
 
   const retrySourceDocuments = useCallback(() => {
     if (sessionIsCurrent()) void loadSourceDocuments(selectedKbRef.current)
@@ -1147,6 +1150,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       return
     }
+    setModeState(res.mode)
     setSessionMode(res.mode)
     setModeVisible(res.kind !== 'reply')
     setModeSuggested(
@@ -1155,7 +1159,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     )
     if (appendReply) {
       const storedShortageId = res.slot_state.original_shortage_message_id
-      setPendingOriginalShortageMessageId(res.mode !== 'generate' ? null
+      setPendingOriginalShortageMessageId(!isGenerationMode(res.mode) ? null
         : res.original_shortage && res.assistant_message_id ? res.assistant_message_id
         : typeof storedShortageId === 'string' ? storedShortageId : null)
       const reply: ChatMessage = {
@@ -1178,6 +1182,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const sentIds = new Set(snapshot.attachments.map(attachment => attachment.id))
         updateDraft(sessionDraftKey(turn.sessionId), draft => ({
           ...draft,
+          sourceMode: draft.sourceMode === snapshot.sourceMode ? undefined : draft.sourceMode,
           text: draft.textVersion === snapshot.textVersion ? '' : draft.text,
           attachments: draft.attachments.filter(attachment => !sentIds.has(attachment.id)),
         }))
@@ -1343,11 +1348,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return
     }
     const sendMode = opts?.mode ?? mode
-    const sourceMode = !revision && !opts?.retryOf && sendMode === 'generate'
-      ? opts?.shortageMessageId ? 'original' : chatSourceMode : null
+    const useDraftSource = !revision && isGenerationMode(sendMode) && !opts?.retryOf
+      && !opts?.switchOnly && opts?.consumeDraft !== false
+    const sourceMode = opts?.shortageMessageId ? 'original' : useDraftSource ? chatSourceMode : null
     if (opts?.shortageMessageId && opts.shortageMessageId !== pendingOriginalShortageMessageId) return
-    if (!revision && !opts?.retryOf && !opts?.switchOnly && !opts?.shortageMessageId
-      && sendMode === 'generate' && chatSourceIssue) {
+    if (useDraftSource && chatSourceIssue) {
       showToast(chatSourceIssue, 'error')
       return
     }
@@ -1360,7 +1365,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const sourceDraftKey = getDraftKey()
     const draft = draftStore.current.get(sourceDraftKey) ?? EMPTY_CHAT_DRAFT
     const snapshot = !opts?.switchOnly && !opts?.retryOf && opts?.consumeDraft !== false
-      ? { text, textVersion: draft.text === text ? draft.textVersion : -1, attachments: [...attachments] }
+      ? { sourceMode: sourceMode ?? undefined, text, textVersion: draft.text === text ? draft.textVersion : -1, attachments: [...attachments] }
       : undefined
     const files = attachments.map(attachment => attachment.file)
     const version = chatVersionRef.current
@@ -1530,10 +1535,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   [getDraftKey, runChat])
 
   const confirmChatShortage = useCallback((messageId: string, choice: OriginalShortageChoice) => {
-    if (pendingOriginalShortageMessageId !== messageId || sessionMode !== 'generate'
+    if (pendingOriginalShortageMessageId !== messageId || !isGenerationMode(sessionMode)
       || !messages.find(message => message.id === messageId)?.original_shortage?.choices.includes(choice)) return
     const text = choice === 'original_only' ? '只交付可用原题' : '同意用变式题补齐缺额'
-    void runChat(text, [], { mode: 'generate', consumeDraft: false, shortageMessageId: messageId })
+    void runChat(text, [], { mode: sessionMode, consumeDraft: false, shortageMessageId: messageId })
   }, [messages, pendingOriginalShortageMessageId, runChat, sessionMode])
 
   const confirmOperation = useCallback(async (accepted: boolean) => {

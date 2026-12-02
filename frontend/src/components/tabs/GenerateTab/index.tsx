@@ -4,6 +4,7 @@ import { Bot, Copy, Download, FileText, Image, Loader2, Paperclip, Pencil, Rotat
 import { downloadChatAttachment } from '../../../api/backend'
 import type { ChatAttachment } from '../../../types'
 import { CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
+import { isGenerationMode } from '../../../types'
 import { useApp } from '../../../store/AppContext'
 import { Latex } from '../../../lib/latex'
 import { OriginalShortageNotice } from '../../ui/OriginalShortageNotice'
@@ -178,7 +179,7 @@ export default function GenerateTab() {
                       {m.role === 'assistant' && m.original_shortage && (
                         <OriginalShortageNotice
                           shortage={m.original_shortage}
-                          onChoose={sessionMode === 'generate' && m.id === pendingOriginalShortageMessageId
+                          onChoose={isGenerationMode(sessionMode) && m.id === pendingOriginalShortageMessageId
                             ? choice => confirmChatShortage(m.id, choice) : undefined}
                           disabled={interactionBusy || chatPauseStatus !== null}
                         />

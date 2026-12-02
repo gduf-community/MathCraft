@@ -1,21 +1,20 @@
-import { Database, MessageCircleQuestion, Sparkles, Zap } from 'lucide-react'
-import { CHAT_MODE_LABELS } from '../../types'
+import { Database, MessageCircleQuestion, Zap } from 'lucide-react'
+import { CHAT_MODE_LABELS, isGenerationMode } from '../../types'
 import type { ChatMode } from '../../types'
 
-const MODES = ['generate', 'creative', 'qa', 'data'] as const satisfies readonly ChatMode[]
+const MODES = ['generate', 'qa', 'data'] as const satisfies readonly ChatMode[]
 const MODE_ICONS = {
   generate: Zap,
-  creative: Sparkles,
   qa: MessageCircleQuestion,
   data: Database,
 }
 
 export function ChatModeIcon({ mode, className }: { mode: ChatMode; className?: string }) {
-  const Icon = MODE_ICONS[mode] ?? MODE_ICONS.generate
+  const Icon = MODE_ICONS[isGenerationMode(mode) ? 'generate' : mode]
   return <Icon size={14} aria-hidden="true" className={className} />
 }
 
-/** iOS 风格滑动分段控制器：宽度贴合文字，白色滑块随当前段平移；模式与提示词模板一一对应 */
+/** iOS 风格滑动分段控制器：宽度贴合文字，白色滑块随当前段平移 */
 export default function SegmentedControl({
   value,
   onChange,
@@ -25,18 +24,17 @@ export default function SegmentedControl({
   onChange: (mode: ChatMode) => void
   disabled?: boolean
 }) {
-  const index = MODES.findIndex((mode) => mode === value)
-  const current = index < 0 ? 0 : index
+  const current = MODES.indexOf(isGenerationMode(value) ? 'generate' : value)
   return (
     <div
-      className="relative grid w-fit max-w-full grid-cols-4 rounded-lg bg-page p-0.5 text-xs shadow-[0_1px_4px_rgba(30,90,180,0.10)]"
+      className="relative grid w-fit max-w-full grid-cols-3 rounded-lg bg-page p-0.5 text-xs shadow-[0_1px_4px_rgba(30,90,180,0.10)]"
       role="group"
       aria-label="对话模式"
     >
       <span
         aria-hidden
         className="absolute inset-y-0.5 left-0.5 rounded-md bg-white shadow-[0_1px_5px_rgba(30,90,180,0.16)] motion-safe:transition-transform motion-safe:duration-200 motion-safe:ease-out"
-        style={{ width: 'calc((100% - 4px) / 4)', transform: `translateX(${current * 100}%)` }}
+        style={{ width: `calc((100% - 4px) / ${MODES.length})`, transform: `translateX(${current * 100}%)` }}
       />
       {MODES.map((mode, i) => (
         <button

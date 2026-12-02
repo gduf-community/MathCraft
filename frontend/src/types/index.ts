@@ -89,7 +89,18 @@ export interface KnowledgeBase {
 /** 文档入库状态，与后端文档契约一致。 */
 export type DocumentStatus = 'uploaded' | 'parsing' | 'ocr' | 'chunking' | 'embedding' | 'ready' | 'failed' | 'deleting'
 
-export type DocumentSourceMode = 'original' | 'variant_data'
+export const GENERATION_SOURCE_LABELS = {
+  original: '取教材原题',
+  variant_data: '变式 · 改数据',
+  variant_context: '变式 · 换背景',
+  new: '全新命题',
+} as const
+
+export type GenerationSourceMode = keyof typeof GENERATION_SOURCE_LABELS
+
+export function isGenerationSourceMode(value: unknown): value is GenerationSourceMode {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(GENERATION_SOURCE_LABELS, value)
+}
 
 export interface DocumentSourceAvailability {
   simplified?: boolean
@@ -225,9 +236,13 @@ export interface ChatMessage {
 
 export type ChatMode = 'generate' | 'creative' | 'qa' | 'data'
 
+export function isGenerationMode(mode: ChatMode | null): mode is 'generate' | 'creative' {
+  return mode === 'generate' || mode === 'creative'
+}
+
 export const CHAT_MODE_LABELS: Record<ChatMode, string> = {
-  generate: '快速出题',
-  creative: '创新命题',
+  generate: '出题模式',
+  creative: '出题模式',
   qa: '知识答疑',
   data: '数据管理',
 }

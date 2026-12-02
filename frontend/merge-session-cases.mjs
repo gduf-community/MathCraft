@@ -5,7 +5,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   async function prepare(page) {
     await selectBank(page)
     await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
-    await page.waitForFunction(() => window.mergeApp.chatSourceMode === 'variant_data')
+    await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A')
   }
   async function seed(page) {
     await prepare(page)
@@ -193,11 +193,40 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       await page.evaluate(() => window.mergeApp.retryChat('historic-user'))
       await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').length === 2)
       const requests = await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').map(c => ({
-        sessionId:c.args[0], mode:c.args[5], switchOnly:c.args[6],
+        sessionId:c.args[0], mode:c.args[5], switchOnly:c.args[6], source:c.args[8]?.sourceMode ?? null,
       })))
-      assert.deepEqual(requests, Array.from({length:2}, () => ({sessionId:target.id, mode, switchOnly:false})))
+      assert.deepEqual(requests, Array.from({length:2}, () => ({sessionId:target.id, mode, switchOnly:false, source:null})))
     })
   }
+
+  await providerCase('generation history shares an icon and resumes a pending creative switch with the stored request', async page => {
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.sessions = ['generate', 'creative'].map(mode => ({session_id:mode, mode, title:mode,
+        bank_id:'bank-A', document_id:'doc-bank-A'}))
+      h.backend.getChatSession = () => ({mode:'generate', pending_mode_switch:'creative', messages:[
+        {id:'old-user', role:'user', text:'请参考附件命题'}, {id:'ask', role:'assistant', text:'请切换模式'},
+      ]})
+      h.generation++
+      window.remountMerge()
+    })
+    const history = page.getByRole('list', {name:'历史会话列表'})
+    const quick = history.getByRole('button', {name:/generate/})
+    const creative = history.getByRole('button', {name:/creative/})
+    const icon = button => button.locator('svg').evaluate(svg => svg.innerHTML)
+    assert.equal(await icon(quick), await icon(creative))
+    assert.equal(await quick.getAttribute('aria-describedby') === await creative.getAttribute('aria-describedby'), false)
+    await quick.click()
+    await page.waitForFunction(() => window.mergeApp.modeSuggested === 'creative')
+    const button = page.getByRole('button', {name:'出题模式', exact:true})
+    assert.equal(await button.getAttribute('aria-pressed'), 'true')
+    await button.click()
+    await page.waitForFunction(() => window.mergeApp.sessionMode === 'creative')
+    const request = await page.evaluate(() => window.mergeHarness.calls.find(c => c.name === 'sendChatMessage').args)
+    assert.equal(request[0], 'generate')
+    assert.deepEqual(request.slice(4, 7), [[], 'creative', true])
+    assert.equal(request[8]?.sourceMode, undefined)
+  }, 'history')
 
   await providerCase('empty restored QA session keeps the controller visible with QA selected', async page => {
     await prepare(page)
@@ -596,16 +625,17 @@ export async function runGenerationTaskCases({providerCase, settleRender}) {
     const confirmationId = '22222222-2222-4222-8222-222222222222'
     await page.evaluate(async ({body, confirmationId, done}) => {
       const h = window.mergeHarness
-      h.documents['bank-A'] = [{...h.doc('bank-A'), status:'parsing', simplified_status:'unavailable'}]
+      h.documents['bank-A'] = [{...h.doc('bank-A'), status:'parsing', original_status:'unavailable'}]
       const task = window.generationTask
-      try { await task.start(body) } catch (error) { h.sourceError = error.message }
+      try { await task.start({...body, source_mode:'original'}) } catch (error) { h.sourceError = error.message }
+      h.documents['bank-A'][0].original_status = 'ready'
       h.backend.getGenerationProgress = id => id === 'fake-task'
         ? {...done, status:'failed', error:{original_shortage:{scope:'第一章', groups:[], choices:['original_only']},
           original_shortage_request_id:confirmationId}}
         : {...done, status:'done'}
       await task.start({...body, source_mode:'original'})
     }, {body, confirmationId, done})
-    assert.match(await page.evaluate(() => window.mergeHarness.sourceError), /简化稿尚未就绪/)
+    assert.match(await page.evaluate(() => window.mergeHarness.sourceError), /原文段落尚未就绪/)
     await page.waitForFunction(() => !!window.generationTask.generationShortage?.confirmationId)
     await page.evaluate(async () => {
       const h = window.mergeHarness
