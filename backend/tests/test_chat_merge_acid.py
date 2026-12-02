@@ -13,7 +13,8 @@ from app.models import BankMember, ChatApproval, ChatMessage, ChatSession, Gener
 from app.models import Question as SavedQuestion
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import (
-    Difficulty, GenerateParams, OptionItem, OriginalAvailability, Question, QuestionType, TypeCount,
+    Difficulty, GenerateParams, OptionItem, OriginalAvailability, Question, QuestionProvenance,
+    QuestionType, TypeCount,
 )
 from app.services import generation, question_review
 from app.services.question_delivery import review_with_refill
@@ -243,22 +244,36 @@ def test_history_lists_only_current_owner_and_hides_revoked_material(
     assert response.json()["items"] == []
 
 
+@pytest.mark.parametrize(("message", "extracted_source", "expected_source"), [
+    ("出一道图像导数单选题", None, "new"),
+    ("从教材原题中选一道图像导数单选题", "original", "original"),
+])
 def test_creative_refill_retains_source_scope_image_directive_and_run(
-    client, teacher, resources, monkeypatch,
+    client, teacher, resources, monkeypatch, sdk_model, message, extracted_source, expected_source,
 ):
-    monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
-        "intent": "creative", "confidence": "high",
-    })
-    monkeypatch.setattr(slots, "chat_json", lambda *a, **k: {
+    requirements = {
         "types": [{"type": "single", "count": 1}], "scope": "图像导数",
-        "source_mode": "original", "difficulty": "中", "image_note": "参考图片的切线构型",
-    })
+        "difficulty": "中", "image_note": "参考图片的切线构型",
+    }
+    if extracted_source:
+        requirements["source_mode"] = extracted_source
+    sdk_model.on_tool("request_questions", lambda call: {"requirements": requirements})
     captured = []
 
     def generate(params, doc_name, **kwargs):
         captured.append((params, kwargs))
         kwargs["cancel_check"]()
-        return [_question(f"合成创新题{len(captured)}")]
+        index = len(captured)
+        question = _question(f"求曲线在横坐标为 {index} 的点处的切线斜率")
+        if expected_source == "original":
+            question.classification = "original"
+            question.provenance = QuestionProvenance(
+                source_role="original", document_id=resources["document_id"],
+                chunk_ids=[f"chunk-{index}"], page=index,
+            )
+        else:
+            question.classification = "innovative"
+        return [question]
 
     reviews = []
 
@@ -270,19 +285,28 @@ def test_creative_refill_retains_source_scope_image_directive_and_run(
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", generate)
     monkeypatch.setattr(question_review, "review_questions", review)
-    response = post_chat(client, teacher, resources, mode="creative")
+    response = post_chat(client, teacher, resources, mode="creative", message=message)
     assert response.status_code == 200, response.text
-    assert len(response.json()["questions"]) == 1
-    assert len(captured) == 2
+    body = response.json()
+    question, = body["questions"]
+    assert len(captured) == len(reviews) == 2
     for params, kwargs in captured:
-        assert params.source_mode == "new" and params.scope == "图像导数"
-        assert "参考图片的切线构型" in kwargs["directive"]
+        assert params.source_mode == expected_source and params.scope == "图像导数"
+        if expected_source == "new":
+            assert "参考图片的切线构型" in kwargs["directive"]
+        else:
+            assert kwargs["directive"] == ""
         assert kwargs["hyde_text"] is None
-    assert all(params.source_mode == "new" for params in reviews)
+    assert all(params.source_mode == expected_source for params in reviews)
+    if expected_source == "original":
+        assert question["classification"] == "original" and question["provenance"]["page"] == 2
+    else:
+        assert question["classification"] == "innovative"
     with SessionLocal() as db:
-        batch = db.get(GenerationBatch, response.json()["batch_id"])
-        assert json.loads(batch.params_json)["source_mode"] == "new"
-        assert db.scalar(select(func.count()).select_from(OpsRun)) == 1
+        batch = db.get(GenerationBatch, body["batch_id"])
+        assert json.loads(batch.params_json)["source_mode"] == expected_source
+        run, = db.scalars(select(OpsRun)).all()
+        assert run.status == "completed" and run.batch_id == batch.id and run.delivered_count == 1
 
 
 def test_initial_original_shortage_keeps_need_confirm_classification(
