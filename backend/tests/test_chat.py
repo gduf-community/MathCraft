@@ -89,23 +89,35 @@ def test_history_orders_a_turn_when_message_timestamps_match(client, teacher, db
     assert [message["role"] for message in response.json()["messages"]] == ["user", "assistant"]
 
 
-def test_chat_message_generates_questions(client, teacher, monkeypatch):
+@pytest.fixture
+def variant_session(client, teacher, monkeypatch):
+    """为连续出题提供同范围、可定位的计算题和选择题母题。"""
     from app.services.rag import question_gen
 
     bank, doc = _setup(client, teacher)
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *_a, **_kw: [{
-        "source": "original", "source_version": _kw.get("source_version"), "document_id": doc["document_id"],
-        "chunk_id": "test-parent", "page": 1,
-        "text": "# 导数\n1. 选择函数 $f(x)=x^2$ 的导数。\nA. $2x$ B. $x$",
-    }])
-    monkeypatch.setattr(question_gen, "is_source_variant", lambda *_: True)
-    session = client.post(
-        "/api/chat/sessions",
-        json={"bank_id": bank["id"], "document_id": doc["document_id"]},
-        headers=teacher,
-    ).json()
-    session_id = session["session_id"]
+    doc_id = doc["document_id"]
 
+    def ordered_blocks(bank_id, document_id, *, source, source_version):
+        assert (bank_id, document_id, source) == (bank["id"], doc_id, "original")
+        return [{
+            "source": source, "source_version": source_version, "document_id": doc_id,
+            "chunk_id": "derivative-exercises", "page": 1,
+            "text": ("# 导数\n## 计算题\n1. 求函数 $f(x)=x^2$ 的导数。\n"
+                     "## 单项选择题\n2. 选择函数 $f(x)=x^2$ 的导数。\n"
+                     "A. $2x$ B. $x$ C. $2$ D. $0$"),
+        }]
+
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered_blocks)
+    monkeypatch.setattr(question_gen, "is_source_variant", lambda q, parent, *_: q.type == parent.kind)
+    response = client.post(
+        "/api/chat/sessions", headers=teacher, json={"bank_id": bank["id"], "document_id": doc_id},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["session_id"]
+
+
+def test_chat_message_generates_questions(client, teacher, variant_session):
+    session_id = variant_session
     resp = client.post(
         f"/api/chat/sessions/{session_id}/messages",
         json={"message": "帮我出 2 道选择题，范围是导数，改数据，中等难度", "existing_stems": []},
@@ -135,22 +147,17 @@ def test_chat_message_generates_questions(client, teacher, monkeypatch):
     assert persisted["items"][0]["knowledge_point"] == "导数"
 
 
-def test_delivered_round_clears_type_slots_for_next_request(client, teacher, monkeypatch):
+def test_delivered_round_clears_type_slots_for_next_request(
+    client, teacher, variant_session, monkeypatch, sdk_model,
+):
     """已交付任务的题型数量槽位在交付时清空：换题型的下一轮严格按新数量出题。
 
     回归背景：旧实现里 compute:5 残留在槽位中，下一轮请求 12 道选择题时
     merge 把两个题型累加，实际生成 5+12=17 道。
     """
-    from app.services.rag import chat_flow, slots as rag_slots
+    from app.services.rag import chat_flow
 
-    bank, doc = _setup(client, teacher)
-    session = client.post(
-        "/api/chat/sessions",
-        json={"bank_id": bank["id"], "document_id": doc["document_id"]},
-        headers=teacher,
-    ).json()
-    url = f"/api/chat/sessions/{session['session_id']}/messages"
-
+    url = f"/api/chat/sessions/{variant_session}/messages"
     calls: list[list[tuple[str, int]]] = []
     real_generate = chat_flow.generate_questions
 
@@ -159,10 +166,9 @@ def test_delivered_round_clears_type_slots_for_next_request(client, teacher, mon
         return real_generate(params, *args, **kwargs)
 
     monkeypatch.setattr(chat_flow, "generate_questions", spy_generate)
-    monkeypatch.setattr(rag_slots, "chat_json", lambda *a, **kw: {
-        "types": [{"type": "compute", "count": 2}], "scope": "导数",
-        "difficulty": "中", "mixed_difficulty": False,
-    })
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中",
+    }})
     resp = client.post(
         url,
         json={"message": "帮我出 2 道计算题，范围是导数，中等难度", "existing_stems": [],
@@ -173,10 +179,11 @@ def test_delivered_round_clears_type_slots_for_next_request(client, teacher, mon
     assert resp.json()["done"] is True
     assert calls == [[("compute", 2)]]
 
-    monkeypatch.setattr(rag_slots, "chat_json", lambda *a, **kw: {
-        "types": [{"type": "single", "count": 3}], "scope": "导数",
-        "difficulty": "低", "mixed_difficulty": False,
-    })
+    assert resp.json()["slot_state"]["types"] == []
+    assert [q["type"] for q in resp.json()["questions"]] == ["compute"] * 2
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "single", "count": 3}], "difficulty": "低",
+    }})
     resp = client.post(
         url,
         json={"message": "帮我生成 3 道选择题，难度低", "existing_stems": []},
@@ -187,53 +194,38 @@ def test_delivered_round_clears_type_slots_for_next_request(client, teacher, mon
     assert data["done"] is True
     # 第二轮只包含新请求的题型数量，旧任务题型不再累加
     assert calls == [[("compute", 2)], [("single", 3)]]
-    assert len(data["questions"]) == 3
+    assert [q["type"] for q in data["questions"]] == ["single"] * 3
 
 
-def test_unknown_intent_gets_conversational_reply(client, teacher, monkeypatch):
-    """非出题消息（如「我刚刚说了什么」）基于短期记忆自然回应，不机械追问槽位。"""
-    bank, doc = _setup(client, teacher)
-    session = client.post(
-        "/api/chat/sessions",
-        json={"bank_id": bank["id"], "document_id": doc["document_id"]},
-        headers=teacher,
-    ).json()
-    url = f"/api/chat/sessions/{session['session_id']}/messages"
+def test_unknown_intent_gets_conversational_reply(client, teacher, variant_session, sdk_model):
+    """回顾刚交付的任务时，一次意图调用带入历史并直接返回自然语言回复。"""
+    url = f"/api/chat/sessions/{variant_session}/messages"
+    message = "帮我出 2 道计算题，范围是导数，中等难度"
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中",
+    }})
+    first = client.post(url, json={"message": message, "source_mode": "variant_data"}, headers=teacher)
+    assert first.status_code == 200, first.text
+    delivered = first.json()
+    assert delivered["done"] and [q["type"] for q in delivered["questions"]] == ["compute"] * 2
 
-    # 第一轮正常出题，给短期记忆积累素材
-    resp = client.post(
-        url,
-        json={"message": "帮我出 2 道计算题，范围是导数，中等难度", "existing_stems": []},
-        headers=teacher,
-    )
-    assert resp.status_code == 200 and resp.json()["done"] is True
-
-    captured: dict = {}
-
-    def fake_casually(mode, doc_name, history, message, api_key=None, **kwargs):
-        captured["history_texts"] = [h.get("text") for h in history]
-        captured["message"] = message
-        captured["mode"] = mode
-        return "你刚才让我生成 2 道中等难度的导数计算题。"
-
-    monkeypatch.setattr("app.api.chat.answer_casually", fake_casually)
-    monkeypatch.setattr("app.api.chat.detect_intent", lambda *a, **k: {
+    followup = "我刚刚说了什么"
+    reply = "你刚才让我生成 2 道中等难度的导数计算题。"
+    sdk_model.on_tool("record_intent", lambda _: {
         "intent": "unknown", "confidence": "low", "need_confirm": True,
-        "suggested_template": "none", "slots": {}, "reason": "测试桩",
+        "slots": None, "reason": "用户回顾上一轮请求", "reply": reply,
     })
-    resp = client.post(
-        url,
-        json={"message": "我刚刚说了什么", "existing_stems": []},
-        headers=teacher,
-    )
+    previous_calls = len(sdk_model.calls)
+    resp = client.post(url, json={"message": followup}, headers=teacher)
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert data["done"] is True
-    assert "2 道" in data["reply"]
-    # 自由对话拿到了短期记忆与当前消息
-    assert any("计算题" in text for text in captured["history_texts"])
-    assert captured["message"] == "我刚刚说了什么"
-    assert captured["mode"] == "generate"
+    assert data["done"] and data["kind"] == "reply" and data["reply"] == reply
+    assert data["questions"] == [] and data["batch_id"] is None
+    call, = sdk_model.calls[previous_calls:]
+    assert call.tools == ("record_intent",) and "「出题」模式" in call.instructions
+    assert [(item["role"], item["content"]) for item in call.input] == [
+        ("user", message), ("assistant", delivered["reply"]), ("user", followup),
+    ]
 
 
 def test_chat_requires_membership(client, teacher, student):
@@ -279,38 +271,34 @@ def test_chat_cannot_access_other_session(client, teacher, student, db):
     assert resp.status_code == 404
 
 
-def test_reply_count_refills_after_review_drops(client, teacher, monkeypatch):
+def test_reply_count_refills_after_review_drops(client, teacher, variant_session, monkeypatch):
     """审核剔除后自动补齐：最终数量严格达标，回复按审核后的真实道数汇报。"""
-    bank, doc = _setup(client, teacher)
-    session = client.post(
-        "/api/chat/sessions",
-        json={"bank_id": bank["id"], "document_id": doc["document_id"]},
-        headers=teacher,
-    ).json()
-
     from app.services import question_review
 
+    reviewed_counts = []
+
     def drop_one(db, user_id, questions, *args, **kwargs):
+        reviewed_counts.append(len(questions))
         kept = questions[:1]
         stats = question_review.ReviewStats(duplicates=len(questions) - 1)
         return kept, stats
 
     monkeypatch.setattr(question_review, "review_questions", drop_one)
     resp = client.post(
-        f"/api/chat/sessions/{session['session_id']}/messages",
+        f"/api/chat/sessions/{variant_session}/messages",
         json={"message": "帮我出 2 道选择题，范围是导数，改数据，中等难度", "existing_stems": []},
         headers=teacher,
     )
+    assert resp.status_code == 200, resp.text
     data = resp.json()
-    # 审核每轮只放行 1 道，补齐循环自动补出，最终严格达到要求的 2 道
+    assert reviewed_counts == [2, 1]
     assert len(data["questions"]) == 2
     assert "共 2 道" in data["reply"]
 
-    latest = client.get(
-        f"/api/generate/batches/latest?bank_id={bank['id']}&document_id={doc['document_id']}",
-        headers=teacher,
-    ).json()
-    assert len(latest["questions"]) == 2
+    persisted = client.get("/api/questions", params={"batch_id": data["batch_id"]}, headers=teacher)
+    assert persisted.status_code == 200, persisted.text
+    assert persisted.json()["total"] == 2
+    assert {q["id"] for q in persisted.json()["items"]} == {q["id"] for q in data["questions"]}
 
 
 def test_build_result_reply_variants():
