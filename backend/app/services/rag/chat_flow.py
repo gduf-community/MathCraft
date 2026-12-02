@@ -9,8 +9,11 @@ from app.services.generation_cancellation import GenerationCanceled, cancellatio
 from app.services.question_delivery import review_with_refill as review_with_refill
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import friendly_error
+from app.services.rag.original_source import has_attachment_exercise
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
-from app.services.rag.question_gen import TYPE_LABELS, FailureCB, NeedConfirmError, generate_questions
+from app.services.rag.question_gen import (
+    TYPE_LABELS, FailureCB, NeedConfirmError, ParentRequired, generate_questions,
+)
 from app.services.rag.slots import (
     build_followup, build_natural_followup, build_params, extract_slots, merge_slots,
     missing_keys,
@@ -204,6 +207,7 @@ def handle_chat(
     attachment_context: str | AttachmentContext = "",
     source_mode: str | None = None,
     resuming_originals: bool = False,
+    extracted_slots: dict | None = None,
 ) -> dict:
     """从用户要求补齐槽位，再将附件资料传给命题。"""
 
@@ -213,19 +217,38 @@ def handle_chat(
 
     report(3, "正在理解你的要求")
     choice = original_shortage_choice(slot_state or {}, message)
-    if choice:
+    confirmed_parent = bool(slot_state.get("parent_confirmation_pending")) and (
+        message.strip().rstrip("。.!！") in {"同意只按知识点创新", "只按知识点创新", "仅按知识点创新"}
+        and source_mode in (None, "new", slot_state.get("source_mode"))
+    )
+    if choice or confirmed_parent:
         state = {**slot_state}
+        if confirmed_parent:
+            state["source_mode"] = "new"
     else:
-        state = merge_slots(slot_state or {}, extract_slots(
+        extracted = extracted_slots if extracted_slots is not None else extract_slots(
             message, history, api_key=api_key, images=images,
-        ))
+        )
+        state = merge_slots(slot_state or {}, extracted)
+        if images or state.get("scope") != slot_state.get("scope"):
+            state.pop("image_exercise", None)
+        if images:
+            transcript = extracted.get("image_exercise")
+            if (isinstance(transcript, str) and len(transcript) <= 8000
+                    and has_attachment_exercise(transcript)):
+                state["image_exercise"] = transcript.strip()
         state.pop("original_shortage_message_id", None)
         if source_mode is not None:
             state["source_mode"] = source_mode
+    state.pop("parent_confirmation_pending", None)
     state.pop("original_shortage_pending", None)
     generation_state, generation_context = _with_document_scope(
         state, message, document_id, attachment_context,
     )
+    if transcript := state.get("image_exercise"):
+        generation_context = f"{generation_context}\n【截图母题】\n{transcript}".strip()
+        if not generation_state.get("scope") and re.search(r"按.*(?:图|附件)|根据.*(?:图|附件)", message):
+            generation_state = {**state, "scope": "附件参考片段覆盖的知识点"}
     missing = missing_keys(generation_state)
     if missing:
         reply = (
@@ -236,7 +259,7 @@ def handle_chat(
                 "questions": [], "done": False}
     if document_id and not generation_state.get("source_mode"):
         return {
-            "reply": "请选择使用原文段落出原题，或使用简化稿按知识点出题。",
+            "reply": "请选择取教材原题、改数据、换背景或全新命题。",
             "slot_state": state, "questions": [], "done": False,
         }
 
@@ -244,7 +267,7 @@ def handle_chat(
     params, scope = build_params(generation_state, bank_id, document_id)
     params = params.model_copy(update={
         "scope": scope, "existing_stems": list(existing_stems or []),
-        "original_shortage_choice": choice,
+        "original_shortage_choice": choice, "allow_knowledge_only": confirmed_parent,
     })
     if on_generate:
         on_generate(params)
@@ -267,12 +290,17 @@ def handle_chat(
             api_key=api_key,
             hyde_text=hyde_text,
             retrieve_fn=retrieve_fn,
-            progress_cb=gen_progress,
+            progress_cb=gen_progress, directive=creative_directive(params, state),
             allow_partial=True,
             on_failure=on_generation_failure,
             attachment_context=generation_context,
             **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
         )
+    except ParentRequired as exc:
+        _guard(cancel_check)
+        return {"reply": str(exc), "slot_state": {
+            **state, "scope": scope, "parent_confirmation_pending": True,
+        }, "questions": [], "done": False, "generation_error": RunErrorCode.NEED_CONFIRM}
     except NeedConfirmError as exc:
         return original_shortage_result({**state, "scope": scope}, exc)
     except ValueError as exc:
@@ -283,35 +311,23 @@ def handle_chat(
     _guard(cancel_check)
     report(78, f"已生成 {len(questions)} 道，正在查重与评估难度")
     state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
+    state.pop("image_exercise", None)
     return {
         "reply": DONE_REPLY.format(n=len(questions)),
         "generation_attachment_context": generation_context,
         "slot_state": {**state, "scope": scope},
+        "review_candidates": questions,
         "questions": [q.model_dump() for q in questions],
         "done": True,
     }
 
 
-# ---------------- 创新命题：一次一道，支持图片题型模仿 ----------------
-
-def _creative_missing(state: dict) -> list[str]:
-    missing = []
-    if not state.get("scope"):
-        missing.append("scope")
-    types = state.get("types") or []
-    if not types or not types[0].get("type"):
-        missing.append("types")
-    if not state.get("difficulty"):
-        missing.append("difficulty")
-    return missing
-
-
-def build_creative_followup(missing: list[str]) -> str:
-    from app.services.rag.prompts import CREATIVE_FOLLOWUP_LINES
-
-    lines = [CREATIVE_FOLLOWUP_LINES[k] for k in ("scope", "types", "difficulty") if k in missing]
-    numbered = [f"{i}. {line}" for i, line in enumerate(lines, 1)]
-    return "\n".join(["生成创新题还需要了解以下信息哦", *numbered, "您可以一次性告诉我"])
+def creative_directive(params: GenerateParams, state: dict) -> str:
+    """Keep innovation and image instructions consistent during generation and refill."""
+    if params.source_mode != "new":
+        return ""
+    note = state.get("image_note")
+    return CREATIVE_SYSTEM_EXTRA + (f"\n参考图片的题型说明：{note}" if note else "")
 
 
 def handle_creative(
@@ -331,60 +347,17 @@ def handle_creative(
     on_generation_failure: FailureCB | None = None,
     *,
     attachment_context: str | AttachmentContext = "",
+    extracted_slots: dict | None = None,
+    source_mode: str | None = None,
+    resuming_originals: bool = False,
 ) -> dict:
-    """创新命题：固定单题，题干追求新颖；查重与难度评估复用快速出题中间件。"""
-
-    def report(percent: int, stage: str) -> None:
-        if progress_cb:
-            progress_cb(percent, stage)
-
-    report(3, "正在理解你的要求")
-    state = merge_slots(slot_state or {}, extract_slots(
-        message, history, api_key=api_key, images=images,
-    ))
-    types = state.get("types") or []
-    state["types"] = ([{"type": types[0]["type"], "count": 1}]
-                      if types and types[0].get("type") else [])
-    generation_state, generation_context = _with_document_scope(
-        state, message, document_id, attachment_context,
+    """Continue legacy creative conversations using the shared quota and review flow."""
+    return handle_chat(
+        bank_id, document_id, doc_name, message, history,
+        {**slot_state, "source_mode": slot_state.get("source_mode") or "new"},
+        existing_stems=existing_stems, api_key=api_key, hyde_text=hyde_text, images=images,
+        progress_cb=progress_cb, cancel_check=cancel_check, on_generate=on_generate,
+        on_generation_failure=on_generation_failure, attachment_context=attachment_context,
+        source_mode=source_mode, extracted_slots=extracted_slots,
+        resuming_originals=resuming_originals,
     )
-    missing = _creative_missing(generation_state)
-    if missing:
-        return {"reply": build_creative_followup(missing), "slot_state": state,
-                "questions": [], "done": False}
-
-    params, scope = build_params(generation_state, bank_id, document_id)
-    params = params.model_copy(update={
-        "source_mode": "new", "scope": scope, "existing_stems": list(existing_stems or []),
-    })
-    _guard(cancel_check)
-    if on_generate:
-        on_generate(params)
-    directive = CREATIVE_SYSTEM_EXTRA
-    if state.get("image_note"):
-        directive += f"\n参考图片的题型说明：{state['image_note']}"
-    report(8, "正在构思创新题")
-
-    def gen_progress(percent: int, stage: str) -> None:
-        _guard(cancel_check)
-        report(10 + int(percent * 0.65), stage)
-
-    questions = generate_questions(
-        params, doc_name, scope=scope, existing_stems=existing_stems,
-        api_key=api_key, hyde_text=hyde_text, directive=directive,
-        progress_cb=gen_progress,
-        allow_partial=True,
-        on_failure=on_generation_failure,
-        attachment_context=generation_context,
-        **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
-    )
-    _guard(cancel_check)
-    report(78, "正在查重与评估难度")
-    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
-    return {
-        "reply": DONE_REPLY.format(n=len(questions)),
-        "generation_attachment_context": generation_context,
-        "slot_state": state,
-        "questions": [q.model_dump() for q in questions],
-        "done": True,
-    }

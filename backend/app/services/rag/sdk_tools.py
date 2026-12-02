@@ -35,6 +35,7 @@ class QuestionRequest(BaseModel):
     scope: str | None = None
     mixed_difficulty: bool | None = None
     image_note: str | None = None
+    image_exercise: str | None = Field(default=None, max_length=8000)
     source_mode: Literal["original", "variant_data", "variant_context", "new"] | None = None
 
 

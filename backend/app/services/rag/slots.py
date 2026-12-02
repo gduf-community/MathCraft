@@ -16,7 +16,7 @@ from app.services.rag.prompts import FOLLOWUP_SYSTEM, SLOT_EXTRACT_SYSTEM
 
 logger = logging.getLogger("app.rag.slots")
 
-# 槽位检查顺序即追问顺序。题目来源已不再追问：知识库只存知识点，没有原题可还原。
+# 题型条件补齐后由聊天入口确认命题来源。
 SLOT_ORDER = ["types", "count", "difficulty", "scope"]
 
 SOURCE_ALIASES = {

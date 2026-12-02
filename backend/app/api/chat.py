@@ -58,7 +58,6 @@ from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually, build_short_term_history
 from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
-from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import TYPE_LABELS
 from app.services.rag.skills import ChatContext, get_skill
 from app.services.rag.slots import normalize_difficulty_slots
@@ -1214,7 +1213,9 @@ def _run_message(
     params = None
     groups: list[GenerationReviewGroup] = []
     if result["questions"] or (generation_params is not None and not failure_code):
-        questions = [Question.model_validate(q) for q in result["questions"]]
+        candidates = result.get("review_candidates")
+        questions = (candidates if candidates is not None else
+                     [Question.model_validate(q) for q in result["questions"]])
         params = generation_params or generation.build_params_from_slots(
             result["slot_state"], bank_id, document_id,
         )
@@ -1233,11 +1234,7 @@ def _run_message(
                 cancel_check=check_canceled, deduplicate=False,
             )
 
-        directive = ""
-        if state.mode == "creative":
-            directive = CREATIVE_SYSTEM_EXTRA
-            if result["slot_state"].get("image_note"):
-                directive += f"\n参考图片的题型说明：{result['slot_state']['image_note']}"
+        directive = chat_flow.creative_directive(params, result["slot_state"])
 
         def gen_fn(refill_params, stems, report, on_failure):
             return question_gen.generate_questions(

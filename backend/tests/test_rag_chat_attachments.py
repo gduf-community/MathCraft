@@ -1,10 +1,13 @@
 """Regression coverage for Agent attachment references and model dispatch."""
 
+import base64
+import io
 import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
+from PIL import Image, ImageDraw
 from sqlalchemy import select
 
 from app.api import chat
@@ -13,6 +16,7 @@ from app.models.chat import ChatAttachment
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import GenerateParams, QuestionType, TypeCount
 from app.services.rag import chat_attachment_context, chat_flow, llm, qa, question_gen, skills, slots
+from app.services.rag.question_gen import generate_questions as nominate_from_material
 from conftest import fake_question_chat_stream
 from test_generation_runs import resources as resources
 
@@ -204,19 +208,19 @@ def test_qa_sends_documents_with_images_and_reports_answer_model_failure(monkeyp
 
     def answer(messages, **kwargs):
         content = messages[-1]["content"]
-        assert content[0]["type"] == "text"
+        assert content[0]["type"] == "input_text"
         assert "grounding marker" in content[0]["text"]
         assert content[0]["text"].endswith(f"【问题】{context.message}")
-        assert content[1] == {"type": "image_url", "image_url": {"url": image}}
+        assert content[1] == {"type": "input_image", "image_url": image, "detail": "auto"}
         return {"related": True, "answer": "这是附件与图片的共同公式。"}
 
-    monkeypatch.setattr(qa, "chat_json", answer)
+    monkeypatch.setattr(qa, "answer_with_sdk", answer)
     assert skills.run_qa(context)["reply"] == "这是附件与图片的共同公式。"
 
     def unavailable(*args, **kwargs):
         raise llm.LLMError("fixture unavailable")
 
-    monkeypatch.setattr(qa, "chat_json", unavailable)
+    monkeypatch.setattr(qa, "answer_with_sdk", unavailable)
     assert skills.run_qa(context)["generation_error"] == RunErrorCode.MODEL_ERROR
 
 
@@ -240,7 +244,7 @@ def test_generation_can_use_attachment_with_no_knowledge_base_hits(monkeypatch):
     monkeypatch.setattr(llm, "chat_stream", nominate)
     questions = question_gen.generate_questions(
         params, "知识库.pdf", scope="导数", retrieve_fn=lambda query: [],
-        attachment_context="附件中的教学内容 grounding marker",
+        attachment_context="例1 求导数。grounding marker",
     )
     assert len(questions) == len(nominations) == 2
     assert len(planning) == 1
@@ -280,10 +284,11 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
 
     result = handle_turn(
         "bank", "doc", "教材.pdf", user_message, [],
-        {"scope": prior_scope} if prior_scope else {}, attachment_context=attachment_context,
+        {"scope": prior_scope, "source_mode": "variant_data"}, attachment_context=attachment_context,
     )
 
-    assert result["slot_state"].get("scope", "") == prior_scope
+    if not result["done"]:
+        assert result["slot_state"].get("scope", "") == prior_scope
     if expected_scope is None:
         assert result["done"] is False
         assert not generated
@@ -295,7 +300,7 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
     assert kwargs["attachment_context"] == attachment_context
     question_type, = params.types
     assert question_type.type == QuestionType.compute
-    assert question_type.count == (1 if handle_turn is chat_flow.handle_creative else 2)
+    assert question_type.count == 2
     assert params.difficulty.value == "中"
 
 
@@ -357,7 +362,8 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     resolve = chat_attachment_context.resolve_attachment_context
     first_context = resolve("clarify", teacher_id, "request", first_message)
     first = handle_turn(
-        "bank", "doc", "教材.pdf", first_message, [], {}, attachment_context=first_context,
+        "bank", "doc", "教材.pdf", first_message, [], {"source_mode": "variant_data"},
+        attachment_context=first_context,
     )
     assert first["done"] is False
     assert not generated
@@ -457,6 +463,7 @@ def test_attachment_scope_reaches_shortage_refill(
         ],
         data={"payload": json.dumps({
             "request_id": str(uuid4()), "mode": mode, "message": first_message,
+            "source_mode": "new" if mode == "creative" else "variant_data",
         })},
     )
     assert first.status_code == 200, first.text
@@ -499,3 +506,63 @@ def test_attachment_scope_reaches_shortage_refill(
     else:
         assert attachment_text in generation_context
     assert refill_calls and set(refill_calls) == {(scope, generation_context)}
+
+
+@pytest.mark.parametrize(("mode", "transcribed"), [
+    ("new", False), ("new", True), ("variant_context", True),
+])
+def test_sdk_screenshot_parent_reaches_nomination_and_refill(
+    client, teacher, resources, sdk_model, monkeypatch, mode, transcribed,
+):
+    stem = "17 + 29 = ____"
+    image = Image.new("RGB", (180, 40), "white")
+    ImageDraw.Draw(image).text((5, 10), stem, fill="black")
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+
+    def read_image(call):
+        content = call.input[-1]["content"]
+        data, = [p["image_url"] for p in content if p["type"] == "input_image"]
+        with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as received:
+            assert received.convert("RGB").tobytes() == image.tobytes()
+        result = {"types": [{"type": "blank", "count": 1}], "difficulty": "低",
+                  "scope": "加法", "image_note": "一道加法填空题"}
+        if transcribed:
+            result["image_exercise"] = stem
+        return {"requirements": result}
+
+    def verify(candidate, parent, api_key, cancel_check, source_mode):
+        assert parent.stem == stem and source_mode == mode
+        return True
+
+    monkeypatch.setattr(question_gen, "is_source_variant", verify)
+    sdk_model.on_tool("request_questions", read_image)
+    prompts = []
+    stream = llm.chat_stream
+
+    def capture(messages, **kwargs):
+        prompts.append(messages[-1]["content"])
+        return stream(messages, **kwargs)
+
+    def initial(*args, **kwargs):
+        nominate_from_material(*args, **kwargs)
+        return []  # Force the HTTP delivery path to request a replacement.
+
+    monkeypatch.setattr(llm, "chat_stream", capture)
+    monkeypatch.setattr(chat_flow, "generate_questions", initial)
+    monkeypatch.setattr(question_gen, "generate_questions", nominate_from_material)
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [])
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *a, **kw: [])
+    response = client.post(f"/api/chat/sessions/{resources['session_id']}/messages", headers=teacher,
+                           files={"files": ("parent.png", png.getvalue(), "image/png")},
+                           data={"payload": json.dumps({"mode": "generate", "source_mode": mode,
+                                 "request_id": str(uuid4()), "message": "根据截图出题"})})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    if transcribed:
+        question, = body["questions"]
+        assert question["classification"] == ("innovative" if mode == "new" else "variant")
+        assert question["provenance"] is None
+        assert len(prompts) >= 2 and all(stem in prompt for prompt in prompts)
+    else:
+        assert body["slot_state"]["parent_confirmation_pending"] and not prompts

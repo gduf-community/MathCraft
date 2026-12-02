@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.schemas.question import Difficulty, Question, QuestionType, TypeCount
-from app.services.rag import chat_flow, slots
+from app.services.rag import chat_flow, question_gen, slots
 
 
 @pytest.fixture
@@ -150,11 +150,17 @@ def test_total_count_applies_only_to_single_type(complete_state):
     assert slots.missing_keys(multiple) == ["count"]
 
 
-def test_source_mode_defaults_without_becoming_required(complete_state, mocked_services):
+def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_services):
     extract, generate = mocked_services
     complete_state.pop("source_mode")
     extract.return_value = complete_state
-    assert _chat({})["done"] is True
+    first = _chat({})
+    _assert_followup(first, generate)
+    assert "全新命题" in first["reply"]
+    extract.return_value = {}
+    assert chat_flow.handle_chat(
+        "bank-test", "doc-test", "导数教材", "改数据", [], first["slot_state"], source_mode="variant_data",
+    )["done"]
     assert generate.call_args.args[0].source_mode == "variant_data"
 
 
@@ -278,3 +284,87 @@ def test_natural_followup_uses_high_when_model_echoes_legacy_difficulty(monkeypa
         api_key="fake-key",
     )
     assert reply == "高难度计算题需要几道？"
+
+
+@pytest.mark.parametrize("handler", [chat_flow.handle_chat, chat_flow.handle_creative])
+def test_injected_slots_and_missing_parent_choice(handler, monkeypatch):
+    monkeypatch.setattr(chat_flow, "extract_slots", Mock(side_effect=AssertionError("duplicate extraction")))
+    monkeypatch.setattr(chat_flow, "build_natural_followup", lambda *args, **kwargs: None)
+    assert not handler("bank", "doc", "教材", "继续", [], {}, extracted_slots={})["done"]
+    supplied = {"types": [{"type": "compute", "count": 2, "difficulty": "中"},
+                          {"type": "essay", "count": 1, "difficulty": "高"}],
+                "source_mode": "new", "scope": "第一章"}
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [])
+    nominate = Mock(side_effect=AssertionError("missing parent must pause before nomination"))
+    monkeypatch.setattr(question_gen.llm, "chat_stream", nominate)
+    first = handler("bank", "doc", "教材", "命题", [], {}, extracted_slots=supplied)
+    assert not first["done"] and "母题" in first["reply"]
+    nominate.assert_not_called()
+    state = first["slot_state"]
+    again = handler("bank", "doc", "教材", "不同意只按知识点创新", [], state, extracted_slots={})
+    assert not again["done"] and "母题" in again["reply"]
+    generate = Mock(return_value=[])
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    last = handler("bank", "doc", "教材", "同意只按知识点创新", [], state, extracted_slots={})
+    assert last["done"]
+    params = generate.call_args.args[0]
+    assert params.allow_knowledge_only and params.scope == "第一章"
+    assert [(g.type.value, g.count, g.difficulty.value) for g in params.types] == [
+        ("compute", 2, "中"), ("essay", 1, "高"),
+    ]
+    assert "parent_confirmation_pending" not in last["slot_state"]
+
+
+def test_missing_parent_requires_attachment_with_question_or_changed_scope(monkeypatch):
+    slots_ = {"types": [{"type": "compute", "count": 1}], "difficulty": "低",
+              "scope": "第一章", "source_mode": "new"}
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [{
+        "document_id": "doc", "source": "original", "chunk_id": "ref", "page": 7,
+        "text": "# 第二章\n例1 求导数。",
+    }])
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *a, **kw: [])
+    def turn(state, message, extracted, attachment=""):
+        return chat_flow.handle_chat("bank", "doc", "教材", message, [], state,
+                                     extracted_slots=extracted, attachment_context=attachment)
+
+    blocked = turn({}, "按第一章出题", slots_, "附件仅有章节目录和知识点列表。")
+    assert blocked["slot_state"]["parent_confirmation_pending"]
+    state = blocked["slot_state"]
+    attached = turn(state, "已补充母题", {}, "例1 已知半径为 3，求圆的面积。")
+    question, = attached["questions"]
+    assert question["classification"] == "innovative" and question["provenance"] is None
+    rescoped = turn(state, "改成第二章", {"scope": "第二章"})
+    question, = rescoped["questions"]
+    assert question["provenance"]["page"] == 7
+
+
+@pytest.mark.parametrize(("previous", "extracted", "button", "expected"), [
+    (None, None, None, "new"), ("variant_context", None, None, "variant_context"),
+    ("new", "original", None, "original"), ("original", "variant_data", None, "variant_data"),
+    ("variant_data", "new", "variant_context", "variant_context"),
+])
+def test_legacy_creative_source_precedence(previous, extracted, button, expected, monkeypatch):
+    generate = Mock(return_value=[])
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    state = {"types": [{"type": "compute", "count": 1}], "difficulty": "低", "scope": "导数"}
+    if previous:
+        state["source_mode"] = previous
+    chat_flow.handle_creative("bank", "doc", "教材", "继续", [], state, source_mode=button,
+                              extracted_slots={"source_mode": extracted})
+    assert generate.call_args.args[0].source_mode == expected
+
+
+@pytest.mark.parametrize("mode", ["variant_data", "variant_context", "new"])
+@pytest.mark.parametrize("attachment", ["本章学习要求掌握导数。", "1. 学习目标"])
+def test_explicit_source_requires_exercise_before_knowledge_only(mode, attachment, monkeypatch):
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [])
+    supplied = {"types": [{"type": "compute", "count": 1}], "difficulty": "低", "scope": "导数"}
+    first = chat_flow.handle_chat("b", "d", "教材", "出题", [], {}, source_mode=mode,
+                                  extracted_slots=supplied, attachment_context=attachment)
+    assert first["slot_state"]["parent_confirmation_pending"] and not first["questions"]
+    generate = Mock(return_value=[])
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    chat_flow.handle_chat("b", "d", "教材", "同意只按知识点创新", [], first["slot_state"],
+                          source_mode=mode, extracted_slots={})
+    effective = generate.call_args.args[0]
+    assert effective.source_mode == "new" and effective.allow_knowledge_only
