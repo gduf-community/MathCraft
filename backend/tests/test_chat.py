@@ -70,8 +70,35 @@ def test_history_returns_mode_without_changing_slots(
     assert row.slot_state_json == '{"scope":"导数","difficulty":"高"}'
 
 
-def test_chat_message_generates_questions(client, teacher):
+def test_history_orders_a_turn_when_message_timestamps_match(client, teacher, db):
+    from app.models import ChatMessage
+    from app.models.base import utcnow
+
     bank, doc = _setup(client, teacher)
+    session_id = client.post(
+        "/api/chat/sessions", json={"bank_id": bank["id"], "document_id": doc["document_id"]},
+        headers=teacher,
+    ).json()["session_id"]
+    timestamp = utcnow()
+    for message_id, role in [("msg_z", "user"), ("msg_a", "assistant")]:
+        db.add(ChatMessage(id=message_id, session_id=session_id, role=role,
+                           content=role, created_at=timestamp))
+    db.commit()
+    response = client.get(f"/api/chat/sessions/{session_id}", headers=teacher)
+    assert response.status_code == 200
+    assert [message["role"] for message in response.json()["messages"]] == ["user", "assistant"]
+
+
+def test_chat_message_generates_questions(client, teacher, monkeypatch):
+    from app.services.rag import question_gen
+
+    bank, doc = _setup(client, teacher)
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *_a, **_kw: [{
+        "source": "original", "source_version": _kw.get("source_version"), "document_id": doc["document_id"],
+        "chunk_id": "test-parent", "page": 1,
+        "text": "# 导数\n1. 选择函数 $f(x)=x^2$ 的导数。\nA. $2x$ B. $x$",
+    }])
+    monkeypatch.setattr(question_gen, "is_source_variant", lambda *_: True)
     session = client.post(
         "/api/chat/sessions",
         json={"bank_id": bank["id"], "document_id": doc["document_id"]},
@@ -88,6 +115,7 @@ def test_chat_message_generates_questions(client, teacher):
     data = resp.json()
     assert data["done"] is True
     assert len(data["questions"]) == 2
+    assert all(q["classification"] == "variant" for q in data["questions"])
     assert data["batch_id"].startswith("batch_")
     # 任务交付即清题型数量槽位：难度与范围保留作语境，types 不残留到下一轮
     assert data["slot_state"]["types"] == []

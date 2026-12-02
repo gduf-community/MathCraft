@@ -600,12 +600,15 @@ def get_session(
 ):
     s = _get_session(session_id, user, db)
     revision = None
+    message_order = (
+        ChatMessage.created_at, case((ChatMessage.role == "user", 0), else_=1), ChatMessage.id,
+    )
     if s.question_revision_json is not None:
         rows = db.execute(
             select(ChatSession, ChatMessage)
             .outerjoin(ChatMessage, ChatMessage.session_id == ChatSession.id)
             .where(ChatSession.id == session_id, ChatSession.user_id == user.id)
-            .order_by(ChatMessage.created_at, ChatMessage.id)
+            .order_by(*message_order)
             .execution_options(populate_existing=True)
         ).all()
         if not rows:
@@ -619,7 +622,7 @@ def get_session(
     else:
         resolve_bank_access(db, user, s.bank_id)
         messages = db.query(ChatMessage).filter(ChatMessage.session_id == s.id).order_by(
-            ChatMessage.created_at, ChatMessage.id,
+            *message_order,
         ).all()
     attachments = _attachment_metadata(db, s.id)
     mode = _normalize_stored_mode(s.mode)
@@ -994,6 +997,8 @@ def _run_message(
     if doc is None:
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
     doc_name = doc.name
+    has_original = doc.original_version is not None
+    qa_source = "original" if has_original and not doc.simplified_version else "simplified"
     base_mode = retry_input.session_mode if retry_input is not None else s.mode
     slots = retry_input.slot_state if retry_input is not None else json.loads(s.slot_state_json or "{}")
     state = _TurnState(
@@ -1190,7 +1195,7 @@ def _run_message(
         on_generation_failure=initial_events.record,
         attachment_context=attachment_context,
         source_mode=body.source_mode,
-        resuming_originals=prior_shortage is not None,
+        resuming_originals=prior_shortage is not None, qa_source=qa_source, has_original=has_original,
     )
     failure_code = None
     try:
