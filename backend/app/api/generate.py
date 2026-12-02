@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.deps import BankAccess, get_current_user, resolve_bank_access
 from app.errors import AppError
+from app.evaluation.capture import capture_delivery, capture_enabled
 from app.models import GenerationBatch, Question, User
 from app.models.ops_run import RunEntrypoint, RunErrorCode
 from app.schemas.api import (
@@ -22,7 +23,7 @@ from app.schemas.auth import ErrorResponse
 from app.schemas.question import Question as GeneratedQuestion
 from app.services import auth, generation, rag_settings
 from app.services.generation_lifecycle import GenerationRun, rollback_business
-from app.services.phoenix_tracing import record_question_delivery, trace_run
+from app.services.run_events import bind_run_id, record_question_delivery, trace_run
 from app.services.model_settings import require_deepseek_key
 
 router = APIRouter(prefix="/api/generate", tags=["generate"])
@@ -106,7 +107,7 @@ def get_progress(task_id: str, user: User = Depends(get_current_user)):
           "description": "字段验证失败或原题不足，需要确认补题方式"},
     503: {"model": ErrorResponse, "description": "向量存储或嵌入服务暂不可用"},
 })
-@trace_run("parameterized", force_new=True)
+@trace_run("parameterized")
 def generate_sync(
     body: GenerateStartBody,
     user: User = Depends(get_current_user),
@@ -130,6 +131,8 @@ def generate_sync(
     run = GenerationRun(RunEntrypoint.PARAMETERIZED, user_id, bank_id, document_id)
     with run.observe(db):
         run.begin(params)
+        assert run.run_id is not None
+        bind_run_id(run.run_id)
         hyde_text = generation.get_hyde(params, body, api_key)
         initial_events = generation.GenerationEvents()
         try:
@@ -168,6 +171,7 @@ def generate_sync(
         rag_settings.assert_mutations_allowed(db)
         generation.validate_resources(db, user_id, bank_id, document_id)
         generation.consume_shortage(db, user_id, body)
+        candidate_ids = [question.id for question in questions] if capture_enabled() else None
         generation.persist_batch(
             db, user_id, bank_id, document_id, "parametric", params, hyde_text, questions,
             commit=False, run=run,
@@ -180,6 +184,8 @@ def generate_sync(
             raise
         run.committed()
         record_question_delivery(review.groups or ())
+        if candidate_ids is not None:
+            capture_delivery(candidate_ids, questions, groups=review.groups or ())
         return GenerateSyncResult(questions=questions, review=review) if include_review else questions
 
 

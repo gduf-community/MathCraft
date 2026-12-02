@@ -12,6 +12,7 @@ backend/
 │   ├── api/             # HTTP 与 WebSocket 路由
 │   │   ├── admin_ops.py # V2 管理员只读运行查询
 │   │   └── export.py    # POST /api/export/docx 与导出请求契约
+│   ├── evaluation/      # 独立样本采集与离线评分入口
 │   ├── models/          # 数据库模型
 │   │   └── ops_run.py   # 最小运行摘要、UTC 时间和状态分类
 │   ├── schemas/         # 请求与响应契约
@@ -19,7 +20,7 @@ backend/
 │   └── services/        # 认证、文档、RAG 与教学业务
 │       ├── ops_queries.py # 复用正式 ops_runs 映射，缺少模型时报告不可用
 │       ├── export_docx.py # Word 排版及数学公式转换
-│       ├── phoenix_tracing.py # 可选元数据追踪与线程上下文传递
+│       ├── run_events.py # 出题阶段事件与线程上下文传递
 │       ├── ops_runs.py  # 台账受理、观察与批次同事务完成写入
 │       ├── generation_lifecycle.py # 出题受理、异常收尾及在途运行封口
 │       ├── generation_cancellation.py # 生成与审核的协作取消边界
@@ -127,15 +128,18 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 平台索引重建依赖进程内任务，当前使用单 worker。重启中断的资料入库或索引重建需由用户重新解析、管理员重新发起。
 
-## 可选 Phoenix
+## 运行事件与离线评估
 
-`app/services/phoenix_tracing.py` 使用私有 OpenTelemetry provider、有界队列和手工 OTLP protobuf 导出。`MetadataClient` 沿用普通 OpenAI 客户端的代理、重定向和连接配置，不采集正文；`@trace_run` 覆盖对话、同步参数化及后台参数化执行，`TracingThreadPoolExecutor` 传递线程上下文，不引入 Agent SDK。
+默认后端安装通过 `app.services.run_events` 将出题阶段元数据按 JSON 行写入标准错误流。对话、同步和异步参数化出题使用业务运行 ID 关联事件与 SQL 台账。管理接口继续读取 SQL 台账。
 
-在 `backend/` 安装 `uv sync --extra phoenix`。该 extra 与仓库根环境均固定 `opentelemetry-sdk==1.45.2` 和 `opentelemetry-exporter-otlp-proto-http==1.45.2`，默认关闭时不要求安装。独立部署使用根 `compose.phoenix.yaml`，本机 6017 回环端口、固定 Phoenix 21 digest 与 `phoenix_data` 卷。
+在 `backend/` 下执行以下命令以使用锁定的 DeepEval 4.3.7。
 
-配置默认值为 `PHOENIX_ENABLED=false`、`PHOENIX_ENDPOINT=http://127.0.0.1:6017/v1/traces`、`PHOENIX_PROJECT=mathcraft`、`PHOENIX_API_KEY=`（`SecretStr`）、`PHOENIX_QUEUE_SIZE=128`、`PHOENIX_TIMEOUT_SECONDS=0.5`。修改开关后重启后端；本机容器默认无认证，仅限可信单机，远程须使用 HTTPS、独立认证和 API key。
+```powershell
+uv sync --extra eval
+uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judge MODEL
+```
 
-两类出题入口已通过 `GenerationRun` 接入 SQL 台账。`accept` 优先使用显式 ID 或 `current_run_id()`，追踪关闭时仍独立生成 ID；`/start` 受理后将同一 ID 传入后台并供 Phoenix 根 span 复用。根 span OK 仅表示函数正常返回，导出失败不改变业务结果。启停边界见 [Phoenix 可选扩展](../docs/design/Phoenix可选扩展.md)。
+将 `PATH` 分别替换为获准评估的数据集路径及本地报告路径，将 `MODEL` 替换为裁判模型。通过受保护的进程环境提供 `OPENAI_API_KEY`，裁判模型会收到样本中的评分内容。详见[运维后台运行手册](../docs/operations/运维后台运行手册.md)。
 
 ## 最小运行台账基础
 
@@ -210,7 +214,7 @@ uv run ruff check app tests
 
 测试使用临时 SQLite、每测试独立 fakeredis 和假 SMTP、Turnstile、模型服务，夹具禁止外部网络，不连接或清空本机 Redis。接口变更后同步根 `openapi.json` 和 [API 文档](../docs/api.md)，生成命令见 [协作约定](../AGENTS.md)。
 
-开发依赖包含 `pytest-xdist`，可使用 `uv run pytest -n 4 --dist loadfile` 并行执行。旧 G0 测试位于 `tools/ops_g0/tests/`，已移出当前应用默认套件；两份旧登录冒烟脚本位于 `tools/archive/legacy-smoke/`，仅供历史参考。当前验证范围见[测试与持续集成](../docs/测试与持续集成.md)。
+开发依赖包含 `pytest-xdist`，可使用 `uv run pytest -n 4 --dist loadfile` 并行执行。已退役的 G0 测试位于 `tools/ops_g0/tests/`，已移出当前应用默认套件；两份旧登录冒烟脚本位于 `tools/archive/legacy-smoke/`，仅供历史参考。当前验证范围见[测试与持续集成](../docs/测试与持续集成.md)。
 
 ## 相关文档
 
@@ -220,4 +224,4 @@ uv run ruff check app tests
 - [出题审核](../docs/design/出题审核中间件设计.md)、[Word 导出与公式呈现](../docs/design/题目Word导出与公式呈现.md)：流式解析、JSON 修复、DOCX 契约与公式降级。
 - [账号与权限](../docs/implementation/账号系统整合与审查修复.md)、[知识库说明](../docs/design/知识库模块说明.md)、[模型配置](../docs/design/模型配置来源与普通知识库流程.md)：功能与配置边界。
 - 后台方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)和[查询 V2](../docs/design/运维查询V2接口与查询设计.md)。台账、两类入口、管理员查询与 V2 前端已接通并完成隔离联调，部署待验收。
-- [Phoenix 可选扩展](../docs/design/Phoenix可选扩展.md)、[运行手册](../docs/operations/运维后台运行手册.md)：普通 OpenAI 客户端手工 OTLP 元数据追踪，默认关闭，不引入 Agent SDK。
+- 出题阶段事件与独立裁判评估见[运行事件与离线评估设计](../docs/design/运行事件与离线评估设计.md)和[运维后台运行手册](../docs/operations/运维后台运行手册.md)。

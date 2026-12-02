@@ -31,14 +31,18 @@ jobs:
         with:
           version: "0.12.3"
           enable-cache: true
-          cache-dependency-glob: backend/uv.lock
+          cache-dependency-glob: |
+            uv.lock
+            backend/uv.lock
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Install locked backend dependencies with Phoenix
-        run: uv sync --project backend --locked --extra phoenix
+      - name: Verify repository dependency lock
+        run: uv lock --check
+      - name: Install locked backend dependencies with evaluation extra
+        run: uv sync --project backend --locked --extra eval
       - name: Install locked type checker
         run: npm ci
         working-directory: frontend

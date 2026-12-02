@@ -22,7 +22,7 @@
 
 运维 V2 提供管理员只读概览、运行列表及基本详情，响应 `schema_version` 为 `v2`。查询仅投影正式 SQL 台账，支持受理时间、账号、入口、状态及会话／任务／批次筛选，列表使用 `limit`/`offset`；未知与空值保留，不返回正文或质量结论。`from`/`to` 只接受带时区的 ISO 8601 字符串；数字时间戳、无效日期及 UTC 范围溢出返回 `422 VALIDATION_ERROR`。SQLAlchemy Enum 结果解码失败返回 `503 OPS_DATA_UNAVAILABLE`，不回显内部值或 SQL。`error_code` 仅展示已确认的 RunErrorCode 安全分类；未知值显示 `UNKNOWN`，无错误保留 `null`，旧分类和自由文本不直接透传。正式模型、增量迁移和两类出题入口已在 V2 分支与查询层整合；部署须先核验并升级迁移，表缺失、契约不兼容或读取失败返回 `503 OPS_DATA_UNAVAILABLE`，不回退合成数据。前端 V2 适配及隔离页面联调已完成，合并后及部署仍需验收。完整字段、错误和交接边界见[运维查询 V2 接口与查询设计](design/运维查询V2接口与查询设计.md)，职责见[三人分工](implementation/运维后台三人实施分工方案.md)。依赖监测、告警、质量统计、复杂清理、自监控和正文审计不属于当前接口范围。
 
-[Phoenix 可选扩展](design/Phoenix可选扩展.md)使用普通 OpenAI 客户端手工导出 OTLP 元数据，默认关闭，不引入 Agent SDK，不采集正文，不新增业务 HTTP 契约；其可用性不作为运维查询的前置条件。
+出题执行的阶段元数据由 `app.services.run_events` 写入标准错误流。离线评估使用独立数据集及 `eval` extra。运维查询仍读取 SQL 台账。参见[运行事件与离线评估设计](design/运行事件与离线评估设计.md)。
 
 ## admin
 

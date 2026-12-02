@@ -12,6 +12,7 @@ from app.errors import AppError
 from app.models.ops_run import RunEntrypoint, RunErrorCode
 from app.schemas.question import GenerateParams
 from app.services.ops_runs import RunLedger
+from app.services.run_events import mark_run_error
 
 logger = logging.getLogger(__name__)
 _guard = Lock()
@@ -108,6 +109,7 @@ class GenerationRun:
         """有明确失败证据且未保存批次时调用。"""
         if self.run_id is not None and not self._settled:
             self._ledger.fail(self.run_id, error_code=code)
+            mark_run_error(self.run_id, code)
             self._settled = True
             self._forget()
 
@@ -115,6 +117,7 @@ class GenerationRun:
         """执行检查点已确认停止；暂停 HTTP 请求本身不调用此方法。"""
         if self.run_id is not None and not self._settled:
             self._ledger.cancel(self.run_id)
+            mark_run_error(self.run_id, RunErrorCode.USER_CANCELED)
             self._settled = True
             self._forget()
 
@@ -124,6 +127,7 @@ class GenerationRun:
             self._settled = True
             try:
                 self._ledger.unknown(self.run_id, error_code=code)
+                mark_run_error(self.run_id, code)
             finally:
                 self._forget()
 

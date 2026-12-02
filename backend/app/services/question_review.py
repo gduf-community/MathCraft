@@ -7,8 +7,10 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
+from threading import Lock
 from typing import TypedDict, TypeVar
 
 from pydantic import ValidationError
@@ -19,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import Favorite, Paper, PaperQuestion, Question as QuestionRow
 from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType
-from app.services import phoenix_tracing as trace
+from app.services import run_events as trace
 from app.services.generation_cancellation import (
     GenerationCanceled,
     cancellation_kwargs,
@@ -39,9 +41,42 @@ from app.services.rag.question_gen import SourcedVariant, is_source_variant
 from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, solve_symbolic, verify_symbolic
 from app.services.rag_runtime import with_snapshot
-from app.services.phoenix_tracing import TracingThreadPoolExecutor as ThreadPoolExecutor
+from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
 logger = logging.getLogger("app.review")
+
+
+_QUESTION_FAILURE_PRIORITY = (
+    "protected_fields_changed", "independent_options_mismatch", "invalid_distractors",
+    "answer_conflict", "explanation_formula", "explanation_draft", "empty_explanation",
+    "missing_conclusion", "missing_evidence", "invalid_output",
+    "symbolic_unsupported", "symbolic_timeout", "symbolic_error",
+    "unverifiable_output", "model_timeout", "model_rate_limit", "model_auth", "model_balance",
+    "model_error", "duplicate_check_failed",
+)
+_QUESTION_FAILURE_CODES = frozenset(_QUESTION_FAILURE_PRIORITY)
+
+@dataclass
+class _CompletionFailures:
+    codes: set[str] = field(default_factory=set)
+    lock: Lock = field(default_factory=Lock)
+
+    def primary(self) -> str | None:
+        with self.lock:
+            return next((code for code in _QUESTION_FAILURE_PRIORITY if code in self.codes), None)
+
+
+_completion_failures: ContextVar[_CompletionFailures | None] = ContextVar(
+    "review_completion_failures", default=None,
+)
+
+
+def _record_review_failure(code: str) -> None:
+    if code in _QUESTION_FAILURE_CODES and (failures := _completion_failures.get()) is not None:
+        with failures.lock:
+            failures.codes.add(code)
+    trace.record_question_failure(code)
+
 
 # 加权总分到档位的映射：[1, 2) 低，[2, 3) 中，[3, 5] 高
 TIER_RANGES: dict[Difficulty, tuple[float, float]] = {
@@ -431,10 +466,10 @@ def _trace_model_failure(exc: Exception) -> None:
     if isinstance(exc, ValueError) or (
         isinstance(exc, llm.LLMError) and str(exc) == llm._INVALID_JSON
     ):
-        trace.record_question_failure("invalid_output")
+        _record_review_failure("invalid_output")
     else:
         code = llm.model_error_trace_code(llm.friendly_error(exc))
-        trace.record_question_failure(code if code != "other" else "model_error")
+        _record_review_failure(code if code != "other" else "model_error")
 
 
 class _OutputFormatError(ValueError):
@@ -462,7 +497,7 @@ def _request_validated_output(
                 instruction, code = str(exc), exc.code
             else:
                 instruction, code = "按原要求返回一个完整的合法 JSON 对象。", "invalid_output"
-            trace.record_question_failure(code)
+            _record_review_failure(code)
             if attempt:
                 raise _OutputFormatError(instruction, code) from None
             messages = messages + [{"role": "user", "content": (
@@ -558,7 +593,7 @@ def _judge_once(
             if invalid_fields:
                 raise _OutputFormatError(f"这些字段必须是布尔值：{', '.join(invalid_fields)}。")
             if not data["verifiable"]:
-                trace.record_question_failure("unverifiable_output")
+                _record_review_failure("unverifiable_output")
                 return None
             if not isinstance(evidence, str) or not evidence.strip():
                 raise _OutputFormatError("evidence 必须是非空文本，写明审核依据。", "missing_evidence")
@@ -579,7 +614,7 @@ def _judge_once(
             if finding is None and revision is not None and not data["revisionValid"]:
                 finding = _Finding("修改不符合要求", evidence)
             if finding is None and (not review["qualityPassed"] or not review["methods"]):
-                trace.record_question_failure("unverifiable_output")
+                _record_review_failure("unverifiable_output")
                 return None
             review["finding"] = finding
             review["evidence"] = evidence
@@ -731,14 +766,14 @@ def _repair(
                 key != "analysis" and key in data and data[key] != value
                 for key, value in payload.items()
             ):
-                trace.record_question_failure("protected_fields_changed")
+                _record_review_failure("protected_fields_changed")
                 return None
             raw = data.get("analysis")
             analysis = _polish_analysis(raw) if isinstance(raw, str) else None
             if not analysis and (not isinstance(raw, str) or raw.strip()):
                 raise _OutputFormatError("analysis 必须是文本，且公式定界符必须配对。")
             if not analysis or _has_draft_trace(analysis):
-                trace.record_question_failure("invalid_output")
+                _record_review_failure("invalid_output")
                 return None
             return question.model_copy(update={"analysis": analysis})
         try:
@@ -759,7 +794,7 @@ def _repair(
     if fixed is None or finding.explanation_only:
         return fixed
     if fixed.type != question.type:
-        trace.record_question_failure("protected_fields_changed")
+        _record_review_failure("protected_fields_changed")
         return None
     return fixed.model_copy(update={
         "id": question.id, "difficulty": target, "score": question.score,
@@ -923,7 +958,7 @@ def _ask_answer(
             logger.warning("独立求解失败：%s", type(exc).__name__)
             continue
         if not isinstance(data, dict):
-            trace.record_question_failure("invalid_output")
+            _record_review_failure("invalid_output")
             continue
         evidence = ""
         if structured:
@@ -931,33 +966,33 @@ def _ask_answer(
             try:
                 status = SolveStatus(data.get("status"))
             except (ValueError, TypeError):
-                trace.record_question_failure("invalid_output")
+                _record_review_failure("invalid_output")
                 continue
             if not isinstance(raw_evidence, str) or not raw_evidence.strip():
-                trace.record_question_failure("missing_evidence")
+                _record_review_failure("missing_evidence")
                 continue
             evidence = raw_evidence.strip()
             if status != SolveStatus.SOLVED:
                 return _SolveResult(status, evidence)
         confidence = data.get("confidence", "mid")
         if not isinstance(confidence, str) or confidence not in ("high", "mid", "low"):
-            trace.record_question_failure("invalid_output")
+            _record_review_failure("invalid_output")
             continue
         raw = data.get("answer")
         if question.type == QuestionType.multiple:
             if (not isinstance(raw, list) or not 2 <= len(raw) <= 3
                     or any(not isinstance(item, str) or _MULTI_SEP in item for item in raw)):
-                trace.record_question_failure("invalid_output")
+                _record_review_failure("invalid_output")
                 continue
             answer = _MULTI_SEP.join(raw)
         elif isinstance(raw, str) and _MULTI_SEP not in raw:
             answer = raw
         else:
-            trace.record_question_failure("invalid_output")
+            _record_review_failure("invalid_output")
             continue
         if _prepare_answer(question, answer) is not None:
             return _SolveResult(SolveStatus.SOLVED, evidence, answer, confidence)
-        trace.record_question_failure("invalid_output")
+        _record_review_failure("invalid_output")
     return _SolveResult(SolveStatus.UNVERIFIABLE)
 
 
@@ -1029,16 +1064,16 @@ def _ask_explain(
                 return None
             continue
         if not isinstance(data, dict):
-            trace.record_question_failure("invalid_output")
+            _record_review_failure("invalid_output")
             continue
         raw_analysis, raw_conclusion = data.get("analysis"), data.get("conclusion", "")
         if not isinstance(raw_analysis, str) or not isinstance(raw_conclusion, str):
-            trace.record_question_failure("invalid_output")
+            _record_review_failure("invalid_output")
             continue
         analysis = _polish_analysis(raw_analysis)
         conclusion = raw_conclusion.strip()
         if not analysis or _has_draft_trace(analysis):
-            trace.record_question_failure(
+            _record_review_failure(
                 "empty_explanation" if not raw_analysis.strip() else
                 "explanation_formula" if not analysis else "explanation_draft"
             )
@@ -1046,23 +1081,23 @@ def _ask_explain(
                 return None
             continue
         if targeted_reason and not conclusion:
-            trace.record_question_failure("missing_conclusion")
+            _record_review_failure("missing_conclusion")
             continue
         distractors: list[str] = []
         if choice and not fixed_options:
             raw_distractors = data.get("distractors")
             if (not isinstance(raw_distractors, list)
                     or any(not isinstance(item, str) for item in raw_distractors)):
-                trace.record_question_failure("invalid_distractors")
+                _record_review_failure("invalid_distractors")
                 continue
             distractors = [_clean_option_text(item) for item in raw_distractors]
             if any(_polish_analysis(item) is None for item in distractors):
-                trace.record_question_failure("invalid_distractors")
+                _record_review_failure("invalid_distractors")
                 continue
             corrects = correct_texts or [answer_text]
             keys = [_option_key(item) for item in corrects + distractors]
             if len(keys) != 4 or any(not key for key in keys) or len(set(keys)) != 4:
-                trace.record_question_failure("invalid_distractors")
+                _record_review_failure("invalid_distractors")
                 if targeted_reason:
                     return None
                 continue
@@ -1119,7 +1154,7 @@ def _solve_one(
             {_option_key(text) for text in corrects}
             <= {_option_key(option.text) for option in question.options}
         ):
-            trace.record_question_failure("independent_options_mismatch")
+            _record_review_failure("independent_options_mismatch")
             return False
         explained = _ask_explain(
             question, answer_text, api_key, correct_texts=corrects,
@@ -1138,7 +1173,7 @@ def _solve_one(
                 conclusion, answer_text, exact=bool(targeted_reason),
             )
         ):
-            trace.record_question_failure("answer_conflict")
+            _record_review_failure("answer_conflict")
             logger.warning("解析结论与候选答案不一致，重新独立求解")
             continue
         options = list(question.options)
@@ -1146,7 +1181,7 @@ def _solve_one(
             correct_keys = {_option_key(text) for text in corrects}
             selected = [item.label for item in options if _option_key(item.text) in correct_keys]
             if len(selected) != len(correct_keys):
-                trace.record_question_failure("answer_conflict")
+                _record_review_failure("answer_conflict")
                 return False
             answer = "".join(sorted(selected))
         elif question.type in (QuestionType.single, QuestionType.multiple):
@@ -1287,11 +1322,17 @@ def _check_candidate(
         stage.decision("passed")
     if revision is None and not question.answer.strip():
         with trace.question_stage("solution_completion", **fields) as stage:
-            if not _solve_one(
-                question, api_key, independent=independent, scope=scope,
-                **cancellation_kwargs(cancel_check),
-            ):
-                code = stage.failure_reason()
+            failures = _CompletionFailures()
+            token = _completion_failures.set(failures)
+            try:
+                solved = _solve_one(
+                    question, api_key, independent=independent, scope=scope,
+                    **cancellation_kwargs(cancel_check),
+                )
+            finally:
+                _completion_failures.reset(token)
+            if not solved:
+                code = failures.primary()
                 if code == "independent_options_mismatch":
                     stage.decision("rejected", code)
                     return _Finding("选项不合格")
@@ -1329,7 +1370,7 @@ def _check_symbolic_answer(
     if choice:
         indices = verification.true_option_indices
         if indices is None:
-            trace.record_question_failure(f"symbolic_{verification.status}")
+            _record_review_failure(f"symbolic_{verification.status}")
             return None
         valid_count = (
             len(indices) == 1 if question.type == QuestionType.single
@@ -1343,7 +1384,7 @@ def _check_symbolic_answer(
     elif verification.answer_matches is False:
         return _Finding("答案不成立", f"符号验算得到 {symbolic.answer}，与成品答案不一致。")
     elif verification.answer_matches is None:
-        trace.record_question_failure(f"symbolic_{verification.status}")
+        _record_review_failure(f"symbolic_{verification.status}")
     return None
 
 
@@ -1477,7 +1518,7 @@ def _review_candidate(
                 question.type, question.stem, question.options,
                 result.type, result.stem, result.options,
             ):
-                trace.record_question_failure("protected_fields_changed")
+                _record_review_failure("protected_fields_changed")
                 return _CandidateResult(reason="原题被改动", repaired=repaired)
             result.stem, result.options = candidate.stem, candidate.options
             result.classification, result.provenance = question.classification, question.provenance
@@ -1507,13 +1548,13 @@ def _review_candidate(
                 **cancellation_kwargs(cancel_check),
             )
             if fixed is None:
-                stage.decision("rejected", stage.failure_reason() or finding.reason)
+                stage.decision("rejected", finding.reason, prefer_failure=True)
                 return _CandidateResult(reason=finding.reason)
             if original and is_source_edit(
                 question.type, question.stem, question.options,
                 fixed.type, fixed.stem, fixed.options,
             ):
-                trace.record_question_failure("protected_fields_changed")
+                _record_review_failure("protected_fields_changed")
                 stage.decision("rejected", "原题被改动")
                 return _CandidateResult(reason="原题被改动")
             stage.decision("passed", finding.reason)
@@ -1573,7 +1614,7 @@ def review_questions(
             stats.duplicates += 1
         with trace.question_stage(stage, **_trace_fields(question, revision)) as observation:
             if failure_code is not None:
-                trace.record_question_failure(failure_code)
+                _record_review_failure(failure_code)
             observation.decision("rejected", reason)
 
     pending = questions

@@ -1,5 +1,7 @@
 """三条真实 HTTP 路径的台账验收；模型、缓存与资料均为合成隔离数据。"""
 from fastapi import BackgroundTasks
+import json
+
 import pytest
 from sqlalchemy import event, func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,7 +15,7 @@ from app.models.base import new_id
 from app.models.ops_run import RunEntrypoint, RunErrorCode
 from app.schemas.api import GenerateStartBody
 from app.schemas.question import Question
-from app.services import cache, generation, phoenix_tracing
+from app.services import cache, generation, run_events
 from app.services.generation_lifecycle import GenerationRun, mark_active_unknown
 from app.services.ops_runs import RunLedger
 from app.services.rag import chat_flow, llm, question_gen, slots
@@ -114,11 +116,9 @@ def test_busy_request_is_not_accepted(client, teacher, resources, monkeypatch):
         assert task.status == "queued" and task.run_id == accepted.run_id
 
 
-def test_async_accepted_precedes_execution_and_phoenix_reuses_id(
+def test_async_accepted_precedes_execution_and_events_reuse_id(
     client, teacher, resources, monkeypatch,
 ):
-    from test_phoenix_tracing import CaptureSender, attrs, spans
-
     queued = []
     monkeypatch.setattr(BackgroundTasks, "add_task", lambda self, function, *args, **kwargs:
                         queued.append((function, args, kwargs)))
@@ -127,24 +127,24 @@ def test_async_accepted_precedes_execution_and_phoenix_reuses_id(
     assert response.status_code == 202
     assert accepted.status == "accepted" and accepted.started_at is None
     assert accepted.task_id == response.json()["task_id"]
-    sender = CaptureSender()
-    monkeypatch.setattr(phoenix_tracing, "_Sender", lambda *args: sender)
-    from app.config import settings
-
-    assert phoenix_tracing.configure(settings.model_copy(update={"phoenix_enabled": True}))
+    lines = []
+    run_events.configure(sink=lines.append)
     try:
         function, args, kwargs = queued[0]
         assert kwargs["run_id"] == accepted.run_id
-        function(*args, **kwargs)
-        root, = (span for span in spans(sender) if not span.parent_span_id)
-        summary, = (span for span in spans(sender) if span.name == "mathcraft.question.summary")
-        assert summary.parent_span_id == root.span_id
-        assert attrs(root)["mathcraft.run_id"] == accepted.run_id
+        # Exercise worker-side ID recovery when no ID was supplied to the worker.
+        function(*args, **{key: value for key, value in kwargs.items() if key != "run_id"})
+        run_events.shutdown()
+        events = [json.loads(line) for line in lines]
+        root, = (event for event in events if event["stage"] == "run")
+        summary, = (event for event in events if event["stage"] == "summary")
+        assert summary["parent_stage_id"] == root["stage_id"]
+        assert root["run_id"] == summary["run_id"] == accepted.run_id
         completed, = records()
         assert completed.run_id == accepted.run_id and completed.status == "completed"
-        assert attrs(summary)["mathcraft.delivered"] == completed.delivered_count == 2
+        assert summary["delivered"] == completed.delivered_count == 2
     finally:
-        phoenix_tracing.shutdown()
+        run_events.shutdown()
 
 
 def test_submission_failure_is_durable_and_releases_lock(client, teacher, resources, monkeypatch):

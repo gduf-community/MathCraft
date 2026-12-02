@@ -18,6 +18,8 @@ from collections.abc import Callable
 import json_repair
 from pydantic import PrivateAttr, ValidationError
 
+from app.evaluation.capture import candidate_snapshot, capture_enabled, chunk_material, record
+from app.evaluation.schema import Material, Nomination, NominationOutcome
 from app.schemas.question import (
     Difficulty,
     GenerateParams,
@@ -29,7 +31,7 @@ from app.schemas.question import (
     TypeCount,
 )
 from app.services import latex_utils
-from app.services import phoenix_tracing as trace
+from app.services import run_events as trace
 from app.services.question_dedup import normalize_stem, question_key
 from app.services.generation_cancellation import (
     GenerationCanceled,
@@ -293,13 +295,17 @@ def _stream_questions(
     return collected
 
 
-def _build_context(hits: list[dict]) -> str:
+def _context_parts(hits: list[dict]) -> list[str]:
     parts = []
-    for i, h in enumerate(hits, 1):
-        label = h.get("section") or h.get("chunk_type") or ""
+    for i, hit in enumerate(hits, 1):
+        label = hit.get("section") or hit.get("chunk_type") or ""
         prefix = f" · {label}" if label else ""
-        parts.append(f"[片段{i}{prefix}]\n{h['text']}")
-    return "\n\n".join(parts)
+        parts.append(f"[片段{i}{prefix}]\n{hit['text']}")
+    return parts
+
+
+def _build_context(hits: list[dict]) -> str:
+    return "\n\n".join(_context_parts(hits))
 
 
 def _split_counts(total: int, size: int) -> list[int]:
@@ -416,6 +422,7 @@ def _gen_batch(
             "\n- 以下题目已经出过，新题不得与它们重复（考点组合与题干结构都要避开）：\n"
             + "\n".join(f"  {i}. {s[:100]}" for i, s in enumerate(avoid_snapshot, 1))
         )
+    source_prompt_text = ""
     if params.source_mode in ("variant_data", "variant_context"):
         if variant_source is None:
             exercises = extract_source_exercises(
@@ -429,9 +436,10 @@ def _gen_batch(
             )
         if variant_source is not None:
             options = "\n".join(f"{opt.label}. {opt.text}" for opt in variant_source.options)
+            source_prompt_text = f"{variant_source.stem}\n{options}"
             extra += (
                 "\n- 根据以下指定原题改编，保留原题核心考点，按来源模式修改题面。"
-                f"\n{variant_source.stem}\n{options}"
+                f"\n{source_prompt_text}"
             )
             if tc.type in (QuestionType.single, QuestionType.multiple):
                 extra += (
@@ -440,9 +448,17 @@ def _gen_batch(
                 )
         elif params.variants_only:
             return []
-    context = _build_context(hits)
+    parts = _context_parts(hits)
+    context = "\n\n".join(parts)
+    capture_active = capture_enabled()
+    material = [chunk_material(hit, part) for hit, part in zip(hits, parts)] if capture_active else []
     if attachment_context:
-        context += "\n\n" + attachment_reference_section(attachment_context)
+        attachment = attachment_reference_section(attachment_context)
+        context += "\n\n" + attachment
+        if capture_active:
+            material.append(Material(kind="attachment", text=attachment))
+    if capture_active and source_prompt_text:
+        material.append(Material(kind="source_exercise", text=source_prompt_text))
     user_prompt = QUESTION_USER_TEMPLATE.format(
         context=context,
         type_label=type_label,
@@ -473,6 +489,20 @@ def _gen_batch(
     ]
     budget = GEN_TOKENS_OVERHEAD + GEN_TOKENS_PER_QUESTION * count
 
+    def capture_attempt(
+        attempt: int, outcome: NominationOutcome,
+        candidates: list[Question] | None = None, parsed_ids: list[str] | None = None,
+    ) -> None:
+        if capture_active:
+            snapshots = [candidate_snapshot(question) for question in candidates or ()]
+            emitted_ids = {item.id for item in snapshots}
+            record(Nomination(
+                method="model", kind=tc.type.value, difficulty=difficulty.value,
+                attempt=attempt + 1, outcome=outcome, material=material, candidates=snapshots,
+                skipped_candidate_ids=[key for key in parsed_ids or () if key not in emitted_ids],
+                source_provenance=variant_source.item.provenance if variant_source else None,
+            ))
+
     last_error: QuestionOutputError | None = None
     last_raw = ""
     for attempt in range(2):
@@ -499,11 +529,18 @@ def _gen_batch(
                 last_error = exc
                 last_raw = exc.raw_excerpt
                 observation.decision("failed", "invalid_output")
+                capture_attempt(attempt, "invalid_output")
                 continue
+            except llm.LLMError:
+                capture_attempt(attempt, "model_error")
+                raise
 
             out: list[Question] = []
+            parsed_ids: list[str] = []
             for q in questions:
                 trace_id = f"q-{uuid.uuid4().hex[:10]}"
+                if capture_active:
+                    parsed_ids.append(trace_id)
                 if q.type != tc.type:
                     trace.question_decision(
                         "nomination", "skipped", "wrong_type", candidate_id=trace_id,
@@ -547,8 +584,10 @@ def _gen_batch(
                     continue
                 out.append(q)
             if out:
+                capture_attempt(attempt, "produced", out, parsed_ids)
                 observation.decision("passed")
                 return out
+            capture_attempt(attempt, "filtered", parsed_ids=parsed_ids)
             observation.decision("failed", "invalid_output")
             break
     summary = last_error.summary if last_error else f"输出中不含任何 {type_label} 对象"
@@ -657,7 +696,7 @@ def _gen_for_type(
     单次模型调用只生成 GEN_BATCH_SIZE 道，多批并发。一次要十道题的输出量会超过模型
     单次响应能力，慢通道下能拖十分钟以上，因此必须拆批。
     """
-    from app.services.phoenix_tracing import TracingThreadPoolExecutor as ThreadPoolExecutor
+    from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
     check_cancellation(cancel_check)
     type_label = TYPE_LABELS[tc.type]
@@ -890,7 +929,14 @@ def _original_questions(
                 continue
             available += 1
             used.add(candidate.id)
-            questions.append(candidate.model_copy(update={"difficulty": difficulty}))
+            selected = candidate.model_copy(update={"difficulty": difficulty})
+            questions.append(selected)
+            if capture_enabled():
+                record(Nomination(
+                    method="extraction", kind=kind.value, difficulty=difficulty.value,
+                    attempt=1, outcome="produced", material=[],
+                    candidates=[candidate_snapshot(selected)], source_provenance=selected.provenance,
+                ))
     return questions
 
 
@@ -924,7 +970,7 @@ def generate_questions(
     - cancel_check 会被多个线程调用，调用方不得在回调中跨线程复用 SQL Session
     """
     import threading
-    from app.services.phoenix_tracing import TracingThreadPoolExecutor as ThreadPoolExecutor
+    from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
     check_cancellation(cancel_check)
     if progress_cb:

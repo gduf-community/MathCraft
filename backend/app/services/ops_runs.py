@@ -1,6 +1,6 @@
 """最小运行记录写入：独立受理与观察，批次完成参与调用方事务。
 
-本模块不接收正文或异常，不调用模型、Redis 或 Phoenix 导出器。
+本模块不接收正文或异常，不调用模型或 Redis。
 complete_in_transaction 不提交、回滚或关闭调用方 Session；调用方须先 flush 批次及题目。
 """
 from collections.abc import Callable
@@ -15,7 +15,6 @@ from app.db import SessionLocal
 from app.models import Bank, ChatSession, Document, GenerationBatch, OpsRun, Question, User
 from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
-from app.services.phoenix_tracing import current_run_id
 
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_.:-]{1,40}\Z")
 _UNKNOWN_CODES = {RunErrorCode.EXECUTION_INTERRUPTED, RunErrorCode.OUTCOME_UNKNOWN}
@@ -104,7 +103,7 @@ class RunLedger:
         except (TypeError, ValueError):
             raise ValueError("出题入口不在允许范围内") from None
         run_id = _identifier(
-            run_id if run_id is not None else (current_run_id() or new_id("run"))
+            run_id if run_id is not None else new_id("run")
         )
         if type(requested_count) is not int or requested_count <= 0:
             raise ValueError("请求数量必须是正整数")

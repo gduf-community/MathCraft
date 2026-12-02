@@ -1,4 +1,4 @@
-"""V2 管理员运行概览、列表与基本详情；只读且不依赖 Phoenix。"""
+"""V2 管理员运行概览、列表与基本详情；只读。"""
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone

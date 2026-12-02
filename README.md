@@ -24,7 +24,7 @@ MathCraft 面向教师与学生，提供题库协作、文档解析与检索、�
 MathCraft/
 ├── .github/                  # CI、发布工作流及发布门禁脚本
 ├── backend/                  # FastAPI 后端
-│   ├── app/                  # 接口、数据模型与业务服务
+│   ├── app/                  # 接口、数据模型、业务服务与离线评估
 │   ├── alembic/              # 数据库迁移
 │   ├── scripts/              # 配置初始化与账号管理
 │   ├── tests/                # 后端测试与隔离页面联调辅助
@@ -44,11 +44,10 @@ MathCraft/
 │   └── archive/              # 已失效方案归档
 ├── tools/                    # 文档生成与维护工具
 │   ├── archive/              # 失效脚本历史归档，不用于当前验收
-│   └── ops_g0/               # 历史工具及独立测试
+│   └── ops_g0/               # 已退役的 G0 工具和独立测试
 ├── apps/desktop/             # 桌面客户端预留目录
 ├── packages/contracts/       # 共享契约预留目录
 ├── compose.yaml              # 本地 Redis 容器
-├── compose.phoenix.yaml      # 可选 Phoenix 追踪服务
 ├── pyproject.toml            # 仓库级依赖与检查配置
 ├── openapi.json              # 接口契约
 ├── AGENTS.md                 # 协作约定
@@ -200,15 +199,16 @@ Agent 对话支持上传 PDF、DOCX、Markdown 和 PNG、JPEG、WebP 图片。�
 
 生产部署需设置 `APP_ENV=production`、`TURNSTILE_ENABLED=true` 并配置 Cloudflare 站点信息，关闭开发账号能力，配置持久化路径与备份。服务器通过 SSH 连接，部署前按 [后端迁移说明](backend/README.md#迁移与验证) 完成备份、迁移与审计。
 
-### 可选 Phoenix
+### 可选离线评估
 
-默认关闭。需要时在 `backend/` 执行 `uv sync --extra phoenix`，在仓库根执行 `docker compose -f compose.phoenix.yaml up -d --wait phoenix`；设置 `PHOENIX_ENABLED=true` 并重启后端。使用根环境时也在根目录安装同名 extra。
+在仓库根或 `backend/` 下安装同名 `eval` extra。两处锁文件均固定 DeepEval 4.3.7。
 
-默认 OTLP 地址为 `http://127.0.0.1:6017/v1/traces`，查看入口为 `http://127.0.0.1:6017`。容器固定 Phoenix 21 镜像 digest，数据保存到 `phoenix_data` 命名卷。此本机部署默认无认证，仅限可信单机；远程访问须独立配置 HTTPS、认证和 API key。
+```powershell
+uv sync --extra eval
+uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judge MODEL
+```
 
-默认配置：`PHOENIX_ENABLED=false`、`PHOENIX_PROJECT=mathcraft`、`PHOENIX_API_KEY=`（`SecretStr`）、`PHOENIX_QUEUE_SIZE=128`、`PHOENIX_TIMEOUT_SECONDS=0.5`。根与后端 extra 均固定 `opentelemetry-sdk==1.45.2`、`opentelemetry-exporter-otlp-proto-http==1.45.2`，仅追踪元数据。停用时关闭开关并重启后端；容器可独立 `docker compose -f compose.phoenix.yaml stop phoenix`，保留数据卷。
-
-详细配置与排错见 [运维后台运行手册](docs/operations/运维后台运行手册.md#phoenix-启停)。
+将 `PATH` 分别替换为获准评估的数据集和本地报告路径，将 `MODEL` 替换为裁判模型。默认后端安装通过 `app.services.run_events` 将阶段元数据按 JSON 行写入标准错误流。详见[运维后台运行手册](docs/operations/运维后台运行手册.md)。
 
 ## 开发检查
 
@@ -238,7 +238,7 @@ npm run build
 - [模型配置](docs/design/模型配置来源与普通知识库流程.md)、[知识库](docs/design/知识库模块说明.md)。
 - [四模式对话](docs/design/对话四模式与主线整合.md)、[出题审核](docs/design/出题审核中间件设计.md)、[Word 导出](docs/design/题目Word导出与公式呈现.md)。
 - [出题链路优化设计](docs/design/出题质量与取材链路优化设计.md)、[需求讨论](docs/requirements/出题逻辑优化需求与设计讨论.md)、[本地问题核查](docs/research/出题与知识库问题核查-2026-11-15.md)：已确认范围、检查证据与待实现方案。
-- [运维后台](docs/design/运维后台模块说明.md)、[运行手册](docs/operations/运维后台运行手册.md)、[台账基础](docs/design/运维后台运行台账基础.md)、[入口接入](docs/design/运维后台出题入口接入.md)、[前端 V2](docs/implementation/运维后台前端V2适配与联调.md)和[可选追踪](docs/design/Phoenix可选扩展.md)。
+- [运维后台](docs/design/运维后台模块说明.md)、[运行手册](docs/operations/运维后台运行手册.md)、[台账基础](docs/design/运维后台运行台账基础.md)、[入口接入](docs/design/运维后台出题入口接入.md)、[前端 V2](docs/implementation/运维后台前端V2适配与联调.md)和[运行事件与离线评估设计](docs/design/运行事件与离线评估设计.md)。
 - [协作约定](AGENTS.md)。
 
 ## 许可证

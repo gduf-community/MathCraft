@@ -319,7 +319,6 @@ def test_restart_reconciles_chat_after_ledger_upgrade_loses_session_link(
             assert session.run_status == "interrupted" and session.run_id == run_id
 
         if association == "overwritten":
-            monkeypatch.setattr(chat, "current_run_id", lambda: None)
             monkeypatch.setattr(chat, "detect_intent", lambda *_a, **_k: {
                 "intent": "qa", "confidence": "high",
             })

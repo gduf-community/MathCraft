@@ -22,7 +22,7 @@ from app.schemas.auth import ErrorResponse
 from app.services.rag import tokenizer  # 预热 jieba 词典
 from app.services.rag.embeddings import EmbeddingError
 from app.services.rag.vectorstore import VectorStoreError
-from app.services import phoenix_tracing
+from app.services import run_events
 
 from app.api import (
     admin,
@@ -74,14 +74,14 @@ async def lifespan(_app: FastAPI):
         await run_in_threadpool(recover_interrupted_ingestions)
     except SQLAlchemyError as exc:
         logger.warning("Could not recover interrupted ingestions type=%s", type(exc).__name__)
-    phoenix_tracing.configure(settings)
+    run_events.configure()
     try:
         yield
     finally:
         from app.services.generation_lifecycle import mark_active_unknown
 
         await run_in_threadpool(mark_active_unknown)
-        phoenix_tracing.shutdown()
+        run_events.shutdown()
 
 
 app = FastAPI(title="MathCraft Backend", version="0.2.0", lifespan=lifespan)

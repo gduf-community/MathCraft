@@ -18,6 +18,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from app.db import SessionLocal, get_db
 from app.deps import get_current_user, require_teacher, resolve_bank_access
 from app.errors import AppError
+from app.evaluation.capture import capture_delivery, capture_enabled
 from app.models import (
     Bank, ChatAttachment, ChatMessage, ChatRequest, ChatSession, Document, Favorite, OpsRun, User,
 )
@@ -44,7 +45,9 @@ from app.services.generation_lifecycle import (
 )
 from app.services.model_settings import get_effective_deepseek_key, get_effective_mineru_token
 from app.services.ops_runs import RunConflictError
-from app.services.phoenix_tracing import current_run_id, record_question_delivery, trace_run
+from app.services.run_events import (
+    bind_run_id, mark_run_error, record_question_delivery, trace_run,
+)
 from app.services.rag import chat_flow, question_gen, question_revision
 from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled, build_result_reply
@@ -205,14 +208,7 @@ def _begin_run(
     retry_input = _retry_input(retry_source, s) if retry_source is not None else None
     if request_id is None:
         generation.validate_resources(db, user_id, s.bank_id, s.document_id)
-    trace_id = current_run_id()
-    # 被嵌套请求继承的追踪上下文可能属于旧运行，不能复用其取消标识或台账主键。
-    if trace_id and (trace_id in {s.run_id, s.canceled_run_id} or db.get(OpsRun, trace_id)
-                     or db.scalar(select(ChatRequest.request_id).where(
-                         ChatRequest.run_id == trace_id,
-                     ))):
-        trace_id = None
-    s.run_id = trace_id or new_id("run")
+    s.run_id = new_id("run")
     s.run_status = "running"
     s.run_progress = 0
     s.run_stage = "正在准备"
@@ -737,7 +733,7 @@ async def _message_input(
         422: {"model": ErrorResponse, "description": "请求参数或附件无法读取"},
     },
 )
-@trace_run("conversation", force_new=True)
+@trace_run("conversation")
 def send_message(
     session_id: str,
     incoming: _MessageInput = Depends(_message_input),
@@ -779,6 +775,7 @@ def send_message(
                 return _replay_request(db, s, user, claim)
             run_id = claim.run_id
             assert run_id is not None
+            bind_run_id(run_id)
             return _send_message(
                 session_id, body, user, db, claim, user_id, run_id, interrupted_stage, api_key,
                 files=incoming.files,
@@ -1255,11 +1252,14 @@ def _run_message(
             )
             if questions:
                 result["slot_state"]["types"] = []
+    candidate_ids = [question.id for question in questions] if capture_enabled() else None
     response = _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, params=params or generation_params, hyde_text=hyde_text,
                             questions=questions,
                             run=run, failure_code=failure_code, user_message_id=user_message_id)
     record_question_delivery(groups)
+    if candidate_ids is not None and response.batch_id is not None:
+        capture_delivery(candidate_ids, questions, groups=groups)
     return response
 
 
@@ -1417,6 +1417,8 @@ def _commit_turn(
         raise
     if run is not None and run.run_id is not None:
         run.committed()
+        if batch_id is None:
+            mark_run_error(run_id, failure_code or RunErrorCode.NO_PERSISTABLE_QUESTIONS)
     return response
 
 

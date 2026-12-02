@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal
+from app.evaluation.capture import capture_enabled, record
+from app.evaluation.schema import RerankOutcome, Retrieval
 from app.models.bank import LEGACY_SOURCE_VERSION, RetrievalSource
+from app.services.run_events import question_stage
 from app.services.rag_runtime import with_snapshot
 from app.services.rag import embeddings, fts, rerank, vectorstore
 from app.services.rag.chunking import ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO
@@ -229,57 +232,82 @@ def hybrid_retrieve(
     fused_k = fused_top_k or settings.fused_top_k
     rerank_k = rerank_top_k or settings.rerank_top_k
 
-    # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
-    dense_query = hyde_text or query
-    dense_hits: list[dict] = []
-    try:
-        vec = embeddings.embed_one(dense_query)
-        dense_hits = dense_search(
-            bank_id, vec, top_k=dense_k, document_id=document_id,
-            source=source, version=version,
-        )
-    except embeddings.EmbeddingError:
-        dense_hits = []
-
-    # 稀疏：BM25，始终用原始查询
-    sparse_hits: list[tuple[str, float]] = []
-    try:
-        sparse_hits = fts.search(
-            bank_id, query, top_k=sparse_k, document_id=document_id,
-            source=source, version=version,
-        )
-    except Exception:
-        sparse_hits = []
-
-    # 融合前再次核对全部候选，四段响应都不得保留已失效的 hit。
-    chunk_map = _fetch_chunks(
-        [hit["chunk_id"] for hit in dense_hits] + [cid for cid, _ in sparse_hits],
-        bank_id, document_id, source=source, version=version,
-    )
-    dense_hits = [hit for hit in dense_hits if hit["chunk_id"] in chunk_map]
-    sparse_hits = [(cid, score) for cid, score in sparse_hits if cid in chunk_map]
-    fused = _rrf_fuse(dense_hits, sparse_hits)[:fused_k]
-
-    reranked: list[dict] = []
-    if fused and not skip_rerank:
-        ordered = [chunk_map.get(f["chunk_id"]) for f in fused]
-        ordered = [c for c in ordered if c]
+    with question_stage("retrieval") as observation:
+        # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
+        dense_query = hyde_text or query
+        dense_hits: list[dict] = []
+        dense_failed = False
         try:
-            rr = rerank.rerank(query, [c["text"] for c in ordered], top_n=rerank_k)
-            for item in rr:
-                c = dict(ordered[item["index"]])
-                c["score"] = item["score"]
-                reranked.append(c)
-        except rerank.RerankError:
-            reranked = [dict(c) for c in ordered[:rerank_k]]
+            vec = embeddings.embed_one(dense_query)
+            dense_hits = dense_search(
+                bank_id, vec, top_k=dense_k, document_id=document_id,
+                source=source, version=version,
+            )
+        except embeddings.EmbeddingError:
+            dense_failed = True
 
-    return {
-        "hyde": hyde_text,
-        "dense": dense_hits,
-        "sparse": [{"chunk_id": cid, "bm25": s, **chunk_map.get(cid, {})} for cid, s in sparse_hits],
-        "fused": [{**chunk_map.get(f["chunk_id"], {}), "rrf": f["rrf"]} for f in fused if f["chunk_id"] in chunk_map],
-        "reranked": reranked,
-    }
+        # 稀疏：BM25，始终用原始查询
+        sparse_hits: list[tuple[str, float]] = []
+        sparse_failed = False
+        try:
+            sparse_hits = fts.search(
+                bank_id, query, top_k=sparse_k, document_id=document_id,
+                source=source, version=version,
+            )
+        except Exception:
+            sparse_failed = True
+
+        # 融合前再次核对全部候选，四段响应都不得保留已失效的 hit。
+        chunk_map = _fetch_chunks(
+            [hit["chunk_id"] for hit in dense_hits] + [cid for cid, _ in sparse_hits],
+            bank_id, document_id, source=source, version=version,
+        )
+        dense_hits = [hit for hit in dense_hits if hit["chunk_id"] in chunk_map]
+        sparse_hits = [(cid, score) for cid, score in sparse_hits if cid in chunk_map]
+        fused = _rrf_fuse(dense_hits, sparse_hits)[:fused_k]
+
+        reranked: list[dict] = []
+        rerank_state: RerankOutcome = "skipped" if skip_rerank else "empty"
+        if fused and not skip_rerank:
+            rerank_state = "applied"
+            ordered = [chunk_map.get(f["chunk_id"]) for f in fused]
+            ordered = [c for c in ordered if c]
+            try:
+                rr = rerank.rerank(query, [c["text"] for c in ordered], top_n=rerank_k)
+                for item in rr:
+                    c = dict(ordered[item["index"]])
+                    c["score"] = item["score"]
+                    reranked.append(c)
+            except rerank.RerankError:
+                rerank_state = "fallback"
+                reranked = [dict(c) for c in ordered[:rerank_k]]
+
+        observation.retrieval_counts(
+            dense=len(dense_hits), sparse=len(sparse_hits), fused=len(fused), reranked=len(reranked),
+        )
+        if not fused:
+            observation.decision("skipped", "no_candidates")
+        elif rerank_state == "fallback":
+            observation.decision("passed", "rerank_fallback")
+        elif skip_rerank:
+            observation.decision("skipped", "rerank_skipped")
+        else:
+            observation.decision("passed")
+        if capture_enabled():
+            record(Retrieval(
+                source=source, source_version=version, used_hyde=bool(hyde_text),
+                dense_failed=dense_failed, sparse_failed=sparse_failed, rerank=rerank_state,
+                dense=[hit["chunk_id"] for hit in dense_hits],
+                sparse=[cid for cid, _ in sparse_hits], fused=[hit["chunk_id"] for hit in fused],
+                reranked=[hit["chunk_id"] for hit in reranked],
+            ))
+        return {
+            "hyde": hyde_text,
+            "dense": dense_hits,
+            "sparse": [{"chunk_id": cid, "bm25": s, **chunk_map.get(cid, {})} for cid, s in sparse_hits],
+            "fused": [{**chunk_map.get(f["chunk_id"], {}), "rrf": f["rrf"]} for f in fused if f["chunk_id"] in chunk_map],
+            "reranked": reranked,
+        }
 
 
 def retrieve_for_generation(

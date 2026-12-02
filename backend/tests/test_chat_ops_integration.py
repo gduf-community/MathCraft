@@ -1,4 +1,5 @@
 """对话 SQL 会话与运维台账的事务、取消和运行关联。"""
+import json
 from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 
@@ -12,7 +13,7 @@ from app.models import ChatMessage, ChatSession, GenerationBatch, OpsRun
 from app.models import Question as SavedQuestion
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.api import chat
-from app.services import generation, phoenix_tracing
+from app.services import generation, run_events
 from app.services.generation_lifecycle import GenerationRun
 from app.services.ops_runs import RunConflictError, RunLedger
 from app.services.rag import chat_flow, question_gen
@@ -23,15 +24,11 @@ from test_generation_runs import resources as resources
 @pytest.fixture(params=[False, True], ids=["no-tracing", "with-tracing"])
 def conversation_trace(request, monkeypatch, client):
     """请求开始后启用追踪，覆盖继承旧上下文的同会话后续请求。"""
+    run_events.shutdown()
     if request.param:
-        from app.config import settings
-        from test_phoenix_tracing import CaptureSender
-
-        monkeypatch.setattr(phoenix_tracing, "_Sender", CaptureSender)
-        assert phoenix_tracing.configure(settings.model_copy(update={"phoenix_enabled": True}))
+        run_events.configure(sink=lambda _line: None)
     yield
-    if request.param:
-        phoenix_tracing.shutdown()
+    run_events.shutdown()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -116,27 +113,31 @@ def test_cancel_before_handled_generation_error_is_recorded_as_canceled(
         ).status_code == 202
         raise question_gen.NeedConfirmError("单选题", 1, 2)
 
+    lines = []
+    run_events.configure(sink=lines.append)
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    response = post_chat(client, teacher, resources)
+    try:
+        response = post_chat(client, teacher, resources)
+    finally:
+        run_events.shutdown()
     assert response.status_code == 200 and "暂停" in response.json()["reply"]
     row, = records()
     assert row.status == "canceled" and row.error_code == "USER_CANCELED"
+    root, = (event for line in lines if (event := json.loads(line))["stage"] == "run")
+    assert root["run_id"] == row.run_id
+    assert root["status"] == "error" and root["error_code"] == row.error_code
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 0
 
 
-def test_chat_session_ledger_and_phoenix_share_run_id(client, teacher, resources, monkeypatch):
-    from app.config import settings
-    from test_phoenix_tracing import CaptureSender, attrs, spans
-
-    sender = CaptureSender()
-    monkeypatch.setattr(phoenix_tracing, "_Sender", lambda *args: sender)
-    assert phoenix_tracing.configure(settings.model_copy(update={"phoenix_enabled": True}))
+def test_chat_session_ledger_and_events_share_run_id(client, teacher, resources, monkeypatch):
+    lines = []
+    run_events.configure(sink=lines.append)
     original = chat_flow.generate_questions
     seen = []
 
     def generate(*args, **kwargs):
-        run_id = phoenix_tracing.current_run_id()
+        run_id = run_events.current_run_id()
         with SessionLocal() as db:
             session = db.get(ChatSession, resources["session_id"])
             row = db.get(OpsRun, run_id)
@@ -150,13 +151,15 @@ def test_chat_session_ledger_and_phoenix_share_run_id(client, teacher, resources
         assert response.status_code == 200
         row, = records()
         assert seen == [row.run_id] and row.status == "completed"
-        root, = (span for span in spans(sender) if not span.parent_span_id)
-        summary, = (span for span in spans(sender) if span.name == "mathcraft.question.summary")
-        assert summary.parent_span_id == root.span_id
-        assert attrs(summary)["mathcraft.delivered"] == row.delivered_count == 2
-        assert attrs(root)["mathcraft.run_id"] == row.run_id
+        run_events.shutdown()
+        events = [json.loads(line) for line in lines]
+        root, = (event for event in events if event["stage"] == "run")
+        summary, = (event for event in events if event["stage"] == "summary")
+        assert summary["parent_stage_id"] == root["stage_id"]
+        assert summary["delivered"] == row.delivered_count == 2
+        assert root["run_id"] == summary["run_id"] == row.run_id
     finally:
-        phoenix_tracing.shutdown()
+        run_events.shutdown()
 
 
 @pytest.mark.parametrize("outcome,expected", [

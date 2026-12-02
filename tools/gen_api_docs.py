@@ -116,9 +116,9 @@ def main() -> int:
         "[运维查询 V2 接口与查询设计](design/运维查询V2接口与查询设计.md)，",
         "职责见[三人分工](implementation/运维后台三人实施分工方案.md)。",
         "依赖监测、告警、质量统计、复杂清理、自监控和正文审计不属于当前接口范围。\n\n",
-        "[Phoenix 可选扩展](design/Phoenix可选扩展.md)使用普通 OpenAI 客户端手工导出 OTLP 元数据，",
-        "默认关闭，不引入 Agent SDK，不采集正文，不新增业务 HTTP 契约；",
-        "其可用性不作为运维查询的前置条件。\n\n",
+        "出题执行的阶段元数据由 `app.services.run_events` 写入标准错误流。",
+        "离线评估使用独立数据集及 `eval` extra。运维查询仍读取 SQL 台账。",
+        "参见[运行事件与离线评估设计](design/运行事件与离线评估设计.md)。\n\n",
     ]
     for tag, rows in groups.items():
         parts.append(f"## {tag}\n\n| 方法 | 路径 | 说明 |\n| --- | --- | --- |\n")

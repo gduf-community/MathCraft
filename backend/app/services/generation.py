@@ -15,6 +15,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.deps import resolve_bank_access
 from app.errors import AppError
+from app.evaluation.capture import capture_delivery, capture_enabled
 from app.models import Document, GenerationBatch, OpsRun, Question, User
 from app.models.chat import ChatRequest, ChatSession
 from app.models.base import as_utc, new_id, utcnow
@@ -30,7 +31,9 @@ from app.services import auth, cache, question_review, rag_settings
 from app.services.generation_lifecycle import GenerationRun, error_code, rollback_business
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.ops_runs import RunLedger
-from app.services.phoenix_tracing import record_question_delivery, trace_run
+from app.services.run_events import (
+    bind_run_id, mark_run_error, record_question_delivery, trace_run,
+)
 from app.services.question_dedup import QuestionDeduper
 from app.services.question_delivery import review_with_refill
 from app.services.rag import hyde, llm, question_gen
@@ -614,7 +617,7 @@ def review_generated_questions(
     )
 
 
-@trace_run("parameterized", run_id_kwarg="run_id", force_new=True)
+@trace_run("parameterized")
 def run_generation_task(
     task_id: str, user_id: str, api_key: str, body: GenerateStartBody,
     mode: str = "parametric", *, run_id: str | None = None,
@@ -639,6 +642,7 @@ def run_generation_task(
                 return
             run_id = task.run_id
             run.run_id = run_id
+            bind_run_id(run_id)
             owns_run = True
             body = GenerateStartBody.model_validate_json(task.params_json)
             mode = task.mode
@@ -708,6 +712,7 @@ def run_generation_task(
             if task is None or task.bank_id != params.kb_id or task.document_id != params.doc_id:
                 raise AppError("TASK_NOT_FOUND", "任务资源已变更", 409)
             consume_shortage(db, user_id, body)
+            candidate_ids = [question.id for question in questions] if capture_enabled() else None
             batch = persist_batch(
                 db, user_id, params.kb_id, params.doc_id, mode, params, hyde_text, questions,
                 commit=False, run=run,
@@ -724,9 +729,12 @@ def run_generation_task(
             committing = False
             run.committed()
             record_question_delivery(stats.groups or ())
+            if candidate_ids is not None:
+                capture_delivery(candidate_ids, questions, groups=stats.groups or ())
             _cache_task(task)
     except GenerationCanceled:
-        pass
+        if run_id is not None:
+            mark_run_error(run_id, RunErrorCode.USER_CANCELED)
     except NeedConfirmError as exc:
         label = exc.type_label if exc.type_label in question_gen.TYPE_LABELS.values() else "材料"
         if owns_run and run_id is not None:

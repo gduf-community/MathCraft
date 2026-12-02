@@ -21,7 +21,7 @@ from app.services.generation_cancellation import (
     check_cancellation,
     run_checked,
 )
-from app.services.phoenix_tracing import MetadataClient
+from app.services.run_events import MetadataClient
 
 logger = logging.getLogger(__name__)
 

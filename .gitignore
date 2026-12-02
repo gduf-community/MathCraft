@@ -13,6 +13,8 @@ build/
 .scratch/
 /data/
 /output/
+/backend/output/
+.deepeval
 
 # 本地环境与临时文件
 *.local

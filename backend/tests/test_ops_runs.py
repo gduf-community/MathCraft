@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.db import Base
 from app.models import Bank, ChatSession, Document, GenerationBatch, OpsRun, Question, User
 from app.models.ops_run import RunEntrypoint, RunErrorCode
-from app.services import ops_runs, phoenix_tracing
+from app.services import ops_runs, run_events
 from app.services.ops_runs import RunConflictError, RunLedger
 
 T0 = datetime(2026, 11, 13, tzinfo=timezone.utc)
@@ -89,20 +89,16 @@ def complete(store: Store, run_id: str, *, count=2, at=T2) -> None:
         store.ledger.complete_in_transaction(db, run_id, batch_id="batch_test", observed_at=at)
 
 
-def test_disabled_phoenix_and_explicit_or_current_identifiers(store, monkeypatch):
-    monkeypatch.setattr(phoenix_tracing, "_runtime", None)
-
-    @phoenix_tracing.trace_run("parameterized")
-    def accept_without_tracing():
-        assert phoenix_tracing.current_run_id() is None
+def test_ledger_id_is_independent_of_diagnostics(store):
+    @run_events.trace_run("parameterized")
+    def accept_with_diagnostic_id():
+        run_events.bind_run_id("run_diagnostic")
         return store.accept()
 
-    first, second = accept_without_tracing(), accept_without_tracing()
+    first, second = accept_with_diagnostic_id(), accept_with_diagnostic_id()
     assert first.startswith("run_") and first != second
-    monkeypatch.setattr(ops_runs, "current_run_id", lambda: "run_trace")
-    assert store.accept() == "run_trace"
+    assert "run_diagnostic" not in {first, second}
     assert store.accept(run_id="run_explicit") == "run_explicit"
-
 
 def test_accept_owns_transaction_and_does_not_commit_another_session(store):
     with store.sessions() as caller:

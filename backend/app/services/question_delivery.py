@@ -8,7 +8,7 @@ from app.schemas.question import (
     Difficulty, ExistingQuestion, GenerateParams, OriginalAvailability, OriginalPartialItem,
     Question, QuestionType, TypeCount,
 )
-from app.services import phoenix_tracing as trace
+from app.services import run_events as trace
 from app.services.generation_cancellation import check_cancellation
 from app.services.question_dedup import QuestionDeduper
 from app.services.question_review import ReviewStats
