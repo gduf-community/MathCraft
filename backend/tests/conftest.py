@@ -80,7 +80,8 @@ from app.models.base import new_id
 from app.services.auth import hash_password
 from app.services import cache
 from app.services import question_review
-from app.services.rag import embeddings, llm, question_gen, rerank, slots
+from app.services.rag import embeddings, llm, question_gen, rerank, sdk_runtime, slots
+from sdk_model_support import FakeSdkModel
 
 
 # ---------------- 外部模型打桩 ----------------
@@ -215,6 +216,14 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
                     "distractors": ["$81$", "$8.1$"], "confidence": "high"}
         return {"analysis": "关键步骤：按定义判断成立。", "confidence": "high"}
     return {}
+
+
+@pytest.fixture(autouse=True)
+def sdk_model(monkeypatch) -> FakeSdkModel:
+    """替换模型工厂，保留 SDK Runner、工具校验和工具执行。"""
+    model = FakeSdkModel()
+    monkeypatch.setattr(sdk_runtime, "open_model", model.open_model)
+    return model
 
 
 @pytest.fixture(autouse=True)

@@ -1,0 +1,85 @@
+"""通过聊天入口检验各模式交给 SDK 的工具、首轮材料和终止操作。"""
+
+import json
+from uuid import uuid4
+
+import pytest
+
+from app.models import Paper
+from app.models.base import new_id
+from app.services.rag import qa, slots
+from test_chat_modes import chat_context as chat_context
+
+MATERIAL_TOOLS = {"document_sources", "search_material", "read_chat_attachment"}
+DATA_TOOLS = {"query_data", "preview_data_change", "clarify_data"}
+
+
+@pytest.mark.parametrize("mode", ["generate", "creative"])
+def test_generation_exposes_materials_and_preserves_partial_requirements(
+    client, teacher, chat_context, sdk_model, monkeypatch, mode,
+):
+    _, _, session_id, _ = chat_context
+    monkeypatch.setattr(slots, "chat_json", lambda *args, **kwargs: {
+        "types": ["single", {"type": "judge", "count": 2}], "count": 5,
+    })
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "请帮我出题", "mode": mode})
+    assert response.status_code == 200, response.text
+    call, = sdk_model.calls
+    assert set(call.tools) == MATERIAL_TOOLS | {"request_questions"}
+    body = response.json()
+    assert body["questions"] == [] and body["done"] is False
+    assert body["slot_state"]["total_count"] == 5
+    assert [(item["type"], item["count"]) for item in body["slot_state"]["types"]] == [
+        ("single", None), ("judge", 2),
+    ]
+
+
+def test_qa_first_model_call_contains_both_sources_and_answers_directly(
+    client, teacher, chat_context, sdk_model, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *args, **kwargs: [
+        {"doc_name": "教材", "section": "导数", "text": "切线斜率等于导数。"},
+    ])
+    sdk_model.on_tool("answer_from_material", lambda _: {
+        "related": True, "answer": "由教材与讲义可知，斜率为 4。", "coverage": "导数",
+    })
+    response = client.post(
+        f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+        files={"files": ("讲义.md", b"The slope at x=2 is 4.", "text/markdown")},
+        data={"payload": json.dumps({"request_id": str(uuid4()), "message": "讲解导数", "mode": "qa"})},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "由教材与讲义可知，斜率为 4。"
+    call, = sdk_model.calls
+    assert set(call.tools) == MATERIAL_TOOLS | {"answer_from_material"}
+    prompt = call.input[-1]["content"]
+    assert "切线斜率等于导数。" in prompt and "The slope at x=2 is 4." in prompt
+
+
+def test_data_tools_query_then_preview_without_mutating_paper(
+    client, teacher, chat_context, sdk_model, db,
+):
+    _, _, session_id, owner = chat_context
+    paper = Paper(id=new_id("p"), owner_id=owner.id, name="导数测验", closed=True)
+    db.add(paper)
+    db.commit()
+    url = f"/api/chat/sessions/{session_id}/messages"
+    sdk_model.on_tool("query_data", lambda _: {
+        "queries": [{"entity": "papers", "aggregate": "count", "selection": {}}],
+    })
+    query = client.post(url, headers=teacher, json={"message": "查询我的试卷", "mode": "data"})
+    assert query.status_code == 200, query.text
+    assert "共 1 条记录" in query.json()["reply"] and query.json()["confirm"] is None
+    sdk_model.on_tool("preview_data_change", lambda _: {
+        "operation": "rename_paper", "selection": {}, "new_name": "期末测验",
+    })
+    preview = client.post(url, headers=teacher, json={
+        "message": "把我的试卷改名为期末测验", "mode": "data", "request_id": str(uuid4()),
+    })
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["confirm"]["id"] and preview.json()["done"] is False
+    db.refresh(paper)
+    assert paper.name == "导数测验"
+    assert [set(call.tools) for call in sdk_model.calls] == [DATA_TOOLS, DATA_TOOLS]

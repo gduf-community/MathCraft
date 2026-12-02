@@ -92,7 +92,7 @@ def test_image_limits():
                          [("generate", "chat_flow", "handle_chat"),
                           ("creative", "chat_flow", "handle_creative"),
                           ("qa", "qa", "answer_question"),
-                          ("data", "data_agent", "run_data_request")])
+                          ("data", "data_agent", "execute_data_plan")])
 def test_each_mode_dispatches_to_its_own_service(
     client, teacher, chat_context, monkeypatch, mode, module, target,
 ):
