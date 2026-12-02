@@ -64,8 +64,8 @@ from app.services.rag.skills import ChatContext, get_skill
 from app.services.rag.slots import normalize_difficulty_slots
 
 logger = logging.getLogger(__name__)
-LEGACY_APPROVAL_SCAN_LIMIT = 32
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+LEGACY_APPROVAL_SCAN_LIMIT = 32
 WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
 
 
@@ -442,11 +442,11 @@ def _request_response(
     )
     if result is not None:
         if chat_question_revision.read_state(db, s, user, history=True) is None:
+            resolve_bank_access(db, user, s.bank_id)
         if result.confirm and not data_approvals.operation_is_pending(
             db, result.confirm.id, s.id, user.id,
         ):
             result.confirm = None
-            resolve_bank_access(db, user, s.bank_id)
         result.slot_state = normalize_difficulty_slots(result.slot_state)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
@@ -1337,11 +1337,11 @@ def _commit_turn(
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
     s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
     if s.bank_id != bank_id or s.document_id != document_id:
+        raise ChatCanceled
     if result.get("confirm"):
         result["confirm"] = data_approvals.publish_preview(
             db, result["confirm"]["id"], session_id, user_id,
         ).model_dump()
-        raise ChatCanceled
     preview = None
     if body.revision_version is not None:
         user = db.get(User, user_id)
