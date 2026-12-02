@@ -6,6 +6,7 @@ from collections.abc import Callable
 import json
 import logging
 
+from pydantic import BaseModel
 from redis.exceptions import RedisError
 from sqlalchemy import case, inspect, select
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
@@ -124,10 +125,29 @@ def pin_sources(doc: Document, params: GenerateParams) -> None:
     params.simplified_version = simplified
 
 
+class _TaskSources(BaseModel):
+    """教材来源的受理快照，空值表示当时尚未发布。"""
+
+    source_version: str | None
+    original_version: str | None
+    simplified_version: str | None
+
+
+class _StoredTaskRequest(GenerateStartBody):
+    """旧任务只存请求正文，新任务同时保存服务端选定的版本。"""
+
+    source_versions: _TaskSources | None = None
+
+
+def _task_params_json(body: GenerateStartBody, params: GenerateParams) -> str:
+    versions = _TaskSources.model_validate(params, from_attributes=True)
+    return json.dumps({**body.model_dump(mode="json"), "source_versions": versions.model_dump()})
+
+
 def require_explicit_source(body: GenerateStartBody) -> None:
     """Validate new HTTP submissions while allowing existing tasks to be read."""
     if "source_mode" not in body.model_fields_set:
-        raise AppError("DOCUMENT_SOURCE_REQUIRED", "请选择原文段落或简化稿", 400)
+        raise AppError("DOCUMENT_SOURCE_REQUIRED", "请选择取教材原题、改数据、换背景或全新命题", 400)
     if (body.original_shortage_choice is None) != (body.original_shortage_request_id is None):
         raise AppError("ORIGINAL_SHORTAGE_CONFIRMATION_REQUIRED", "请使用原题缺额确认引用", 400)
 
@@ -244,7 +264,8 @@ def accept_task_once(
         raise AppError("GENERATION_BUSY", "你已有进行中的出题任务，请等待完成后再试", 409)
     task = GenerationTask(
         id=new_id("task"), run_id=new_id("run"), user_id=user_id,
-        bank_id=bank_id, document_id=document_id, mode=mode, params_json=body.model_dump_json(),
+        bank_id=bank_id, document_id=document_id, mode=mode,
+        params_json=_task_params_json(body, params),
         request_id=str(body.request_id) if body.request_id is not None else None,
     )
     db.add(task)
@@ -252,7 +273,7 @@ def accept_task_once(
         RunEntrypoint.PARAMETERIZED, user_id, bank_id, document_id,
         task_id=task.id, run_id=task.run_id,
     )
-    run.accept(build_params(body), db=db)
+    run.accept(params, db=db)
     db.commit()
     run.register_accepted()
     # 缓存失败或残留租约不能推翻已提交的任务受理。
@@ -647,7 +668,8 @@ def run_generation_task(
             run.run_id = run_id
             bind_run_id(run_id)
             owns_run = True
-            body = GenerateStartBody.model_validate_json(task.params_json)
+            stored = _StoredTaskRequest.model_validate_json(task.params_json)
+            body = stored
             mode = task.mode
             if auth_version is None:
                 user = db.get(User, user_id)
@@ -660,21 +682,26 @@ def run_generation_task(
             if not changed:
                 owns_run = False
                 return
+            params = build_params(body)
+            doc = validate_resources(db, user_id, params.kb_id, params.doc_id)
+            doc_name = doc.name
+            approved = get_shortage(db, user_id, body, params)
+            if approved is None:
+                if stored.source_versions is None:
+                    pin_sources(doc, params)
+                else:
+                    params = params.model_copy(update=stored.source_versions.model_dump())
+            if stored.source_versions is None:
+                task.params_json = _task_params_json(body, params)
             db.commit()
             claimed = True
-        params = build_params(body)
+
         def check_canceled() -> None:
             _check_execution(task_id, run_id, user_id)
 
         check_canceled()
         run.begin(params)
         _write_progress(task_id, 2, "准备生成", run_id=run_id)
-        with SessionLocal() as db:
-            doc = validate_resources(db, user_id, params.kb_id, params.doc_id)
-            doc_name = doc.name
-            approved = get_shortage(db, user_id, body, params)
-            if approved is None:
-                pin_sources(doc, params)
         check_canceled()
         hyde_text = get_hyde(
             params, body, api_key, **cancellation_kwargs(check_canceled),

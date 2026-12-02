@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -55,6 +56,104 @@ def test_claim_failure_ends_task_and_releases_acceptance_gate(
     assert cache.get_redis().get(cache.PREFIX_GEN_LOCK.format(user_id=owner)) is None
     assert db.query(GenerationBatch).count() == 0
     assert generation.accept_task(db, owner, request).id != task_id
+
+
+@pytest.mark.parametrize("source_mode,original,simplified,legacy", [
+    ("original", "o1", "s1", False),
+    ("variant_data", "o1", "s1", False),
+    ("original", "o1", None, False),
+    ("variant_context", None, "s1", False),
+    ("variant_data", "o1", "s1", True),
+])
+def test_worker_restores_accepted_sources_after_republication(
+    client, teacher, db, monkeypatch, source_mode, original, simplified, legacy,
+):
+    owner, body = resources(client, teacher, db)
+    request = GenerateStartBody(**{**body, "source_mode": source_mode, "request_id": uuid4()})
+    doc = db.get(Document, request.document_id)
+    doc.original_version, doc.simplified_version = original, simplified
+    db.commit()
+    task = generation.accept_task(db, owner, request)
+    if legacy:
+        task.params_json = request.model_dump_json()
+    doc.original_version, doc.simplified_version = "o2", "s2"
+    db.commit()
+    replay, created = generation.accept_task_once(db, owner, request)
+    assert replay.id == task.id and not created
+
+    fake_generation(monkeypatch)
+    generate_questions = Mock(wraps=generation.question_gen.generate_questions)
+    monkeypatch.setattr(generation.question_gen, "generate_questions", generate_questions)
+    generation.run_generation_task(task.id, owner, "fake-key", request, run_id=task.run_id)
+    db.refresh(task)
+    if legacy:
+        original, simplified = "o2", "s2"
+    expected = {
+        "source_version": original if source_mode == "original" else simplified or original,
+        "original_version": original, "simplified_version": simplified,
+    }
+    assert generate_questions.call_args.args[0].model_dump(include=set(expected)) == expected
+    assert json.loads(task.params_json)["source_versions"] == expected
+    if source_mode == "original":
+        # 测试生成器返回的题缺少原文出处，真实审核会签发缺额确认。
+        error = json.loads(task.error_json)
+        assert error["kind"] == "need_confirm"
+        confirmation = request.model_copy(update={
+            "request_id": uuid4(), "original_shortage_choice": "original_only",
+            "original_shortage_request_id": UUID(error["original_shortage_request_id"]),
+        })
+        task = generation.accept_task(db, owner, confirmation)
+        assert json.loads(task.params_json)["source_versions"] == expected
+        task.params_json = confirmation.model_dump_json()
+        db.commit()
+        generate_questions.reset_mock()
+        generation.run_generation_task(task.id, owner, "fake-key", confirmation, run_id=task.run_id)
+        generate_questions.assert_not_called()
+        db.refresh(task)
+        assert json.loads(task.params_json)["source_versions"] == expected
+    assert task.status == "done", task.error_json
+    batch = json.loads(db.get(GenerationBatch, task.batch_id).params_json)
+    assert {field: batch[field] for field in expected} == expected
+
+
+def test_new_request_source_contract_and_legacy_replay(client, teacher, db, monkeypatch):
+    owner, body = resources(client, teacher, db)
+    old_body = {"kb_id": body["bank_id"], "doc_id": body["document_id"],
+                "types": body["types"], "scope": body["scope"], "request_id": str(uuid4())}
+    contract = client.app.openapi()
+    for route in ("/api/generate", "/api/generate/start"):
+        content = contract["paths"][route]["post"]["requestBody"]["content"]["application/json"]
+        name = content["schema"]["$ref"].rsplit("/", 1)[1]
+        schema = contract["components"]["schemas"][name]
+        assert "source_mode" in schema["required"]
+        assert "default" not in schema["properties"]["source_mode"]
+        rejected = client.post(route, headers=teacher, json=old_body)
+        assert rejected.status_code == 400
+        assert rejected.json()["detail"]["code"] == "DOCUMENT_SOURCE_REQUIRED"
+    assert db.query(GenerationTask).filter_by(user_id=owner).count() == 0
+
+    # 升级前的 SQL 正文只有别名和出题条件，没有来源意图或版本快照。
+    request = GenerateStartBody.model_validate(old_body)
+    task = generation.accept_task(db, owner, request)
+    task.params_json = json.dumps(old_body)
+    db.commit()
+    replay = client.post("/api/generate/start", headers=teacher, json=old_body)
+    assert replay.status_code == 202 and replay.json()["task_id"] == task.id
+    conflict = client.post("/api/generate/start", headers=teacher,
+                           json={**old_body, "source_mode": "original"})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "GENERATION_REQUEST_CONFLICT"
+    fake_generation(monkeypatch)
+    generation.run_generation_task(task.id, owner, "fake-key", request, run_id=task.run_id)
+    db.refresh(task)
+    assert task.status == "done", task.error_json
+    params = json.loads(db.get(GenerationBatch, task.batch_id).params_json)
+    assert (params["kb_id"], params["doc_id"]) == (old_body["kb_id"], old_body["doc_id"])
+    assert params["source_mode"] == "variant_data"
+    explicit = client.post("/api/generate/start", headers=teacher, json={
+        **old_body, "request_id": str(uuid4()), "source_mode": "variant_data",
+    })
+    assert explicit.status_code == 202 and explicit.json()["task_id"] != task.id
 
 
 def test_request_revoked_during_model_settings_lookup_cannot_accept_task(
