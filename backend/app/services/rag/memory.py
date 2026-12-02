@@ -11,9 +11,10 @@
 """
 from collections.abc import Callable
 
-from app.services.generation_cancellation import (
-    GenerationCanceled, cancellation_kwargs, run_checked,
-)
+from agents.items import TResponseInputItem
+
+from app.services.generation_cancellation import GenerationCanceled
+from app.services.rag import sdk_runtime
 from app.services.rag.modes import DEFAULT_MODE, mode_label
 
 # 短期记忆窗口：3-5 轮，取 4 轮（一轮 = user + assistant 两条消息）
@@ -84,7 +85,7 @@ def build_memory_block(mode: str, doc_name: str, history: list[dict]) -> str:
 
 # 自由对话的附加规则：非出题消息也要基于记忆具体、自然地回应
 SMALLTALK_EXTRA = """
-当前这条消息不是出题指令，请作为对话伙伴用简短自然的中文回应：
+回复闲聊或意图不明的消息时，请作为对话伙伴用简短自然的中文回应：
 1 问候、追问、回忆之前的请求都要具体回应；用户问「我刚刚说了什么」时，
   用记忆概述最近几轮的请求要点（题型、数量、难度、范围）；
 2 用户问「你是谁」这类身份问题时，说明自己是智能出题助手的对话助手，
@@ -94,31 +95,31 @@ SMALLTALK_EXTRA = """
   温和提示补全题型、数量、难度与知识点范围即可。"""
 
 
+EMPTY_CASUAL_REPLY = "我在的。要出题的话，告诉我题型、数量、难度和知识点范围即可。"
+
+
+def conversation_input(history: list[dict], message: str) -> list[TResponseInputItem]:
+    """把最近四轮与当前消息按原始角色交给 SDK。"""
+    items: list[TResponseInputItem] = [
+        {"role": "user" if item["role"] == "user" else "assistant", "content": str(item["text"])}
+        for item in build_short_term_history(history)
+    ]
+    items.append({"role": "user", "content": message})
+    return items
+
+
 def answer_casually(
     mode: str, doc_name: str, history: list[dict], message: str, api_key: str | None = None,
     *, cancel_check: Callable[[], None] | None = None,
 ) -> str:
-    """非出题、非业务消息的自由对话：基于短期记忆自然回应。
-
-    供快速出题模式分流使用——意图拿不准的消息不再机械追问槽位。
-    失败时返回引导文案，不抛异常（对话回复不应打断会话）。
-    """
-    from app.services.rag.llm import chat_text
-
-    system = build_memory_system(mode, doc_name) + SMALLTALK_EXTRA
-    messages: list[dict] = [{"role": "system", "content": system}]
-    for item in build_short_term_history(history):
-        role = item.get("role")
-        if role in ("user", "assistant") and item.get("text"):
-            messages.append({"role": role, "content": str(item["text"])})
-    messages.append({"role": "user", "content": message})
+    """直接回答已识别的闲聊，模型故障时保留引导文案。"""
     try:
-        reply = run_checked(
-            cancel_check, chat_text, messages, api_key=api_key, temperature=0.6,
-            max_tokens=600, thinking_off=True, **cancellation_kwargs(cancel_check),
+        reply = sdk_runtime.run_agent(
+            "普通对话", build_memory_system(mode, doc_name) + SMALLTALK_EXTRA,
+            conversation_input(history, message), api_key, [], cancel_check=cancel_check,
         )
     except GenerationCanceled:
         raise
-    except Exception:  # noqa: BLE001  对话回复失败降级为引导文案
+    except Exception:  # noqa: BLE001 对话回复失败降级为引导文案
         return "这条消息我没对应上出题需求。要出题的话，告诉我题型、数量、难度和知识点范围即可。"
-    return reply.strip() or "我在的。要出题的话，告诉我题型、数量、难度和知识点范围即可。"
+    return reply.strip() if isinstance(reply, str) and reply.strip() else EMPTY_CASUAL_REPLY

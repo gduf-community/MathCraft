@@ -1,6 +1,7 @@
 """四模式 HTTP 回归：图片边界、待续图片、历史会话授权和确认绑定。"""
 import base64
 import importlib
+import json
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from pydantic import ValidationError
 
 from app.api import chat
 from app.models import BankMember, Document, Paper, User
+from app.models.chat import ChatSession
 from app.models.base import new_id
 from app.schemas.api import ChatMessageBody
 from app.services import cache
@@ -110,25 +112,25 @@ def test_each_mode_dispatches_to_its_own_service(
     service.assert_called_once()
 
 
-def test_mode_switch_continues_image_only_pending_request(
-    client, teacher, chat_context, monkeypatch,
-):
+def test_mode_switch_continues_image_only_pending_request(client, teacher, chat_context, monkeypatch):
     _, _, session_id, _ = chat_context
-    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
-        "intent": "creative", "confidence": "high", "reason": "图片创新题",
-    })
-    extract = Mock(return_value={})
-    monkeypatch.setattr(slots, "chat_json", extract)
-    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                           json={"message": "", "images": [PNG]})
+    detected = Mock(return_value={"intent": "generate", "confidence": "high", "reason": "图片出题"})
+    monkeypatch.setattr(chat, "detect_intent", detected)
+    skill = Mock()
+    skill.run.return_value = {"reply": "已收到图片", "done": True}
+    monkeypatch.setattr(chat, "get_skill", lambda mode: skill)
+    url = f"/api/chat/sessions/{session_id}/messages"
+    response = client.post(url, headers=teacher, json={"message": "", "images": [PNG], "mode": "qa"})
+    assert response.status_code == 200, response.text
     assert response.json()["kind"] == "mode_mismatch"
-    extract.assert_not_called()
-    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                           json={"message": "切换创新命题", "mode": "creative", "switch_only": True})
+    skill.run.assert_not_called()
+    response = client.post(url, headers=teacher, json={
+        "message": "切换出题", "mode": "creative", "switch_only": True,
+    })
     assert response.status_code == 200, response.text
     assert "接着处理" in response.json()["reply"]
-    content = extract.call_args.args[0][-1]["content"]
-    assert {"type": "image_url", "image_url": {"url": PNG}} in content
+    assert skill.run.call_args.args[0].images == [PNG]
+    detected.assert_called_once()
 
 
 def test_new_normal_message_discards_old_pending_delete(
@@ -160,30 +162,54 @@ def test_new_normal_message_discards_old_pending_delete(
     assert state.hget(chat._slot_key(session_id), "pending_images") is None
 
 
-def test_history_restores_and_clears_pending_text_mode_switch(
-    client, teacher, chat_context, monkeypatch,
-):
+def test_history_restores_and_clears_pending_text_mode_switch(client, teacher, chat_context, monkeypatch):
     _, _, session_id, _ = chat_context
-    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
-        "intent": "creative", "confidence": "high",
-    })
-    monkeypatch.setattr(slots, "chat_json", Mock(return_value={}))
+    skill = Mock()
+    skill.run.return_value = {"reply": "接续原请求", "done": True}
+    monkeypatch.setattr(chat, "get_skill", lambda mode: skill)
     base = f"/api/chat/sessions/{session_id}"
-    request_id = str(uuid4())
+    message = "创作一道新颖的挑战题"
     sent = client.post(f"{base}/messages", headers=teacher, json={
-        "request_id": request_id, "message": "创作一道新颖的导数题",
+        "request_id": str(uuid4()), "message": message, "mode": "qa",
     })
     assert sent.status_code == 200, sent.text
     assert sent.json()["kind"] == "mode_mismatch"
-    assert client.get(base, headers=teacher).json()["pending_mode_switch"] == "creative"
-
+    assert client.get(base, headers=teacher).json()["pending_mode_switch"] == "generate"
+    skill.run.assert_not_called()
     switched = client.post(f"{base}/messages", headers=teacher, json={
-        "request_id": str(uuid4()), "message": "切换模式",
-        "mode": "creative", "switch_only": True,
+        "request_id": str(uuid4()), "message": "切换模式", "mode": "generate", "switch_only": True,
     })
     assert switched.status_code == 200, switched.text
     assert "接着处理" in switched.json()["reply"]
+    assert skill.run.call_args.args[0].message == message
     assert client.get(base, headers=teacher).json()["pending_mode_switch"] is None
+
+
+@pytest.mark.parametrize("stored,selected", [("creative", "generate"), ("generate", "creative"),
+                                             ("creative", None)])
+def test_generation_alias_continues_saved_slots(client, teacher, chat_context, db, monkeypatch,
+                                                stored, selected):
+    _, _, session_id, _ = chat_context
+    session = db.get(ChatSession, session_id)
+    session.mode = stored
+    session.slot_state_json = json.dumps({"scope": "定积分"})
+    db.commit()
+    base = f"/api/chat/sessions/{session_id}"
+    if selected:
+        switched = client.post(f"{base}/messages", headers=teacher, json={
+            "mode": selected, "message": "切到出题", "switch_only": True,
+        })
+        assert switched.status_code == 200, switched.text
+        assert not switched.json()["mode_changed"]
+    skill = Mock()
+    skill.run.return_value = {"reply": "已接续", "done": True}
+    dispatch = Mock(return_value=skill)
+    monkeypatch.setattr(chat, "get_skill", dispatch)
+    sent = client.post(f"{base}/messages", headers=teacher, json={"message": "创新题再出一套"})
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["kind"] == "reply" and not sent.json()["mode_changed"]
+    dispatch.assert_called_once_with(selected or stored)
+    assert skill.run.call_args.args[0].slot_state["scope"] == "定积分"
 
 
 def _data_preview(client, headers, session_id, monkeypatch):

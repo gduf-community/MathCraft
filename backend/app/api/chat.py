@@ -55,7 +55,7 @@ from app.services.rag.data_agent import execute_confirmed, operation_is_pending
 from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually, build_short_term_history
-from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label
+from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import TYPE_LABELS
 from app.services.rag.skills import ChatContext, get_skill
@@ -611,9 +611,9 @@ def get_session(
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": mode,
-        "original_shortage": shortage if mode == "generate" and isinstance(shortage, dict) else None,
+        "original_shortage": shortage if product_mode(mode) == "generate" and isinstance(shortage, dict) else None,
         "pending_original_shortage_message_id": slots.get("original_shortage_message_id")
-        if mode == "generate" and shortage else None,
+        if product_mode(mode) == "generate" and shortage else None,
         "revision": revision.preview if revision is not None else None,
         "messages": [
             _history_message(m, attachments.get(m.id, [])) for m in messages
@@ -863,6 +863,7 @@ def _freeze_attachment_input(
     return _AttachmentTurnInput(
         body=body.model_copy(update={
             "images": [], "retry_of": None, "request_id": None, "switch_only": False,
+            "mode": body.mode if "mode" in body.model_fields_set else _normalize_stored_mode(session.mode),
         }),
         slot_state=json.loads(session.slot_state_json or "{}"), session_mode=session.mode,
         include_history=include_history,
@@ -995,10 +996,16 @@ def _run_message(
     if not body.switch_only:
         state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
     switch_continues = body.switch_only and (pending_message is not None or pending_id is not None)
-    mode_changed = body.mode != state.mode
+    requested_mode = body.mode if "mode" in body.model_fields_set else state.mode
+    pending_target = _pending_mode_switch(db, s) if switch_continues else None
+    if pending_target and product_mode(pending_target) != product_mode(requested_mode):
+        switch_continues = False
+        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
+    mode_changed = product_mode(requested_mode) != product_mode(state.mode)
+    state.mode = requested_mode
     guard_skip = mode_changed and has_mode and not switch_continues
     if mode_changed:
-        state.mode, state.slots = body.mode, {}
+        state.slots = {}
         if not switch_continues:
             state.pending_message, state.pending_images = None, []
             state.pending_user_message_id = None
@@ -1019,7 +1026,8 @@ def _run_message(
     if body.switch_only and switch_continues:
         if pending_id is not None:
             body = _resume_attachment_message(
-                db, session_id, user_id, state.auth_version, run_id, pending_id, body,
+                db, session_id, user_id, state.auth_version, run_id, pending_id,
+                body.model_copy(update={"mode": requested_mode}),
             )
             user_message_id, reuse_attachments = pending_id, True
             use_selected_mode_if_blank = True
@@ -1030,12 +1038,11 @@ def _run_message(
         state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
         switch_prefix = f"已切换到「{mode_label(state.mode)}」模式，接着处理你刚才的需求。\n\n"
     elif body.switch_only:
-        state.slots = {}
         result = base_result(
             reply=(f"已切换到「{mode_label(state.mode)}」模式。"
                    + (f"{interrupted_stage}；请重新发送需求文字和图片。"
                       if interrupted_stage else "请继续。")),
-            done=True, mode_changed=True,
+            done=True, mode_changed=mode_changed,
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result)
@@ -1047,7 +1054,7 @@ def _run_message(
     _write_progress(session_id, run_id, 1, "正在准备")
     shortage_choice = (
         chat_flow.original_shortage_choice(state.slots, body.message)
-        if state.mode == "generate" else None
+        if product_mode(state.mode) == "generate" else None
     )
     prior_shortage = None
     if shortage_choice:
@@ -1057,17 +1064,34 @@ def _run_message(
             if prior and prior.session_id == session_id and prior.original_shortage_json:
                 prior_shortage = json.loads(prior.original_shortage_json)
         db.rollback()
+    history_query = db.query(ChatMessage).filter(ChatMessage.session_id == session_id)
+    if user_message_id is not None:
+        if retry_input is not None:
+            original = db.get(ChatMessage, user_message_id)
+            assert original is not None and original.session_id == session_id
+            history_query = history_query.filter(ChatMessage.created_at < original.created_at)
+        else:
+            history_query = history_query.filter(ChatMessage.id != user_message_id)
+    history = build_short_term_history([
+        {"role": m.role, "text": m.content}
+        for m in history_query.order_by(
+            ChatMessage.created_at.desc(), case((ChatMessage.role == "user", 0), else_=1).desc(),
+            ChatMessage.id.desc(),
+        ).limit(12).all()[::-1]
+    ])
+    db.rollback()
     detected = (
         run_checked(
             check_canceled, detect_intent, body.message, state.mode,
-            api_key=api_key, cancel_check=check_canceled,
+            api_key=api_key, cancel_check=check_canceled, history=history, doc_name=doc_name,
         )
-        if not shortage_choice and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
+        if not shortage_choice and not (switch_continues and pending_target)
+        and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
     )
-    if (not guard_skip and detected["intent"] != state.mode
-            and detected["intent"] in MODES and detected["confidence"] == "high"):
-        suggested = detected["intent"]
+    suggested = product_mode(detected["intent"])
+    cross_mode = suggested in MODES and suggested != product_mode(state.mode)
+    if not guard_skip and cross_mode and detected["confidence"] == "high":
         if user_message_id is not None:
             state.pending_user_message_id = user_message_id
         else:
@@ -1080,33 +1104,17 @@ def _run_message(
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, user_message_id=user_message_id)
-    if (not guard_skip and detected["intent"] != state.mode
-            and detected["intent"] in MODES and detected.get("need_confirm")):
+    if not guard_skip and cross_mode and detected.get("need_confirm"):
         result = base_result(
-            reply=(f"你的需求不太确定，可能属于「{mode_label(detected['intent'])}」"
+            reply=(f"你的需求不太确定，可能属于「{mode_label(suggested)}」"
                    f"（{detected.get('reason', '')}）。如果是，请点上方分段控制器切换到"
-                   f"「{mode_label(detected['intent'])}」；否则请补充说明，"
+                   f"「{mode_label(suggested)}」；否则请补充说明，"
                    f"我会继续按「{mode_label(state.mode)}」模式处理。"),
-            kind="mode_confirm", suggested_template=detected["intent"],
+            kind="mode_confirm", suggested_template=suggested,
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, user_message_id=user_message_id)
 
-    history_query = db.query(ChatMessage).filter(ChatMessage.session_id == session_id)
-    if user_message_id is not None:
-        if retry_input is not None:
-            original = db.get(ChatMessage, user_message_id)
-            assert original is not None and original.session_id == session_id
-            history_query = history_query.filter(ChatMessage.created_at < original.created_at)
-        else:
-            history_query = history_query.filter(ChatMessage.id != user_message_id)
-    history = build_short_term_history([
-        {"role": m.role, "text": m.content}
-        for m in history_query.order_by(
-            ChatMessage.created_at.desc(), ChatMessage.id.desc(),
-        ).limit(12).all()[::-1]
-    ])
-    db.rollback()
     hyde_text = None
     include_history = retry_input.include_history if retry_input else not reuse_attachments
     attachment_context = AttachmentContext()
@@ -1123,7 +1131,7 @@ def _run_message(
             and detected.get("confidence") in ("low", "mid")
         )
     ):
-        reply = run_checked(
+        reply = detected.get("reply") or run_checked(
             check_canceled, answer_casually, state.mode, doc_name, history, body.message,
             api_key, cancel_check=check_canceled,
         )
