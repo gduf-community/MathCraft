@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, ParamSpec, TypeVar
 from uuid import uuid4
 
 import httpx
-from openai import DefaultHttpxClient
+from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import Difficulty
@@ -485,4 +485,29 @@ class MetadataClient(DefaultHttpxClient):
                     response.stream = _ResponseStream(response.stream, span, response.status_code)
             except Exception:
                 _end(span, "TRACING_ERROR")
+        return response
+
+
+class AgentMetadataClient(DefaultAsyncHttpxClient):
+    """Record timings of the agent runner's non-streaming chat completions."""
+
+    def __init__(self, model: str) -> None:
+        super().__init__()
+        self.model = model
+
+    async def send(
+        self, request: httpx.Request, *, stream: bool = False,
+        auth: "AuthTypes | UseClientDefault | None" = httpx.USE_CLIENT_DEFAULT,
+        follow_redirects: "bool | UseClientDefault" = httpx.USE_CLIENT_DEFAULT,
+    ) -> httpx.Response:
+        span = _model_span(self.model) if request.url.path.endswith("/chat/completions") else None
+        try:
+            response = await super().send(request, stream=stream, auth=auth,
+                                          follow_redirects=follow_redirects)
+        except BaseException as exc:
+            _end(span, "TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "REQUEST_ERROR")
+            raise
+        if span:
+            span.fields["http_status"] = response.status_code
+            _end(span, "HTTP_ERROR" if response.is_error else None)
         return response

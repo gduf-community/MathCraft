@@ -19,7 +19,7 @@ def test_real_sdk_replays_captured_qa_and_generation(tmp_path, monkeypatch):
     monkeypatch.setattr(qa, "retrieve_for_generation", lambda *args, **kwargs: [
         {"chunk_id": "public-derivative", "text": "The derivative of x squared is 2x."},
     ])
-    monkeypatch.setattr(qa, "chat_json", lambda *args, **kwargs: {
+    monkeypatch.setattr(qa, "answer_with_sdk", lambda *args, **kwargs: {
         "related": True, "answer": "The derivative is 2x.",
     })
     question = "What is the derivative of x squared?"

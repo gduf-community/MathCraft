@@ -6,11 +6,13 @@ Router 统一兜底 ChatCanceled、NeedConfirmError 与 LLMError。
 技能内部延迟导入服务函数，测试可按模块属性替换实现。
 """
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 from sqlalchemy.orm import Session
 
 from app.models import ChatSession, User
+from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import GenerateParams
 from app.services.generation_cancellation import GenerationCanceled, run_checked
@@ -42,6 +44,8 @@ class ChatContext:
     attachment_context: str | AttachmentContext = ""
     source_mode: str | None = None
     resuming_originals: bool = False
+    extracted_slots: dict | None = None
+    qa_source: RetrievalSource = "simplified"
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -61,6 +65,7 @@ def run_generate(ctx: ChatContext) -> dict:
         images=ctx.images,
         progress_cb=ctx.progress_cb,
         cancel_check=ctx.cancel_check,
+        extracted_slots=ctx.extracted_slots,
         on_generate=ctx.on_generate,
         on_generation_failure=ctx.on_generation_failure,
         attachment_context=ctx.attachment_context,
@@ -70,7 +75,7 @@ def run_generate(ctx: ChatContext) -> dict:
 
 
 def run_creative(ctx: ChatContext) -> dict:
-    """创新命题：固定单题，审核与快速出题共用。"""
+    """历史创新会话续聊，审核与快速出题共用。"""
     from app.services.rag.chat_flow import handle_creative
 
     return handle_creative(
@@ -86,9 +91,12 @@ def run_creative(ctx: ChatContext) -> dict:
         images=ctx.images,
         progress_cb=ctx.progress_cb,
         cancel_check=ctx.cancel_check,
+        extracted_slots=ctx.extracted_slots,
         on_generate=ctx.on_generate,
         on_generation_failure=ctx.on_generation_failure,
         attachment_context=ctx.attachment_context,
+        source_mode=ctx.source_mode,
+        resuming_originals=ctx.resuming_originals,
     )
 
 
@@ -96,6 +104,7 @@ def run_qa(ctx: ChatContext) -> dict:
     """知识答疑：检索当前文档作答，取消穿透所有降级分支交给运行控制器。"""
     from app.services.rag.llm import LLMError, friendly_error
     from app.services.rag.qa import answer_question
+    from app.services.rag.sdk_tools import material_tools
 
     attachment_context = (
         ctx.attachment_context.text if isinstance(ctx.attachment_context, AttachmentContext)
@@ -112,7 +121,8 @@ def run_qa(ctx: ChatContext) -> dict:
             ctx.session.bank_id, ctx.session.document_id, ctx.message,
             ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
             mode="qa", doc_name=ctx.doc_name, cancel_check=check,
-            images=ctx.images, attachment_context=attachment_context,
+            images=ctx.images, attachment_context=attachment_context, material_source=ctx.qa_source,
+            make_tools=partial(material_tools, ctx),
         )
     except ChatCanceled:
         raise
@@ -128,11 +138,24 @@ def run_qa(ctx: ChatContext) -> dict:
     return {"reply": reply, "done": True}
 
 
-def run_data(ctx: ChatContext) -> dict:
-    """数据管理：自然语言转结构化查询；写操作返回确认预览。"""
-    from app.services.rag.data_agent import run_data_request
+def run_mode(ctx: ChatContext, mode: str) -> dict:
+    """Run mode-scoped SDK tools, then execute the operation under the HTTP transaction owner."""
+    from dataclasses import replace
 
-    return run_data_request(ctx.db, ctx.user, ctx.message, ctx.api_key, session_id=ctx.session.id)
+    from app.services.rag.data_agent import execute_data_plan
+    from app.services.rag.sdk_tools import plan_turn
+
+    if ctx.resuming_originals:
+        return run_generate(ctx)
+    if mode == "qa":
+        return run_qa(ctx)
+    plan = plan_turn(ctx, mode)
+    if mode == "data":
+        if "clarification" in plan:
+            return {"reply": plan["clarification"], "questions": [], "done": False}
+        return execute_data_plan(ctx.db, ctx.user, plan, session_id=ctx.session.id)
+    execute = run_creative if mode == "creative" else run_generate
+    return execute(replace(ctx, extracted_slots=plan))
 
 
 @dataclass(frozen=True)
@@ -143,13 +166,7 @@ class ChatSkill:
 
 
 SKILLS: dict[str, ChatSkill] = {
-    skill.mode: skill
-    for skill in (
-        ChatSkill("generate", mode_label("generate"), run_generate),
-        ChatSkill("creative", mode_label("creative"), run_creative),
-        ChatSkill("qa", mode_label("qa"), run_qa),
-        ChatSkill("data", mode_label("data"), run_data),
-    )
+    mode: ChatSkill(mode, mode_label(mode), partial(run_mode, mode=mode)) for mode in MODES
 }
 
 

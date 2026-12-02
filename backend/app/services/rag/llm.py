@@ -30,7 +30,7 @@ class LLMError(RuntimeError):
     """模型调用失败；只有白名单中的固定提示可直接公开。"""
 
 
-_MISSING_KEY = "DeepSeek API Key 未配置：请到个人中心 → API 配置中填写"
+MISSING_KEY = "DeepSeek API Key 未配置：请到个人中心 → API 配置中填写"
 _INVALID_JSON = "模型返回的 JSON 无法解析，请重试"
 _GENERIC_ERROR = "模型调用失败，请稍后重试"
 _BALANCE_ERROR = "DeepSeek 账户余额不足，请到个人中心 → API 配置更换密钥或充值后重试"
@@ -39,7 +39,7 @@ _RATE_ERROR = "模型接口请求过于频繁，请等一两分钟再试"
 _TIMEOUT_ERROR = "模型响应超时，请稍后重试"
 _STATUS_ERRORS = {401: _AUTH_ERROR, 402: _BALANCE_ERROR, 429: _RATE_ERROR}
 _SAFE_ERRORS = frozenset({
-    _MISSING_KEY, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
+    MISSING_KEY, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
     _AUTH_ERROR, _RATE_ERROR, _TIMEOUT_ERROR,
 })
 
@@ -219,7 +219,7 @@ def get_client(
         runtime = runtime.credentials
     api_key, base_url, model = runtime if runtime is not None else resolve_runtime(api_key)
     if not api_key:
-        raise LLMError(_MISSING_KEY)
+        raise LLMError(MISSING_KEY)
     cache_key = (api_key, base_url, model)
     cli = _clients.get(cache_key)
     if cli is None:
@@ -326,7 +326,7 @@ def _create(
     return client.chat.completions.create(**kwargs)
 
 
-def _platform_retry(runtime: LlmRuntime, exc: Exception) -> LlmRuntime | None:
+def platform_retry(runtime: LlmRuntime, exc: Exception) -> LlmRuntime | None:
     """个人凭据的 401/403 只允许回退到不同的平台凭据一次。"""
     if (runtime.source != "personal" or not isinstance(exc, APIStatusError)
             or exc.status_code not in (401, 403)):
@@ -349,7 +349,7 @@ def _request(
         raise
     except Exception as exc:  # noqa: BLE001
         check_cancellation(cancel_check)
-        fallback = _platform_retry(runtime, exc)
+        fallback = platform_retry(runtime, exc)
         if fallback is None:
             raise
         check_cancellation(cancel_check)

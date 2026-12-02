@@ -64,7 +64,7 @@ def test_mixed_attachments_reach_same_model_and_download_unchanged(
         return {"answer": "附件问答已完成", "related": True}
 
     monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
     with pymupdf.open() as pdf:
         pdf.new_page().insert_text((60, 60), "Quadratic formula")
         pdf_data = pdf.tobytes()
@@ -88,7 +88,7 @@ def test_mixed_attachments_reach_same_model_and_download_unchanged(
     for text in ("请解答资料中的数学问题", "Quadratic formula", "Factorization",
                  "Difference of squares", "# Training notes"):
         assert text in content["text"]
-    assert image_part["image_url"]["url"].startswith("data:image/png;base64,")
+    assert image_part["image_url"].startswith("data:image/png;base64,")
     recorded = reply["user_message"]
     assert [item["filename"] for item in recorded["attachments"]] == [file[1][0] for file in files]
     assert _send(client, teacher, base, request_id, files).json() == reply
@@ -150,7 +150,7 @@ def test_model_error_retries_the_stored_user_message(
             raise LLMError("model unavailable")
         return {"answer": "已按附件内容回答", "related": True}
 
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
     monkeypatch.setattr(llm, "chat_json", lambda *a, **kw: {})
     base, failed, retry = _session_url(resources), str(uuid4()), str(uuid4())
     earlier = _send(client, teacher, base, str(uuid4()), [
@@ -248,7 +248,7 @@ def test_mode_switch_reuses_original_attachments_after_reopening_history(
             raise LLMError("continuation temporarily unavailable")
         return {"answer": "读取原始附件后完成答疑", "related": True}
 
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
     base, request_id, switch_id = _session_url(resources), str(uuid4()), str(uuid4())
     first = _send(client, teacher, base, request_id, [_markup()], mode="generate")
     assert first.status_code == 200, first.text

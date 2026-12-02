@@ -181,7 +181,7 @@ def _ctx(canceled):
         session=SimpleNamespace(bank_id="fake-bank", document_id="fake-doc"),
         message="解释定义", history=[], api_key="fake-personal-key", doc_name="fake.pdf",
         progress_cb=lambda *_: None, cancel_check=canceled.is_set,
-        images=None, attachment_context="",
+        images=None, attachment_context="", qa_source="simplified",
     )
 
 
@@ -189,7 +189,9 @@ def test_qa_skill_cancel_after_invalid_json_stops_sdk_retry(runtime_sdk, monkeyp
     canceled = Event()
     calls = []
     monkeypatch.setattr(llm, "get_platform_llm", lambda: None)
-    monkeypatch.setattr(qa, "chat_json", REAL_JSON)
+    monkeypatch.setattr(qa, "answer_with_sdk", lambda msgs, **kw: REAL_JSON(
+        msgs, api_key=kw["api_key"], cancel_check=kw["cancel_check"],
+    ))
     monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **k: [{"text": "fixture"}])
 
     def respond(request):
@@ -225,7 +227,7 @@ def test_qa_skill_cancellation_never_becomes_fallback_reply(monkeypatch, stage):
         raise GenerationCanceled("fixture direct cancel")
 
     monkeypatch.setattr(qa, "retrieve_for_generation", retrieve)
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
     with pytest.raises(ChatCanceled):
         skills.run_qa(_ctx(canceled))
     assert calls == ([] if stage == "before-retrieval" else (

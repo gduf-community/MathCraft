@@ -24,8 +24,12 @@ backend/
 │       ├── ops_runs.py  # 台账受理、观察与批次同事务完成写入
 │       ├── generation_lifecycle.py # 出题受理、异常收尾及在途运行封口
 │       ├── generation_cancellation.py # 生成与审核的协作取消边界
-│       └── rag/         # 检索与四模式对话
-│           ├── skills.py # 四模式技能注册、执行上下文与延迟导入
+│       └── rag/         # 教材检索与对话
+│           ├── skills.py # 模式分发与领域执行上下文
+│           ├── sdk_runtime.py # Agents SDK 运行器和模型快照
+│           ├── sdk_tools.py   # 教材、附件、出题条件工具
+│           ├── sdk_data_tools.py # 受限数据查询与写预览工具
+│           ├── data_approvals.py # SQL 确认快照、期限与回执
 │           └── question_gen.py # 模型流式接收、滚动解析与题目校验
 ├── alembic/             # 数据库迁移
 │   └── versions/n9a0b1c23456_add_ops_runs.py # 最小运行台账增量迁移
@@ -37,16 +41,6 @@ backend/
 ```
 
 ## 启动与配置
-
-参数化异步出题接口保留按任务取消与执行退出检查。当前对话前端使用历史会话侧栏，预览清空只删除题目并保留对话；生成期间禁止清空。
-部署前执行既有 Alembic 升级入口，包含 `o0b1c2d34567` 的请求身份与执行退出字段。
-接口及异常边界见[快速出题取消与清空](../docs/implementation/快速出题取消与清空.md)。
-
-管理员运行查询提供 `/api/admin/ops/overview`、`/api/admin/ops/runs` 和
-`/api/admin/ops/runs/{run_id}`，使用 V2 最小摘要、UTC 受理时间筛选和 limit/offset 分页。
-查询读取正式台账模型，两类出题入口已写入运行记录；部署前须升级既有 Alembic 迁移，
-不自动创建生产表。表缺失、契约不兼容或读取失败返回 `503 OPS_DATA_UNAVAILABLE`。
-前端已适配 V2，隔离页面联调已完成；部署验收仍待进行。字段和状态见[查询 V2 实现与交接](../docs/design/运维查询V2接口与查询设计.md)。
 
 需要 Python 3.11 及以上、uv、Redis 7 及以上。以下使用 PowerShell；完整前后端启动说明见 [根 README](../README.md#启动方法)。
 
@@ -76,7 +70,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 
 `uv sync` 同时安装 `json-repair`（生成及审核 JSON 修复）、`python-docx`、`latex2mathml`、`mathml2omml`（Word 与公式转换）。它们是当前后端运行依赖，升级后需重新同步；仓库根测试环境使用根目录自己的 `pyproject.toml` 和 `uv.lock`。Word 导出无需模型服务或 Microsoft Word。
 
-OpenAI SDK 使用 `openai<3`：当前追踪客户端基于 `httpx`，不兼容 SDK 3.x 的 `httpx2`。更新后在 `backend/` 执行 `uv sync` 并按第 4 步重启后端；根目录与后端虚拟环境分别管理。兼容性原因与验证记录见[模型配置说明](../docs/design/模型配置来源与普通知识库流程.md#deepseek-sdk-兼容性诊断与修复范围2026-11-14)。
+`uv sync` 安装 `openai-agents` 和兼容 `httpx` 的 `openai<3` 客户端。`sdk_runtime.py` 使用 `OpenAIChatCompletionsModel`，沿用 `model_settings.py` 解析的凭据、服务地址和模型。个人凭据返回 401 或 403 且有不同的平台凭据时，可用完整的平台配置重试一次。[模型配置说明](../docs/design/模型配置来源与普通知识库流程.md)
 
 认证初始化脚本在缺少 `.env` 时从 [.env.example](.env.example) 创建，补齐 `AUTH_JWT_SECRET` 和 `AUTH_CODE_SECRET`，保留已有合法值且不打印。占位模型配置只在文件缺失时复制；账号密码登录无需真实模型凭据。
 
@@ -143,6 +137,8 @@ uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judg
 
 ## 最小运行台账基础
 
+管理员可通过 `/api/admin/ops/overview`、`/api/admin/ops/runs` 和 `/api/admin/ops/runs/{run_id}` 查询概览、列表及详情。V2 查询支持 UTC 受理时间筛选和分页，台账不可读或结构不兼容时返回 `503 OPS_DATA_UNAVAILABLE`。[V2 接口设计](../docs/design/运维查询V2接口与查询设计.md)
+
 运维台账迁移 `n9a0b1c23456` 接在主线汇合节点 `m8f9a0b12345` 后，按现有备份与副本验证流程升级后创建空表，不回填旧批次。非空台账拒绝降级，以免静默丢失历史。
 
 `RunLedger.accept` 默认使用自己的短事务，也可参加调用方事务，让持久任务与台账同时受理；`start/fail/cancel/unknown` 使用短事务，`complete_in_transaction` 只参加调用方已有事务。`persist_batch` 在提交前 flush 业务行并写入完成记录，批次与完成事实一起提交。只有实际出题受理才创建记录，澄清或答疑不会创建。单 worker 下重叠会话消息返回 `CHAT_BUSY/409`；检查点确认取消才记录 canceled。
@@ -151,7 +147,11 @@ uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judg
 
 ## 对话、生成与 Word 导出
 
-`POST /api/chat/sessions/{session_id}/messages` 经 `rag/skills.py` 将显式模式分发给快速出题、创新命题、知识答疑或数据管理；路由继续负责会话与资源权限、进度及结果持久化。模型生成通过 `rag/llm.py` 的 `chat_stream` 接收增量文本，`question_gen.py` 逐个提取完整题目并用 `Question` 校验，随后进入既有审核链路。浏览器仍通过普通 HTTP 响应与进度轮询获取结果，不提供题目 token 流接口。
+`POST /api/chat/sessions/{session_id}/messages` 接收三种产品模式 `generate`、`qa`、`data` 和历史创新会话的 `creative`。普通闲聊可在当前会话直接回答。SDK 按模式向模型提供教材与附件读取、出题条件、答疑或数据工具。`chat.py` 绑定当前用户、会话、题库和文档，领域服务检查权限、来源版本、难度配额和查重结果，再提交题目与批次。
+
+聊天可以从自然语言提取出题意图。同步 `POST /api/generate` 和异步 `POST /api/generate/start` 新请求须显式传 `source_mode`。原文支持取原题和参考母题，简化稿可辅助定位知识点。原题不足时等待用户选择交付可用数量或用变式补缺。异步请求可按 `request_id` 找回 `task_id`，再按任务查询进度或取消。聊天按会话与 `request_id` 查询本轮结果。浏览器通过 HTTP 回执和轮询恢复已提交的批次。
+
+数据工具可查询授权实体或提供写操作预览。`chat_approvals` 将冻结的目标、账号、会话和五分钟有效期保存在 SQL 中。确认时，业务写入、首次决定和会话回执在同一事务提交。重试读取已提交回执，升级前的有效 Redis 凭证可在原期限内续接。[对话与任务设计](../docs/design/对话四模式与主线整合.md)
 
 `POST /api/export/docx` 要求登录，接收题目内容、标题、题型顺序及答案／解析开关，返回 DOCX 文件；只转换本次提交内容，不查询题库、保存试卷或调用模型。正文按题型分组、全卷连续编号，公式转 OMML，转换失败保留公式文本。字段限制、异常和验收标准见 [Word 导出说明](../docs/design/题目Word导出与公式呈现.md)，完整接口入口见 [API 文档](../docs/api.md)。
 
@@ -220,7 +220,7 @@ uv run ruff check app tests
 
 - [根 README](../README.md)、[前端说明](../frontend/README.md)：项目介绍与前后端启动。
 - [API 文档](../docs/api.md)、[OpenAPI 契约](../openapi.json)：完整接口。
-- [四模式对话与主线整合](../docs/design/对话四模式与主线整合.md)：消息模式、图片校验、数据操作确认及会话权限边界。
+- [智能体对话与任务设计](../docs/design/对话四模式与主线整合.md)：消息模式、图片校验、数据操作确认及会话权限边界。
 - [出题审核](../docs/design/出题审核中间件设计.md)、[Word 导出与公式呈现](../docs/design/题目Word导出与公式呈现.md)：流式解析、JSON 修复、DOCX 契约与公式降级。
 - [账号与权限](../docs/implementation/账号系统整合与审查修复.md)、[知识库说明](../docs/design/知识库模块说明.md)、[模型配置](../docs/design/模型配置来源与普通知识库流程.md)：功能与配置边界。
 - 后台方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)和[查询 V2](../docs/design/运维查询V2接口与查询设计.md)。台账、两类入口、管理员查询与 V2 前端已接通并完成隔离联调，部署待验收。

@@ -33,7 +33,7 @@ def test_qa_scores_only_context_that_reached_the_model(client, monkeypatch):
     monkeypatch.setattr(retrieval.settings, "rerank_top_k", 8)
     monkeypatch.setattr(retrieval.rerank, "rerank", Mock(side_effect=retrieval.rerank.RerankError))
     model = Mock(return_value={"related": True, "answer": "差商的极限。"})
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
 
     with capture_case(approved_data="public") as capture:
         answer = qa.answer_question("bank", "doc", "什么是导数？", [], attachment_context="附件例题")
@@ -64,7 +64,7 @@ def test_qa_refusal_is_an_outcome_without_an_answer_score(monkeypatch):
     monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [{
         "chunk_id": "public-1", "text": "导数的定义",
     }])
-    monkeypatch.setattr(qa, "chat_json", lambda *a, **kw: {"related": False})
+    monkeypatch.setattr(qa, "answer_with_sdk", lambda *a, **kw: {"related": False})
     with capture_case(approved_data="public") as capture:
         answer = qa.answer_question("bank", "doc", "什么是拓扑？", [])
     case = capture.case("qa-2", "qa", "什么是拓扑？", expected_outcome="refused")
