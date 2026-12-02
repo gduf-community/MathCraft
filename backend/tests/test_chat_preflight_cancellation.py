@@ -9,39 +9,39 @@ from app.api import chat
 from app.db import SessionLocal
 from app.models import ChatMessage, ChatSession, GenerationBatch, OpsRun
 from app.services.generation_cancellation import GenerationCanceled
-from app.services.rag import intent, llm, memory
+from app.services.rag import intent, memory
 from test_generation_runs import post_chat
 from test_generation_runs import resources as resources
 
 
 @pytest.mark.parametrize("stage", ["intent", "smalltalk"])
 @pytest.mark.parametrize("timing", ["before", "during", "exception"])
-def test_preflight_cancellation_reaches_model_and_bypasses_fallback(monkeypatch, stage, timing):
+def test_preflight_cancellation_reaches_model_and_bypasses_fallback(
+    monkeypatch, sdk_model, stage, timing,
+):
     canceled = Event()
-    calls = []
+    get_response = sdk_model.get_response
 
     def check():
         if canceled.is_set():
             raise GenerationCanceled()
 
-    def model(*args, **kwargs):
-        calls.append("model")
-        assert kwargs["cancel_check"] is check
+    async def model(*args, **kwargs):
+        response = await get_response(*args, **kwargs)
         if timing == "exception":
             raise GenerationCanceled()
         canceled.set()
-        return {"intent": "smalltalk", "confidence": "high"} if stage == "intent" else "你好"
+        return response
 
     if timing == "before":
         canceled.set()
-    monkeypatch.setattr(intent, "chat_json", model)
-    monkeypatch.setattr(llm, "chat_text", model)
+    monkeypatch.setattr(sdk_model, "get_response", model)
     with pytest.raises(GenerationCanceled):
         if stage == "intent":
-            intent.detect_intent("你好", "generate", cancel_check=check)
+            intent.detect_intent("随便聊聊吧", "generate", cancel_check=check)
         else:
             memory.answer_casually("generate", "合成文档", [], "你好", cancel_check=check)
-    assert calls == ([] if timing == "before" else ["model"])
+    assert len(sdk_model.calls) == (0 if timing == "before" else 1)
 
 
 def test_cancel_during_intent_does_not_start_smalltalk_or_persist_turn(

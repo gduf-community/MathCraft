@@ -371,9 +371,14 @@ def test_non_generation_messages_never_create_runs(client, teacher, resources, m
         })
     else:
         monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
-            "intent": "creative", "confidence": "high",
+            "intent": "qa", "confidence": "high",
         })
-    assert post_chat(client, teacher, resources, **extra).status_code == 200
+    response = post_chat(client, teacher, resources, **extra)
+    assert response.status_code == 200, response.text
+    if kind == "mismatch":
+        result = response.json()
+        assert result["kind"] == "mode_mismatch"
+        assert result["suggested_template"] == "qa"
     assert records() == []
 
 
