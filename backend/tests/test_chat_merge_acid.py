@@ -8,15 +8,16 @@ from sqlalchemy.orm import Session
 
 from app.api import chat
 from app.db import SessionLocal
-from app.models import BankMember, ChatMessage, ChatSession, GenerationBatch, OpsRun, Paper, User
+from approval_helpers import stub_data_model
+from app.models import BankMember, ChatApproval, ChatMessage, ChatSession, GenerationBatch, OpsRun, Paper, User
 from app.models import Question as SavedQuestion
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import (
     Difficulty, GenerateParams, OptionItem, OriginalAvailability, Question, QuestionType, TypeCount,
 )
-from app.services import cache, generation, question_review
+from app.services import generation, question_review
 from app.services.question_delivery import review_with_refill
-from app.services.rag import chat_flow, data_agent, question_gen, slots
+from app.services.rag import chat_flow, question_gen, slots
 from test_generation_runs import post_chat
 from test_generation_runs import resources as resources
 
@@ -135,7 +136,7 @@ def test_smalltalk_sql_failure_rolls_back_messages_and_slot_state(
         assert db.scalar(select(func.count()).select_from(OpsRun)) == 0
 
 
-def _approval(client, teacher, resources, monkeypatch, action):
+def _approval(client, teacher, resources, monkeypatch, action, **request):
     with SessionLocal.begin() as db:
         paper = Paper(id="synthetic-approval-paper", owner_id=resources["owner"],
                       name="审批原名", closed=True)
@@ -143,25 +144,25 @@ def _approval(client, teacher, resources, monkeypatch, action):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
         "intent": "data", "confidence": "high",
     })
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **k: {
+    stub_data_model(monkeypatch, {
         "action": action, "entity": "papers", "mode": "paper", "set_name": "审批新名",
         "explanation": "合成审批影响说明",
     })
-    response = post_chat(client, teacher, resources, mode="data", message="操作我的试卷")
+    response = post_chat(client, teacher, resources, mode="data", message="操作我的试卷", **request)
     assert response.status_code == 200, response.text
     return response.json()["confirm"]["id"]
 
 
 @pytest.mark.parametrize("action", ["update", "delete"])
-def test_approval_business_and_messages_rollback_together_and_require_new_preview(
+def test_approval_business_and_messages_rollback_together_and_retry(
     client, teacher, resources, monkeypatch, action,
 ):
     confirm_id = _approval(client, teacher, resources, monkeypatch, action)
-    key = data_agent._confirm_key(confirm_id)
-    snapshot = json.loads(cache.get_redis().get(key))
-    assert snapshot["mode"] == "paper"
-    assert snapshot["thread_id"] == resources["session_id"]
-    assert snapshot["samples"] and snapshot["sealed_at"] and snapshot["explanation"]
+    with SessionLocal() as db:
+        approval = db.get(ChatApproval, confirm_id)
+        assert approval.session_id == resources["session_id"]
+        assert approval.operation["target_ids"] == ["synthetic-approval-paper"]
+        assert approval.operation["samples"] and approval.operation["explanation"]
     original_commit = Session.commit
 
     def fail_messages(db):
@@ -179,11 +180,15 @@ def test_approval_business_and_messages_rollback_together_and_require_new_previe
         paper = db.get(Paper, "synthetic-approval-paper")
         assert paper.name == "审批原名" and not paper.deleted
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 2
-    assert not cache.get_redis().exists(key)
+        approval = db.get(ChatApproval, confirm_id)
+        assert approval.status == "pending" and approval.receipt is None
+    monkeypatch.setattr(Session, "commit", original_commit)
     replay = client.post(endpoint, headers=teacher,
                          json={"confirm_id": confirm_id, "accepted": True})
-    assert replay.status_code == 400
-    assert replay.json()["detail"]["code"] == "CONFIRM_EXPIRED"
+    assert replay.status_code == 200, replay.text
+    with SessionLocal() as db:
+        assert db.get(ChatApproval, confirm_id).receipt == replay.json()["reply"]
+        assert db.scalar(select(func.count()).select_from(ChatMessage)) == 4
 
 
 def test_chat_with_scope_uses_original_query_and_shares_review_run_identity(

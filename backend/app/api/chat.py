@@ -3,13 +3,14 @@ import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ValidationError
 from redis.exceptions import RedisError
-from sqlalchemy import case, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Query, Session, aliased
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -51,7 +52,8 @@ from app.services.run_events import (
 from app.services.rag import chat_flow, question_gen, question_revision
 from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled, build_result_reply
-from app.services.rag.data_agent import execute_confirmed, operation_is_pending
+from app.services.rag import data_approvals
+from app.services.rag.data_agent import execute_confirmed
 from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually, build_short_term_history
@@ -62,6 +64,7 @@ from app.services.rag.skills import ChatContext, get_skill
 from app.services.rag.slots import normalize_difficulty_slots
 
 logger = logging.getLogger(__name__)
+LEGACY_APPROVAL_SCAN_LIMIT = 32
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
 
@@ -439,6 +442,10 @@ def _request_response(
     )
     if result is not None:
         if chat_question_revision.read_state(db, s, user, history=True) is None:
+        if result.confirm and not data_approvals.operation_is_pending(
+            db, result.confirm.id, s.id, user.id,
+        ):
+            result.confirm = None
             resolve_bank_access(db, user, s.bank_id)
         result.slot_state = normalize_difficulty_slots(result.slot_state)
         if request.batch_id is not None:
@@ -549,13 +556,23 @@ def _retryable_requests(db: Session, session_id: str) -> list[ChatRetryableReque
 
 
 def _pending_confirmation(db: Session, session: ChatSession) -> ChatOperationPreview | None:
-    latest = db.scalar(select(ChatRequest.result_json).where(
+    pending = data_approvals.latest_pending(db, session.id, session.user_id)
+    if pending:
+        return pending
+    cutoff = utcnow() - timedelta(seconds=data_approvals.CONFIRM_TTL_SECONDS)
+    preview_json = func.json_extract(ChatRequest.result_json, "$.confirm")
+    candidates = select(preview_json).where(
         ChatRequest.session_id == session.id, ChatRequest.status == "done",
-        ChatRequest.result_json.is_not(None),
-    ).order_by(ChatRequest.execution_finished_at.desc()).limit(1))
-    confirm = ChatMessageResponse.model_validate_json(latest).confirm if latest else None
-    if confirm is not None and operation_is_pending(confirm.id, session.id, session.user_id):
-        return confirm
+        ChatRequest.execution_finished_at > cutoff,
+        preview_json.is_not(None),
+    ).order_by(ChatRequest.execution_finished_at.desc(), ChatRequest.request_id.desc())
+    for raw in db.scalars(candidates.limit(LEGACY_APPROVAL_SCAN_LIMIT)):
+        try:
+            confirm = ChatOperationPreview.model_validate_json(raw)
+        except ValidationError:
+            continue
+        if data_approvals.operation_is_pending(db, confirm.id, session.id, session.user_id):
+            return confirm
     return None
 
 
@@ -1320,6 +1337,10 @@ def _commit_turn(
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
     s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
     if s.bank_id != bank_id or s.document_id != document_id:
+    if result.get("confirm"):
+        result["confirm"] = data_approvals.publish_preview(
+            db, result["confirm"]["id"], session_id, user_id,
+        ).model_dump()
         raise ChatCanceled
     preview = None
     if body.revision_version is not None:
@@ -1494,29 +1515,19 @@ def confirm_operation(
     """数据管理高危操作确认：接受执行，拒绝取消。"""
     user_id, auth_version = user.id, user.auth_version
     _get_session(session_id, user, db)
-    with conversation_turn(session_id):
+    db.rollback()
+    try:
+        auth.assert_version(db, user_id, auth_version)
+        s = _get_session(session_id, user, db)
+        resolve_bank_access(db, user, s.bank_id)
+        receipt = data_approvals.committed_receipt(db, body.confirm_id, s.id, user_id)
+        if receipt is not None:
+            return {"reply": receipt, "done": True}
+        rag_settings.assert_mutations_allowed(db)
+        reply = execute_confirmed(db, user, body.confirm_id, body.accepted, session_id=s.id)
+    except BaseException:
         db.rollback()
-        try:
-            auth.assert_version(db, user_id, auth_version)
-            rag_settings.assert_mutations_allowed(db)
-            db.execute(update(ChatSession).where(
-                ChatSession.id == session_id, ChatSession.user_id == user_id,
-            ).values(last_message_at=ChatSession.last_message_at))
-            s = _get_session(session_id, user, db)
-            resolve_bank_access(db, user, s.bank_id)
-            if s.run_status == "running":
-                raise AppError("CHAT_BUSY", "本对话已有进行中的请求，请稍后再确认", 409)
-            reply = execute_confirmed(
-                db, user, body.confirm_id, body.accepted, session_id=s.id, commit=False,
-            )
-            db.add(ChatMessage(id=new_id("msg"), session_id=s.id, role="user",
-                               content="接受操作" if body.accepted else "拒绝操作"))
-            db.add(ChatMessage(id=new_id("msg"), session_id=s.id, role="assistant", content=reply))
-            s.last_message_at = utcnow()
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
+        raise
     return {"reply": reply, "done": True}
 
 

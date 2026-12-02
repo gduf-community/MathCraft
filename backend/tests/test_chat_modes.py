@@ -9,7 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from app.api import chat
-from app.models import BankMember, Document, Paper, User
+from approval_helpers import stub_data_model
+from app.models import BankMember, ChatApproval, Document, Paper, User
 from app.models.chat import ChatSession
 from app.models.base import new_id
 from app.schemas.api import ChatMessageBody
@@ -216,7 +217,7 @@ def _data_preview(client, headers, session_id, monkeypatch):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": "data", "confidence": "high",
     })
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: {
+    stub_data_model(monkeypatch, {
         "entity": "papers", "action": "delete",
     })
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=headers,
@@ -276,4 +277,4 @@ def test_revoked_bank_membership_blocks_messages_and_confirmations(
                          json={"confirm_id": confirm_id, "accepted": True})
     assert denied.status_code == 404
     assert db.get(Paper, paper_id) is not None
-    assert cache.get_redis().exists(data_agent._confirm_key(confirm_id))
+    assert db.get(ChatApproval, confirm_id).status == "pending"

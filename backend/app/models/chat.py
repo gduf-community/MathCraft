@@ -112,6 +112,9 @@ class ChatRequest(Base):
     """持久化客户端轮次的取消、发布与执行退出事实。"""
 
     __tablename__ = "chat_requests"
+    __table_args__ = (
+        Index("ix_chat_requests_session_finished", "session_id", "execution_finished_at", "request_id"),
+    )
 
     session_id: Mapped[str] = mapped_column(
         String(40), ForeignKey("chat_sessions.id", ondelete="CASCADE"), primary_key=True,
@@ -126,3 +129,26 @@ class ChatRequest(Base):
     input_json: Mapped[str | None] = mapped_column(Text)
     error_json: Mapped[str | None] = mapped_column(Text)
     retry_of: Mapped[str | None] = mapped_column(String(36))
+
+
+class ChatApproval(Base):
+    """冻结数据操作预览，并保存首次提交的审批决定与回执。"""
+
+    __tablename__ = "chat_approvals"
+    __table_args__ = (
+        CheckConstraint(
+            "(status = 'pending' AND receipt IS NULL) OR "
+            "(status IN ('accepted', 'rejected') AND receipt IS NOT NULL)",
+            name="ck_chat_approval_receipt",
+        ),
+    )
+
+    id: Mapped[StrPK]
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True,
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    operation: Mapped[dict] = mapped_column(JSON)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(8), default="pending", server_default="pending")
+    receipt: Mapped[str | None] = mapped_column(Text)

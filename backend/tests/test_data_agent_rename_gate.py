@@ -2,9 +2,10 @@
 import pytest
 from sqlalchemy.orm import Session
 
+from approval_helpers import SESSION_ID, published_preview
 from app.db import SessionLocal
 from app.errors import AppError
-from app.models import Paper, User
+from app.models import ChatApproval, Paper, User
 from app.services import papers
 from app.services.rag import data_agent
 
@@ -26,7 +27,7 @@ def _preview(db: Session, owner: User, monkeypatch: pytest.MonkeyPatch, **overri
     dsl = {"entity": "papers", "action": "update", "set_name": "新名称",
            "order_by": "-name", **overrides}
     monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    return data_agent.run_data_request(db, owner, "修改试卷名称", None)["confirm"]["id"]
+    return published_preview(db, owner, "修改试卷名称", None)["confirm"]["id"]
 
 
 def _assert_names(expected: dict[str, str]) -> None:
@@ -48,19 +49,19 @@ def test_rename_preview_then_whole_delete_rejects_entire_batch(
     assert not rows[-1].deleted
 
     with pytest.raises(AppError) as error:
-        data_agent.execute_confirmed(db, owner, confirm_id, True)
+        data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
 
     assert error.value.code == "PAPER_NOT_FOUND"
     assert error.value.status_code == 404
-    assert not isolated_redis.exists(data_agent._confirm_key(confirm_id))
+    assert db.get(ChatApproval, confirm_id).status == "pending"
     # 后续提交也不能带出失败批次的改名。
     db.commit()
     _assert_names(expected)
     with SessionLocal() as reader:
         assert reader.get(Paper, deleted_id).deleted
     with pytest.raises(AppError) as replay:
-        data_agent.execute_confirmed(db, owner, confirm_id, True)
-    assert replay.value.code == "CONFIRM_EXPIRED"
+        data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
+    assert replay.value.code == "PAPER_NOT_FOUND"
 
 
 def test_rename_locks_in_id_order_and_only_updates_preview_targets(owner, db, monkeypatch):
@@ -82,7 +83,7 @@ def test_rename_locks_in_id_order_and_only_updates_preview_targets(owner, db, mo
         return lock_paper(session, paper_id)
 
     monkeypatch.setattr(data_agent, "lock_paper", record_lock)
-    reply = data_agent.execute_confirmed(db, owner, confirm_id, True)
+    reply = data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
 
     assert locked_ids == [rows[1].id, rows[2].id]
     assert reply == "已把 2 份试卷改名为「新名称」。"
@@ -107,16 +108,17 @@ def test_rename_rechecks_owner_before_and_after_lock(owner, db, monkeypatch, at_
         from app.services.paper_state import lock_paper
 
         def transfer_before_lock(session: Session, paper_id: str) -> Paper:
-            # 在首个写锁前模拟候选查询之后归属变化，避免测试自身持锁等待。
+            # 在同一写事务内注入候选读取之后的归属变化。
             if paper_id == rows[0].id:
-                transfer()
+                session.get(Paper, target_id).owner_id = other_id
+                session.flush()
             return lock_paper(session, paper_id)
 
         monkeypatch.setattr(data_agent, "lock_paper", transfer_before_lock)
     else:
         transfer()
 
-    reply = data_agent.execute_confirmed(db, owner, confirm_id, True)
+    reply = data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
 
     assert reply == "已把 1 份试卷改名为「新名称」。"
     _assert_names({rows[0].id: "新名称", target_id: "原名 1"})
@@ -136,11 +138,11 @@ def test_rename_commit_failure_rolls_back_entire_batch(owner, db, monkeypatch, i
 
     monkeypatch.setattr(db, "commit", fail_commit)
     with pytest.raises(RuntimeError, match="模拟改名提交故障"):
-        data_agent.execute_confirmed(db, owner, confirm_id, True)
+        data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
 
     original_commit()
     _assert_names(expected)
-    assert not isolated_redis.exists(data_agent._confirm_key(confirm_id))
+    assert db.get(ChatApproval, confirm_id).status == "pending"
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -148,9 +150,7 @@ def test_rename_confirmation_remains_single_use(owner, db, monkeypatch, accepted
     row = _papers(db, owner, 1)[0]
     confirm_id = _preview(db, owner, monkeypatch)
 
-    data_agent.execute_confirmed(db, owner, confirm_id, accepted)
+    receipt = data_agent.execute_confirmed(db, owner, confirm_id, accepted, session_id=SESSION_ID)
 
     _assert_names({row.id: "新名称" if accepted else "原名 0"})
-    with pytest.raises(AppError) as error:
-        data_agent.execute_confirmed(db, owner, confirm_id, True)
-    assert error.value.code == "CONFIRM_EXPIRED"
+    assert data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID) == receipt

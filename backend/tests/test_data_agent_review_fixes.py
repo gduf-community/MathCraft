@@ -1,6 +1,7 @@
 """对话试卷删除复用业务服务，并保留历史与批量事务原子性。"""
 import pytest
 
+from approval_helpers import SESSION_ID, published_preview
 from app.db import SessionLocal
 from app.errors import AppError
 from app.models import Paper, PaperAttempt, PaperPublication, PaperQuestion, User
@@ -14,7 +15,7 @@ def _preview(db, owner, monkeypatch, mode=None):
     if mode is not None:
         dsl["mode"] = mode
     monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    return data_agent.run_data_request(db, owner, "删除我的试卷", None)
+    return published_preview(db, owner, "删除我的试卷", None)
 
 
 def test_default_chat_delete_only_hides_published_record(
@@ -32,7 +33,7 @@ def test_default_chat_delete_only_hides_published_record(
     preview = _preview(db, owner, monkeypatch)
     assert "组卷记录" in preview["reply"]
     assert "已发布" in preview["reply"]
-    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
 
     db.expire_all()
     row = db.get(Paper, paper["id"])
@@ -65,7 +66,7 @@ def test_explicit_whole_delete_obeys_existing_gates(
     assert "整卷删除" in preview["reply"]
     assert "所有" in preview["reply"] and "历史" in preview["reply"]
     with pytest.raises(AppError) as error:
-        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     assert error.value.code == expected
     db.expire_all()
     assert not db.get(Paper, row.id).deleted
@@ -83,7 +84,7 @@ def test_whole_chat_delete_retains_questions_and_attempts(
     db.commit()
     owner = db.get(User, row.owner_id)
     preview = _preview(db, owner, monkeypatch, "paper")
-    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     db.expire_all()
     assert db.get(Paper, paper["id"]).deleted
     assert db.get(PaperAttempt, started["attempt"]["id"]) is not None
@@ -102,7 +103,7 @@ def test_multi_paper_confirmation_rolls_back_earlier_deletes(
     db.commit()
     preview = _preview(db, owner, monkeypatch, mode)
     with pytest.raises(AppError) as error:
-        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     assert error.value.code == "PAPER_NOT_CLOSED"
     # 服务失败后，同一 session 的后续提交也不能提交上一份试卷的部分删除。
     db.commit()
@@ -120,12 +121,12 @@ def test_batch_delete_uses_only_preview_ids_and_preserves_rows(client, db, monke
     dsl = {"entity": "papers", "action": "delete", "mode": "paper",
            "order_by": "name", "limit": 2}
     monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    preview = data_agent.run_data_request(db, owner, "整卷删除前两份试卷", None)
+    preview = published_preview(db, owner, "整卷删除前两份试卷", None)
     late = Paper(id=new_id("paper"), name="后加入", owner_id=owner.id, closed=True)
     db.add(late)
     db.commit()
 
-    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+    data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
 
     with SessionLocal() as reader:
         assert reader.get(Paper, rows[0].id).deleted
@@ -148,7 +149,7 @@ def test_batch_commit_failure_rolls_back_all_selected_papers(client, db, monkeyp
 
     monkeypatch.setattr(db, "commit", fail_commit)
     with pytest.raises(RuntimeError, match="模拟提交故障"):
-        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     original_commit()
     with SessionLocal() as reader:
         assert all(not reader.get(Paper, row.id).deleted for row in rows)
@@ -162,5 +163,5 @@ def test_default_draft_delete_requires_close(client, db, monkeypatch):
     preview = _preview(db, owner, monkeypatch)
     assert "草稿" in preview["reply"] and "关闭" in preview["reply"]
     with pytest.raises(AppError) as error:
-        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True)
+        data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     assert error.value.code == "PAPER_NOT_CLOSED"

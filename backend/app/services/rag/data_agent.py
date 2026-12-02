@@ -1,26 +1,14 @@
-"""数据管理：自然语言 → 结构化查询 DSL → 参数化 ORM 查询。
-
-读操作直接执行；删除/修改先生成影响预览存 Redis，前端确认后才执行。
-不做裸 SQL，全部走字段白名单映射，杜绝注入面。
-
-人工审批与状态复苏三要素（审批后状态复苏机制）：
-1. Thread ID：确认快照封存发起对话的 thread_id（即 ChatSession.id），
-   审批执行时强制校验当前会话与封印值一致，跨对话复苏一律拒绝。
-2. 审批意见结果：accepted（同意/拒绝）在原子消费封印快照时确定，
-   执行结果与审批意见共同写回对话消息（chat.py），作为复苏后的可见凭证。
-3. State 强制溯源防御：执行所引用的全部结构体（target_ids、set_name、样本）
-   强制来自封印快照（sealed snapshot），严禁重新执行 DSL 抓取当下内存数据；
-   快照缺失 target_ids 的旧版确认直接判过期，要求重新预览。
-"""
-import json
+"""数据管理按账号归属和白名单查询，写操作由原会话审批冻结目标。"""
 import re
+from datetime import timedelta
 
-from redis.exceptions import RedisError
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-import app.services.cache as cache
 from app.errors import AppError
 from app.models import (
+    ChatMessage,
+    ChatSession,
     Favorite,
     FavoriteGroup,
     Paper,
@@ -33,26 +21,16 @@ from app.models import (
 from app.models.base import new_id, utcnow
 from app.schemas.question import normalize_difficulty
 from app.services import papers
+from app.services.rag import data_approvals
 from app.services.generation_cancellation import GenerationCanceled
 from app.services.paper_state import lock_paper
 from app.services.rag.llm import chat_json
 from app.services.rag.prompts import DATA_SYSTEM
 
-CONFIRM_TTL_SECONDS = 300
-_CONSUME_CONFIRM = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-    return redis.call('DEL', KEYS[1])
-end
-return 0
-"""
 ENTITY_LABELS = {"favorites": "题目收藏", "questions": "我出的题", "papers": "我的试卷",
                  "spaces": "学习空间", "attempts": "学生做题记录"}
 TYPE_LABELS = {"single": "单选", "multiple": "多选", "judge": "判断",
                "blank": "填空", "compute": "计算", "essay": "简答"}
-
-
-def _confirm_key(confirm_id: str) -> str:
-    return f"chat:confirm:{confirm_id}"
 
 
 def _stem_summary(stem: str, limit: int = 40) -> str:
@@ -258,6 +236,13 @@ def run_data_request(
 
         return {"reply": friendly_error(exc) if isinstance(exc, LLMError) else "数据查询服务暂时不可用，请稍后再试。",
                 "questions": [], "done": True}
+    return execute_data_plan(db, user, dsl, session_id=session_id)
+
+
+def execute_data_plan(
+    db: Session, user: User, dsl: dict, *, session_id: str | None = None,
+) -> dict:
+    """Execute an account-scoped query or stage a write preview in the caller transaction."""
     if not isinstance(dsl, dict):
         return {"reply": "我没理解你要查哪类数据。目前支持：题目收藏、我出的题、我的试卷、学习空间、空间内学生做题情况（教师）。",
                 "questions": [], "done": True}
@@ -335,142 +320,88 @@ def run_data_request(
         )
         explanation = f"{impact} {explanation}".strip()
 
-    confirm_id = new_id("cfm")
-    payload = {
-        "confirm_id": confirm_id,
-        "thread_id": session_id,
-        "session_id": session_id,
-        "user_id": user.id,
-        "sealed_at": utcnow().isoformat(),
-        "action": action,
-        "entity": entity,
-        "target_ids": target_ids,
-        "set_name": new_name,
-        "mode": delete_mode,
-        "samples": samples,
-        "explanation": explanation,
-    }
-
-    cache.get_redis().set(_confirm_key(confirm_id),
-                          json.dumps(payload, ensure_ascii=False), ex=CONFIRM_TTL_SECONDS)
+    operation = data_approvals.FrozenOperation.model_validate({
+        "action": action, "entity": entity, "target_ids": target_ids, "set_name": new_name,
+        "mode": delete_mode, "samples": samples, "explanation": explanation,
+    })
+    preview = data_approvals.prepare_preview(db, user.id, session_id, operation)
     verb = "删除" if action == "delete" else "改名"
     preview_text = (f"该操作将{verb} {affected} 条{ENTITY_LABELS.get(entity, entity)}记录，影响范围如下：\n"
                     + "\n".join(f"{i}. {s}" for i, s in enumerate(samples, 1))
                     + (f"\n（{explanation}）" if explanation else ""))
     return {"reply": preview_text, "questions": [], "done": False,
-            "confirm": {"id": confirm_id, "action": action, "entity": entity,
-                        "entity_label": ENTITY_LABELS.get(entity, entity), "affected": affected,
-                        "samples": samples, "explanation": explanation}}
-
-
-def operation_is_pending(confirm_id: str, session_id: str, user_id: str) -> bool:
-    """读取仍有效的原会话审批快照，保留其消费状态。"""
-    try:
-        raw = cache.get_redis().get(_confirm_key(confirm_id))
-    except RedisError:
-        return False
-    if not isinstance(raw, (str, bytes)):
-        return False
-    try:
-        payload = json.loads(raw)
-    except (ValueError, UnicodeError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    return (
-        (payload.get("thread_id") or payload.get("session_id")) == session_id
-        and payload.get("user_id") == user_id
-    )
+            "confirm": preview.model_dump()}
 
 
 def execute_confirmed(
-    db: Session, user: User, confirm_id: str, accepted: bool,
-    *, session_id: str | None = None, commit: bool = True,
+    db: Session, user: User, confirm_id: str, accepted: bool, *, session_id: str,
 ) -> str:
-    """按状态复苏三要素执行审批结果。
+    """会话行锁串行化首次决定，业务、终态与两条回执消息共用事务。"""
+    try:
+        run_status = db.scalar(update(ChatSession).where(
+            ChatSession.id == session_id, ChatSession.user_id == user.id,
+        ).values(last_message_at=ChatSession.last_message_at).returning(ChatSession.run_status))
+        if run_status is None:
+            raise AppError("CONFIRM_FORBIDDEN", "该确认不属于当前对话", 403)
+        approval = data_approvals.load_approval(db, confirm_id, session_id, user.id)
+        if approval.receipt is None:
+            data_approvals.require_valid(approval)
+            if run_status == "running":
+                raise AppError("CHAT_BUSY", "本对话已有进行中的请求，请稍后再确认", 409)
+            reply = (
+                _apply_operation(db, user, approval.operation) if accepted
+                else "已取消该操作，数据未做任何改动。"
+            )
+            approval.status = "accepted" if accepted else "rejected"
+            approval.receipt = reply
+            db.add(approval)
+            decided_at = utcnow()
+            replied_at = decided_at + timedelta(microseconds=1)
+            db.add_all([
+                ChatMessage(id=new_id("msg"), session_id=session_id, role="user",
+                            content="接受操作" if accepted else "拒绝操作", created_at=decided_at),
+                ChatMessage(id=new_id("msg"), session_id=session_id, role="assistant",
+                            content=reply, created_at=replied_at),
+            ])
+            db.execute(update(ChatSession).where(ChatSession.id == session_id).values(
+                last_message_at=replied_at,
+            ))
+        else:
+            reply = approval.receipt
+        db.commit()
+        return reply
+    except BaseException:
+        db.rollback()
+        raise
 
-    commit=False 时业务改动加入调用者事务，与审批消息一同提交。
-    快照一旦消费，失败后也必须重新预览，避免重放结果不明的审批。
 
-    复苏流程（全部只读封印快照，严禁抓取当下内存数据）：
-    1. 读取封印快照；缺失即过期，要求重新发起（不存在无快照的复苏路径）。
-    2. Thread ID 校验：快照 thread_id 必须与当前会话一致，跨对话拒绝。
-    3. 账号校验：快照 user_id 必须与当前账号一致。
-    4. State 溯源防御：target_ids 强制取自快照；快照缺失目标列表（旧版格式）
-       直接判过期，绝不重新执行 DSL 补算。
-    5. 原子消费封印快照（Lua GET+DEL），随后落实审批意见结果：
-       accepted=False 仅回复取消文案；accepted=True 才对快照 ID 列表执行写操作，
-       且执行时再次按 user_id 过滤，防止封印后数据归属发生变化。
-    """
-    r = cache.get_redis()
-    raw = r.get(_confirm_key(confirm_id))
-    if not raw:
-        raise AppError("CONFIRM_EXPIRED", "确认已过期，请重新发起该操作", status_code=400)
-    payload = json.loads(raw)
-    # 要素一：Thread ID 强校验（兼容旧快照的 session_id 字段名）
-    sealed_thread = payload.get("thread_id") or payload.get("session_id")
-    if sealed_thread != session_id:
-        raise AppError("CONFIRM_FORBIDDEN", "该确认不属于当前对话", status_code=403)
-    if payload.get("user_id") != user.id:
-        raise AppError("CONFIRM_FORBIDDEN", "该确认不属于当前账号", status_code=403)
-    # 要素三：State 强制溯源——唯一合法的目标集合来自封印快照
-    target_ids = payload.get("target_ids")
-    if not isinstance(target_ids, list) or not target_ids or not all(
-        isinstance(target_id, str) and target_id for target_id in target_ids
-    ):
-        # 旧版确认没有目标快照，必须重新预览，不能重新执行旧 DSL。
-        raise AppError("CONFIRM_EXPIRED", "确认已过期，请重新发起该操作", status_code=400)
-    if not r.eval(_CONSUME_CONFIRM, 1, _confirm_key(confirm_id), raw):
-        raise AppError("CONFIRM_EXPIRED", "确认已过期，请重新发起该操作", status_code=400)
-    # 要素二：审批意见结果在原子消费时固定，后续行为只由它决定
-    if not accepted:
-        return "已取消该操作，数据未做任何改动。"
-
+def _apply_operation(db: Session, user: User, payload: dict) -> str:
+    target_ids = payload["target_ids"]
     entity = payload["entity"]
-    action = payload["action"]
-    if action == "delete":
-        if entity == "favorites":
-            n = db.query(Favorite).filter(
-                Favorite.id.in_(target_ids), Favorite.user_id == user.id,
-            ).delete(synchronize_session=False)
-            if commit:
-                db.commit()
-            return f"已删除 {n} 条收藏记录。"
-        if entity == "papers":
-            rows = db.query(Paper).filter(
-                Paper.id.in_(target_ids), Paper.owner_id == user.id, Paper.deleted.is_(False),
-            ).order_by(Paper.id).all()
-            mode = "paper" if payload.get("mode") == "paper" else "record"
-            try:
-                for paper in rows:
-                    papers.delete_paper(db, paper, mode, commit=False)
-                    db.flush()
-                if commit:
-                    db.commit()
-            except Exception:
-                db.rollback()
-                raise
-            if mode == "paper":
-                return f"已整卷删除 {len(rows)} 份试卷，历史题目、作答、答案与成绩已保留。"
-            return f"已移除 {len(rows)} 份试卷的组卷记录；无有效发布的试卷按整卷删除，历史数据已保留。"
-    if action == "update" and entity == "papers":
-        new_name = payload["set_name"]
-        try:
-            rows = db.query(Paper.id).filter(
-                Paper.id.in_(target_ids), Paper.owner_id == user.id,
-            ).order_by(Paper.id).all()
-            locked_papers: list[Paper] = []
-            for (paper_id,) in rows:
-                # 不过滤 deleted：过期预览必须经过写门禁拒绝，不能静默部分改名。
-                paper = lock_paper(db, paper_id)
-                if paper.owner_id == user.id:
-                    locked_papers.append(paper)
-            for paper in locked_papers:
-                paper.name = new_name
-            if commit:
-                db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        return f"已把 {len(locked_papers)} 份试卷改名为「{new_name}」。"
-    raise AppError("CONFIRM_ACTION", "不支持的操作类型", status_code=400)
+    if entity == "favorites":
+        n = db.query(Favorite).filter(
+            Favorite.id.in_(target_ids), Favorite.user_id == user.id,
+        ).delete(synchronize_session=False)
+        return f"已删除 {n} 条收藏记录。"
+    if payload["action"] == "delete":
+        rows = db.query(Paper).filter(
+            Paper.id.in_(target_ids), Paper.owner_id == user.id, Paper.deleted.is_(False),
+        ).order_by(Paper.id).with_for_update().all()
+        mode = "paper" if payload["mode"] == "paper" else "record"
+        for paper in rows:
+            papers.delete_paper(db, paper, mode, commit=False)
+            db.flush()
+        if mode == "paper":
+            return f"已整卷删除 {len(rows)} 份试卷，历史题目、作答、答案与成绩已保留。"
+        return f"已移除 {len(rows)} 份试卷的组卷记录；无有效发布的试卷按整卷删除，历史数据已保留。"
+    new_name = payload["set_name"]
+    rows = db.query(Paper.id).filter(
+        Paper.id.in_(target_ids), Paper.owner_id == user.id,
+    ).order_by(Paper.id).all()
+    renamed = 0
+    for (paper_id,) in rows:
+        paper = lock_paper(db, paper_id)
+        if paper.owner_id == user.id:
+            paper.name = new_name
+            renamed += 1
+    return f"已把 {renamed} 份试卷改名为「{new_name}」。"
