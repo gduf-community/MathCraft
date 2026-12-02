@@ -1066,7 +1066,7 @@ def test_explanation_only_repair_keeps_original_content_and_rechecks(
         assert not result and stats.rejections == {key: {"解析方法超出范围": 1}}
 
 
-def test_shared_review_bypasses_legacy_dedup_with_active_transaction(db, monkeypatch):
+def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
     question = _q("求这道已存在于调用方语料中的题目的选项。")
     key = (question.type, question.difficulty)
 
@@ -1079,12 +1079,10 @@ def test_shared_review_bypasses_legacy_dedup_with_active_transaction(db, monkeyp
         "status": "solved", "answer": "1", "evidence": "计算结果为 1。",
     })
     monkeypatch.setattr(question_review.llm, "chat_text", lambda *a, **k: _review_json(GOOD_SCORES))
-    with db.begin() as transaction:
-        result, stats = real_review(
-            db, "u", [question, question], _candidate_params(key, existing_stems=[question.stem]),
-            "doc.md", None, deduplicate=False,
-        )
-        assert db.get_transaction() is transaction
+    result, stats = real_review(
+        db, "u", [question, question], _candidate_params(key, existing_stems=[question.stem]),
+        "doc.md", None, deduplicate=False,
+    )
     assert [item.stem for item in result] == [question.stem, question.stem]
     assert stats.solved == 2 and stats.duplicates == 0 and not stats.rejections
 

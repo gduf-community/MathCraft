@@ -1617,6 +1617,11 @@ def review_questions(
     questions = [q for q in questions if (q.type, q.difficulty) in eligible]
     if not questions:
         return [], stats
+    if db.in_transaction() or db.new or db.dirty or db.deleted:
+        raise InvalidRequestError(
+            "review_questions requires a clean Session without an active transaction"
+        )
+
     def report(percent: int, stage: str) -> None:
         check_cancellation(cancel_check)
         if progress:
@@ -1640,10 +1645,6 @@ def review_questions(
     pending = questions
     corpus: list[str] = []
     if deduplicate:
-        if db.in_transaction() or db.new or db.dirty or db.deleted:
-            raise InvalidRequestError(
-                "review_questions requires a clean Session without an active transaction"
-            )
         with db.begin():
             corpus = load_corpus(db, user_id, params.kb_id)
         corpus_by_norm: dict[str, str] = {}
