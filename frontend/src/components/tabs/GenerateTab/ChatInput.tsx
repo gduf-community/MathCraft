@@ -33,6 +33,9 @@ function ConfirmOverlay() {
               {restCount > 0 && <span className="ml-1 text-ink-3">等 {pendingConfirm.affected} 条记录</span>}
             </p>
           )}
+          {pendingConfirm.new_name && (
+            <p className="mt-0.5 break-words text-sm text-ink">新名称：{pendingConfirm.new_name}</p>
+          )}
           {pendingConfirm.explanation && (
             <p className="mt-0.5 text-xs text-ink-3">{pendingConfirm.explanation}</p>
           )}

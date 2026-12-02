@@ -708,8 +708,8 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await providerCase('full reload restores the server approval and an explicit null clears the cached preview', async page => {
     const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
     let pendingConfirmation = {
-      id:'approval-from-server', action:'delete', entity:'favorites', entity_label:'收藏', affected:1,
-      samples:['刷新后仍待确认的收藏'], explanation:'重新打开会话可继续确认',
+      id:'approval-from-server', action:'update', entity:'papers', entity_label:'试卷', affected:1,
+      samples:['待更名的试卷'], new_name:'期末 B', explanation:'重新打开会话可继续确认',
     }
     await page.exposeFunction('readMockPendingConfirmation', () => pendingConfirmation)
     const reopen = () => page.evaluate(session => {
@@ -723,7 +723,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
       return window.mergeApp.openSession(session)
     }, session)
     const approval = page.getByRole('alertdialog', {name:'高危操作确认'})
-    const preview = approval.getByText('刷新后仍待确认的收藏', {exact:true})
+    const preview = approval.getByText('新名称：期末 B', {exact:true})
     await reopen()
     await preview.waitFor()
     await page.reload()
@@ -1645,6 +1645,18 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await page.waitForFunction(() => !window.mergeApp.confirmBusy)
     assert.equal(await page.evaluate(() => window.mergeApp.openPaperId), null)
   })
+
+  await providerCase('a replay refreshes the paper list when a second tab rejects an accepted rename', async page => {
+    await page.waitForFunction(() => window.mergeApp.records.length === 1)
+    await prepareConfirmation(page, 'papers', 'update')
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.confirmChat = () => ({reply:'已改名', done:true, accepted:true})
+      h.paperRows = [{...h.paperRows[0], name:'先前已提交的新名'}]
+      await window.mergeApp.confirmOperation(false)
+    })
+    await page.waitForFunction(() => window.mergeApp.records[0]?.name === '先前已提交的新名')
+  }, 'records')
 
   await providerCase('rejecting confirmation consumes the card without refreshing unchanged resources', async page => {
     await page.waitForFunction(() => window.mergeApp.records.length === 1)

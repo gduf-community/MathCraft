@@ -19,6 +19,7 @@ from app.models import (
     User,
 )
 from app.models.base import new_id, utcnow
+from app.schemas.api import ChatConfirmResponse
 from app.schemas.question import normalize_difficulty
 from app.services import papers
 from app.services.rag import data_approvals
@@ -336,6 +337,13 @@ def execute_data_plan(
 def execute_confirmed(
     db: Session, user: User, confirm_id: str, accepted: bool, *, session_id: str,
 ) -> str:
+    """为直接调用数据服务的既有客户端返回回执正文。"""
+    return decide_operation(db, user, confirm_id, accepted, session_id=session_id).reply
+
+
+def decide_operation(
+    db: Session, user: User, confirm_id: str, accepted: bool, *, session_id: str,
+) -> ChatConfirmResponse:
     """会话行锁串行化首次决定，业务、终态与两条回执消息共用事务。"""
     try:
         run_status = db.scalar(update(ChatSession).where(
@@ -368,8 +376,9 @@ def execute_confirmed(
             ))
         else:
             reply = approval.receipt
+        receipt = ChatConfirmResponse(reply=reply, accepted=approval.status == "accepted")
         db.commit()
-        return reply
+        return receipt
     except BaseException:
         db.rollback()
         raise

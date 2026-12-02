@@ -5711,7 +5711,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ChatConfirmResponse"
+                }
               }
             }
           },
@@ -9287,6 +9289,32 @@
         "title": "ChatConfirmBody",
         "description": "数据管理高危操作的确认：接受执行 / 拒绝取消。"
       },
+      "ChatConfirmResponse": {
+        "properties": {
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          },
+          "done": {
+            "type": "boolean",
+            "const": true,
+            "title": "Done",
+            "default": true
+          },
+          "accepted": {
+            "type": "boolean",
+            "title": "Accepted",
+            "description": "首次提交的审批决定"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reply",
+          "accepted"
+        ],
+        "title": "ChatConfirmResponse",
+        "description": "首次决定和后续重放返回同一业务回执。"
+      },
       "ChatHistoryMessageResponse": {
         "properties": {
           "id": {
@@ -9555,6 +9583,18 @@
           "explanation": {
             "type": "string",
             "title": "Explanation"
+          },
+          "new_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Name",
+            "description": "改名时实际将写入的名称"
           }
         },
         "type": "object",
@@ -11041,8 +11081,7 @@
               "variant_context",
               "new"
             ],
-            "title": "Source Mode",
-            "default": "variant_data"
+            "title": "Source Mode"
           },
           "allow_knowledge_only": {
             "type": "boolean",
@@ -11125,7 +11164,8 @@
         },
         "type": "object",
         "required": [
-          "types"
+          "types",
+          "source_mode"
         ],
         "title": "GenerateStartBody"
       },

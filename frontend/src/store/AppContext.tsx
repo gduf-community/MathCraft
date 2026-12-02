@@ -1562,9 +1562,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!isActive()) return
       consumed = true
       setMessages((prev) => [...prev, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply }])
-      if (accepted && target.entity === 'favorites' && target.action === 'delete') {
+      const applied = res.accepted ?? accepted
+      if (applied && target.entity === 'favorites' && target.action === 'delete') {
         await loadFavorites(isActive)
-      } else if (accepted && target.entity === 'papers'
+      } else if (applied && target.entity === 'papers'
         && (target.action === 'delete' || target.action === 'update')) {
         await loadRecords(isActive)
       }

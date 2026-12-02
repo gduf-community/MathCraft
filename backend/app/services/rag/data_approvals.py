@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.errors import AppError
 from app.models import ChatApproval
 from app.models.base import as_utc, new_id, utcnow
-from app.schemas.api import ChatOperationPreview
+from app.schemas.api import ChatConfirmResponse, ChatOperationPreview
 from app.services import cache
 
 CONFIRM_TTL_SECONDS = 300
@@ -48,6 +48,7 @@ def public_preview(approval: ChatApproval) -> ChatOperationPreview:
         id=approval.id, action=op.action, entity=op.entity,
         entity_label={"favorites": "题目收藏", "papers": "我的试卷"}[op.entity],
         affected=len(op.target_ids), samples=op.samples, explanation=op.explanation,
+        new_name=op.set_name if op.action == "update" else None,
     )
 
 
@@ -127,22 +128,30 @@ def load_approval(db: Session, confirm_id: str, session_id: str, user_id: str) -
     return approval
 
 
-def committed_receipt(db: Session, confirm_id: str, session_id: str, user_id: str) -> str | None:
+def committed_receipt(
+    db: Session, confirm_id: str, session_id: str, user_id: str,
+) -> ChatConfirmResponse | None:
     """已授权的回执重读可在资料重建或会话运行期间完成。"""
-    return db.scalar(select(ChatApproval.receipt).where(
+    row = db.execute(select(ChatApproval.receipt, ChatApproval.status).where(
         ChatApproval.id == confirm_id, ChatApproval.session_id == session_id,
-        ChatApproval.user_id == user_id,
-    ))
+        ChatApproval.user_id == user_id, ChatApproval.receipt.is_not(None),
+    )).one_or_none()
+    return ChatConfirmResponse(reply=row.receipt, accepted=row.status == "accepted") if row else None
 
 
-def operation_is_pending(db: Session, confirm_id: str, session_id: str, user_id: str) -> bool:
+def pending_preview(
+    db: Session, confirm_id: str, session_id: str, user_id: str,
+) -> ChatOperationPreview | None:
+    """从获准访问且仍有效的冻结操作恢复确认卡。"""
     try:
         approval = load_approval(db, confirm_id, session_id, user_id)
     except AppError as exc:
         if exc.code in ("CONFIRM_FORBIDDEN", "CONFIRM_EXPIRED", "CONFIRM_UNAVAILABLE"):
-            return False
+            return None
         raise
-    return approval.status == "pending" and as_utc(approval.expires_at) > utcnow()
+    if approval.status == "pending" and as_utc(approval.expires_at) > utcnow():
+        return public_preview(approval)
+    return None
 
 
 def latest_pending(db: Session, session_id: str, user_id: str) -> ChatOperationPreview | None:

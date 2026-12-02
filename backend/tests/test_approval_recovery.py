@@ -41,7 +41,8 @@ def test_committed_decision_survives_lost_response(client, teacher, resources, m
     monkeypatch.setattr(rag_settings, "assert_mutations_allowed",
                         lambda db: pytest.fail("重读回执不应申请业务写权限"))
     replay = client.post(url, headers=teacher, json={**body, "accepted": False})
-    assert replay.status_code == 200 and replay.json()["reply"] == stored
+    assert replay.status_code == 200
+    assert replay.json() == {"reply": stored, "accepted": True, "done": True}
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 4
         assert db.get(Paper, "synthetic-approval-paper").name == "审批新名"
@@ -50,6 +51,8 @@ def test_committed_decision_survives_lost_response(client, teacher, resources, m
 def test_concurrent_opposite_decisions_have_one_receipt(client, teacher, resources, monkeypatch):
     confirm_id = _approval(client, teacher, resources, monkeypatch, "update")
     base = f"/api/chat/sessions/{resources['session_id']}"
+    preview = client.get(base, headers=teacher).json()["pending_confirmation"]
+    assert preview["samples"] and preview["new_name"] == "审批新名"
     barrier = Barrier(2)
 
     def post(accepted):
@@ -65,6 +68,7 @@ def test_concurrent_opposite_decisions_have_one_receipt(client, teacher, resourc
     with SessionLocal() as db:
         approval = db.get(ChatApproval, confirm_id)
         assert yes["reply"] == approval.receipt
+        assert yes["accepted"] == (approval.status == "accepted")
         assert db.get(Paper, "synthetic-approval-paper").name == (
             "审批新名" if approval.status == "accepted" else "审批原名"
         )
@@ -97,7 +101,8 @@ def test_legacy_preview_survives_later_query_and_uses_remaining_ttl_and_permissi
     })
     assert query.status_code == 200, query.text
     assert "共 1 条记录" in query.json()["reply"] and query.json()["confirm"] is None
-    assert client.get(base, headers=teacher).json()["pending_confirmation"]["id"] == confirm_id
+    pending = client.get(base, headers=teacher).json()["pending_confirmation"]
+    assert pending["id"] == confirm_id and pending["new_name"] == "审批新名"
     result = client.post(f"{base}/confirm", headers=teacher, json=body)
     assert result.status_code == 200, result.text
     isolated_redis.delete(key)

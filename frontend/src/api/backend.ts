@@ -1300,7 +1300,7 @@ export async function confirmChat(
   confirmId: string,
   accepted: boolean,
   signal?: AbortSignal,
-): Promise<{ reply: string; done: boolean }> {
+): Promise<{ reply: string; done: boolean; accepted?: boolean }> {
   return request(`/api/chat/sessions/${sessionId}/confirm`, {
     method: 'POST',
     body: JSON.stringify({ confirm_id: confirmId, accepted }),

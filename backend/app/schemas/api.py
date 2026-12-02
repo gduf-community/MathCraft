@@ -369,6 +369,15 @@ class ChatOperationPreview(BaseModel):
     affected: int
     samples: list[str]
     explanation: str
+    new_name: str | None = Field(default=None, description="改名时实际将写入的名称")
+
+
+class ChatConfirmResponse(BaseModel):
+    """首次决定和后续重放返回同一业务回执。"""
+
+    reply: str
+    done: Literal[True] = True
+    accepted: bool = Field(description="首次提交的审批决定")
 
 
 class ChatSavedQuestion(BaseModel):

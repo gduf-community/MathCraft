@@ -68,7 +68,8 @@ def main() -> int:
         "合计最多 25 MiB。旧版 JSON 图片按 Base64 解码后的字节计量。",
         "发送响应和请求状态中的 `user_message` 表示消息已收录。收录后执行失败或中断时，"
         "可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。",
-        "会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。",
+        "会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。改名预览的 `new_name` 取自冻结快照。",
+        "确认接口返回 `reply`、`done` 和实际提交的 `accepted`，重放返回已提交的首次决定回执。",
         "`pending_mode_switch` 返回待继续处理的消息所建议切换的模式。",
         "会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、"
         "提取截断状态和认证下载路径。旧消息返回空数组。",

@@ -27,7 +27,7 @@ from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import (
-    ChatAttachmentResponse, ChatConfirmBody, ChatHistoryMessageResponse, ChatMessageBody,
+    ChatAttachmentResponse, ChatConfirmBody, ChatConfirmResponse, ChatHistoryMessageResponse, ChatMessageBody,
     ChatMessageMetadata, ChatMessageResponse, ChatMode, ChatOperationPreview, ChatQuestionRevision,
     ChatQuestionRevisionCreateBody, ChatQuestionRevisionSessionResponse,
     ChatQuestionRevisionVersionBody, ChatRequestError, ChatRequestResponse, ChatRetryableRequest,
@@ -53,7 +53,7 @@ from app.services.rag import chat_flow, question_gen, question_revision
 from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled, build_result_reply
 from app.services.rag import data_approvals
-from app.services.rag.data_agent import execute_confirmed
+from app.services.rag.data_agent import decide_operation
 from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually, build_short_term_history
@@ -442,10 +442,8 @@ def _request_response(
     if result is not None:
         if chat_question_revision.read_state(db, s, user, history=True) is None:
             resolve_bank_access(db, user, s.bank_id)
-        if result.confirm and not data_approvals.operation_is_pending(
-            db, result.confirm.id, s.id, user.id,
-        ):
-            result.confirm = None
+        if result.confirm:
+            result.confirm = data_approvals.pending_preview(db, result.confirm.id, s.id, user.id)
         result.slot_state = normalize_difficulty_slots(result.slot_state)
         if request.batch_id is not None:
             result.questions = list(_saved_questions(db, s, request.batch_id))
@@ -570,8 +568,9 @@ def _pending_confirmation(db: Session, session: ChatSession) -> ChatOperationPre
             confirm = ChatOperationPreview.model_validate_json(raw)
         except ValidationError:
             continue
-        if data_approvals.operation_is_pending(db, confirm.id, session.id, session.user_id):
-            return confirm
+        pending = data_approvals.pending_preview(db, confirm.id, session.id, session.user_id)
+        if pending:
+            return pending
     return None
 
 
@@ -1507,7 +1506,7 @@ def discard_question_revision(
     return _finish_question_revision(db, session_id, user, body.version, save=False)
 
 
-@router.post("/sessions/{session_id}/confirm")
+@router.post("/sessions/{session_id}/confirm", response_model=ChatConfirmResponse)
 def confirm_operation(
     session_id: str,
     body: ChatConfirmBody,
@@ -1524,13 +1523,12 @@ def confirm_operation(
         resolve_bank_access(db, user, s.bank_id)
         receipt = data_approvals.committed_receipt(db, body.confirm_id, s.id, user_id)
         if receipt is not None:
-            return {"reply": receipt, "done": True}
+            return receipt
         rag_settings.assert_mutations_allowed(db)
-        reply = execute_confirmed(db, user, body.confirm_id, body.accepted, session_id=s.id)
+        return decide_operation(db, user, body.confirm_id, body.accepted, session_id=s.id)
     except BaseException:
         db.rollback()
         raise
-    return {"reply": reply, "done": True}
 
 
 @router.get("/sessions/{session_id}/progress")

@@ -256,6 +256,7 @@ export interface ChatConfirm {
   affected: number
   samples: string[]
   explanation: string
+  new_name?: string | null
 }
 
 export interface ChatReply {
