@@ -16,6 +16,7 @@ from openai.types.responses import ResponseInputMessageContentListParam
 from app.config import settings
 from app.services.generation_cancellation import check_cancellation
 from app.services.rag import llm
+from app.services.rag.model_logging import private_model_logs
 from app.services.run_events import AgentMetadataClient
 
 
@@ -54,6 +55,7 @@ class _CancellationHooks(RunHooks):
         check_cancellation(self.check)
 
 
+@private_model_logs()
 def run_agent(
     name: str, instructions: str, input_items: str | list[TResponseInputItem],
     api_key: str | None, tools: list[FunctionTool], *, terminal_tools: list[str] | None = None,

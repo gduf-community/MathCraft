@@ -491,8 +491,8 @@ class MetadataClient(DefaultHttpxClient):
 class AgentMetadataClient(DefaultAsyncHttpxClient):
     """Record timings of the agent runner's non-streaming chat completions."""
 
-    def __init__(self, model: str) -> None:
-        super().__init__()
+    def __init__(self, model: str, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        super().__init__(transport=transport)
         self.model = model
 
     async def send(

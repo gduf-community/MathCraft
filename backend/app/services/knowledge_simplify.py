@@ -17,6 +17,7 @@ from typing import Callable, NamedTuple
 
 import openai
 from app.services.rag import llm
+from app.services.rag.model_logging import private_model_logs
 
 logger = logging.getLogger("app.simplify")
 
@@ -77,6 +78,7 @@ def _add_usage(a: dict, b: dict | None) -> dict:
     }
 
 
+@private_model_logs()
 def _chat_text(messages: list[dict], max_tokens: int = 8192, max_retries: int = 2,
                json_mode: bool = False, *, api_key: str | None = None) -> tuple[str, dict]:
     """DeepSeek 文本调用：低推理档位、显式 max_tokens/超时；返回 (内容, 用量)。"""

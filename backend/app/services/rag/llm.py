@@ -21,6 +21,7 @@ from app.services.generation_cancellation import (
     check_cancellation,
     run_checked,
 )
+from app.services.rag.model_logging import private_model_logs
 from app.services.run_events import MetadataClient
 
 logger = logging.getLogger(__name__)
@@ -337,6 +338,7 @@ def platform_retry(runtime: LlmRuntime, exc: Exception) -> LlmRuntime | None:
     ) else None
 
 
+@private_model_logs()
 def _request(
     kwargs: dict, runtime: LlmRuntime, api_key: str | None,
     thinking_off: bool, cancel_check: Callable[[], None] | None,
@@ -472,14 +474,20 @@ def chat_stream(
             kwargs, runtime, api_key, thinking_off, cancel_check, thinking=thinking,
         )
         try:
-            for chunk in resp:
+            chunks = iter(resp)
+            while True:
+                with private_model_logs():
+                    chunk = next(chunks, None)
+                if chunk is None:
+                    break
                 choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
                 delta = getattr(choice, "delta", None) if choice else None
                 piece = getattr(delta, "content", None) if delta else None
                 if piece:
                     yield piece
         finally:
-            resp.close()
+            with private_model_logs():
+                resp.close()
         check_cancellation(cancel_check)
     except GenerationCanceled:
         raise
