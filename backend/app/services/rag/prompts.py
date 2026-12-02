@@ -203,6 +203,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   "types": [{"type": "single|multiple|judge|blank|compute|essay",
              "count": 正整数或 null,
              "difficulty": "该题型的难度（同义词先归一，见下）或 null"}],
+  "types_action": "明确追加为 append，明确替换为 replace，普通补充为 null",
   "count": 总题量（仅在用户给了总数、未按题型分别说明时填写，否则 null）,
   "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高），否则 null",
   "mixed_difficulty": true/false,
@@ -215,14 +216,16 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
 2 难度归一：简单/容易/基础/偏低→低，中等/常规→中，难/很难/高难/较难/困难/偏难/地狱→高。
 3 用户按题型分别说明难度时（如 5 道低难度选择题、2 道高难度填空题、4 道中难度计算题），
   把每项写进 types 对应条目的 difficulty，此时整体 difficulty 填 null、mixed_difficulty 填 true。
-4 用户只给一个难度档时写入整体 difficulty，types 各条目 difficulty 填 null，mixed_difficulty 填 false。
+4 整批共用的难度写入整体 difficulty。只针对某组的难度写入该条 types，整体 difficulty 填 null。
 5 同一种题型有多个难度档且用户给出各档数量时，按档分别输出 types 元素。
   如两道低难度选择题和一道高难度选择题，写成 single/低/2 和 single/高/1。
   仅给出总题数与多档描述时，types 写总题数，条目 difficulty 填 null，
   整体 difficulty 保留多档描述，mixed_difficulty 填 true。
 6 只说了题型没说数量时该题型 count 填 null，禁止猜测；用户未提及的字段一律 null，禁止编造。
 7 短期记忆是最近几轮对话原文：结合它理解指代（如"再来一批""换成难的""按刚才的数量"）；
-  记忆中已确认的题型、数量、难度，除非本次明确更改，否则原样沿用；记忆中没有的信息不要编造。
+  本轮只提交新增或补充的配额。追加时 types_action=append，types 只列增量，如「再加一道高难选择」仅列 single/高/1。
+  明确改成另一套配额时 types_action=replace，参照已有配额（current_quotas）列出所涉题型改后的全部分组，保留其中未改的组。
+  例如已有两道中难选择题，「把这两道改成高难」只列 single/高/2。其他题型由服务端保留。
   记忆中的难度是多档描述（如「低、中、高」）时必须原样保留到 difficulty 并继续标记
   mixed_difficulty=true，禁止压缩成其中某一档（如只取「高」）；
   当前消息没有新的难度表述时不得自行挑选档位。

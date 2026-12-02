@@ -30,6 +30,7 @@ class QuestionRequest(BaseModel):
     """Partial requirements as stated by the user; omissions trigger domain follow-ups."""
 
     types: list[RequestedType] | None = None
+    types_action: Literal["append", "replace"] | None = None
     count: int | None = Field(default=None, ge=1, le=100)
     difficulty: str | None = None
     scope: str | None = None
@@ -128,9 +129,12 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         final = [request_questions.name]
         instruction += SLOT_EXTRACT_SYSTEM + "\n用 request_questions 提交抽取结果，未给出的参数留空。"
 
-    payload = json.dumps({"history": ctx.history, "document": ctx.doc_name,
-                          "message": ctx.message, "selected_source": ctx.source_mode},
-                         ensure_ascii=False)
+    context = {"history": ctx.history, "document": ctx.doc_name,
+               "message": ctx.message, "selected_source": ctx.source_mode}
+    if mode != "data":
+        context["current_quotas"] = ctx.slot_state.get("types", [])
+        context["current_difficulty"] = ctx.slot_state.get("difficulty")
+    payload = json.dumps(context, ensure_ascii=False)
     items = [sdk_runtime.user_input(payload, ctx.images if mode != "data" else None)]
     result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
                                    terminal_tools=final, cancel_check=check)

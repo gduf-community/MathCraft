@@ -35,6 +35,38 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
     ]
 
 
+@pytest.mark.parametrize("action,second_groups,expected", [
+    ("append", [("高", 1)], [("中", 2), ("高", 1)]),
+    ("append", [("高", 1), ("低", 3)], [("中", 2), ("高", 1), ("低", 3)]),
+    (None, [("高", 1), ("低", 3)], [("中", 2), ("高", 1), ("低", 3)]),
+    ("replace", [("高", None)], [("高", 2)]),
+])
+def test_sdk_multi_turn_type_quotas(
+    client, teacher, chat_context, sdk_model, action, second_groups, expected,
+):
+    _, _, session_id, _ = chat_context
+    url = f"/api/chat/sessions/{session_id}/messages"
+    single = {"type": "single", "count": 2, "difficulty": "中"}
+    blank = {"type": "blank", "count": 1, "difficulty": "低"}
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {"types": [single, blank]}})
+    first = client.post(url, headers=teacher, json={
+        "mode": "generate", "message": "先要两道中难选择题和一道低难填空题",
+    })
+    assert first.status_code == 200, first.text
+    assert first.json()["slot_state"]["types"] == [single, blank]
+    incoming = [{"type": "single", "difficulty": tier, "count": count}
+                for tier, count in second_groups]
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": incoming, "types_action": action,
+    }})
+    message = "把这两道选择题改成高难" if action == "replace" else "再加选择题，按新分组出"
+    second = client.post(url, headers=teacher, json={"mode": "generate", "message": message})
+    assert second.status_code == 200, second.text
+    groups = second.json()["slot_state"]["types"]
+    assert [(g["difficulty"], g["count"]) for g in groups if g["type"] == "single"] == expected
+    assert [g for g in groups if g["type"] == "blank"] == [blank]
+
+
 def test_qa_first_model_call_contains_both_sources_and_answers_directly(
     client, teacher, chat_context, sdk_model, monkeypatch,
 ):

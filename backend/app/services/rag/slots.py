@@ -173,6 +173,31 @@ def normalize_difficulty_slots(state: dict) -> dict:
     return normalized
 
 
+def _merge_type_quotas(existing: list[dict], incoming: list[dict], action: object) -> list[dict]:
+    """追加增量、替换指定题型，或逐组补齐已有配额。"""
+    if action == "append":
+        return existing + incoming
+
+    affected = {row["type"] for row in incoming}
+    result = [row for row in existing if action != "replace" or row["type"] not in affected]
+    unmatched = list(existing)
+    for row in incoming:
+        peers = [prior for prior in unmatched if prior["type"] == row["type"]]
+        match = next((prior for prior in peers if prior.get("difficulty") == row["difficulty"]), None)
+        if match is None and len(peers) == 1:
+            prior = peers[0]
+            if action == "replace" or not prior.get("difficulty") or not row["difficulty"]:
+                match = prior
+        if match is None:
+            result.append(row)
+        else:
+            unmatched.remove(match)
+            match.update({key: value for key, value in row.items() if value is not None})
+            if action == "replace":
+                result.append(match)
+    return result
+
+
 def merge_slots(state: dict, extracted: dict) -> dict:
     """合并新抽取的槽位；types 逐条合并，数量缺失时保持 None 交给追问。"""
     extracted = _coerce_extracted(extracted)
@@ -181,27 +206,7 @@ def merge_slots(state: dict, extracted: dict) -> dict:
     if types:
         existing = [dict(t) for t in new.get("types", [])
                     if isinstance(t, dict) and t.get("type") in TYPE_LABELS]
-        # 分开声明的配额保留数量，即使两个旧难度归到了同一档。
-        multi = {t["type"] for t in types if sum(
-            row["type"] == t["type"] and bool(row["difficulty"]) for row in types
-        ) > 1}
-        existing = [row for row in existing if row["type"] not in multi]
-        for t in types:
-            if t["type"] in multi:
-                existing.append(t)
-                continue
-            peers = [row for row in existing if row["type"] == t["type"]]
-            old = next((row for row in peers if row.get("difficulty") == t["difficulty"]), None)
-            if old is None and len(peers) == 1:
-                old = peers[0]
-            if old:
-                if t["count"]:
-                    old["count"] = t["count"]
-                if t["difficulty"]:
-                    old["difficulty"] = t["difficulty"]
-            else:
-                existing.append(t)
-        new["types"] = existing
+        new["types"] = _merge_type_quotas(existing, types, extracted.get("types_action"))
     if v := _norm_source(extracted.get("source_mode")):
         new["source_mode"] = v
     raw_diff = str(extracted.get("difficulty") or "").strip()
