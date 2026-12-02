@@ -96,6 +96,64 @@ class SourceExercise:
     options: list[OptionItem]
     item: OriginalPartialItem
 
+    def prompt_text(self) -> str:
+        """Return the complete parent stem and its ordered options."""
+        return "\n".join([self.stem, *(f"{opt.label}. {opt.text}" for opt in self.options)])
+
+
+_TASK = re.compile(
+    r"(?:^|[，,。；;：:\n])\s*(?:试?[求证]|请(?:求|计算|证明|判断|选择)|计算|证明|判断|"
+    r"选择|试说明|写出|推导|解(?:方程|不等式))\s*\S|多少|为何|是否|[?？]|_{2,}"
+)
+
+
+def attachment_exercises(context: str) -> list[SourceExercise]:
+    """Read self-contained tasks from attachment excerpts without assigning textbook provenance."""
+    parents = []
+    lines: list[str] = []
+
+    def finish() -> None:
+        text = "\n".join(lines).strip()
+        lines.clear()
+        stem, options = _split_options(text)
+        if not _TASK.search(stem) or _INCOMPLETE.search(stem) or _GRAPHIC_REFERENCE.search(text):
+            return
+        if re.search(r"学习(?:目标|要求)|教学(?:目标|要求)|[�]|无法识别|缺页", stem):
+            return
+        if any(_formula_incomplete(field) for field in [stem, *(o.text for o in options)]):
+            return
+        kind = _kind("", stem, options)
+        if options or re.search(r"选择|选项|下列|以下.{0,10}正确", stem):
+            if _missing_choice_options(stem, options):
+                return
+        if kind is None and re.search(r"求|计算|解方程", stem):
+            kind = QuestionType.compute
+        parents.append(SourceExercise(kind, stem, options, OriginalPartialItem(excerpt=stem[:160])))
+
+    for line in context.splitlines():
+        text = line.strip()
+        if text.startswith("[部分内容"):
+            lines.clear()
+            continue
+        if not text or text.startswith(('{"attachment_id"', '[片段', '#', '【截图母题】')):
+            if text:
+                finish()
+            continue
+        marker = _EXAMPLE.match(text) or _QUESTION.match(text)
+        if marker or _ANSWER.match(text):
+            finish()
+            if not marker:
+                continue
+            text = text[marker.end():]
+        lines.append(text)
+    finish()
+    return parents
+
+
+def has_attachment_exercise(context: str) -> bool:
+    """Return whether the excerpt supplies a complete, usable question."""
+    return bool(attachment_exercises(context))
+
 
 def original_source_version(params: GenerateParams) -> str | None:
     """Resolve the version for original evidence, including older original requests."""

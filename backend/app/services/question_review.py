@@ -1462,10 +1462,22 @@ def _review_source_classification(
     cancel_check: Callable[[], None] | None,
 ) -> str | None:
     provenance = question.provenance
-    requires_variant = params.variants_only or params.source_mode == "original"
+    if params.source_mode == "new" and question.classification == "innovative":
+        candidate.classification = "innovative"
+        candidate.provenance = provenance if (
+            provenance and provenance.document_id == params.doc_id
+            and provenance.source_role == "original"
+            and (not params.original_version or (provenance.source_version or "legacy") == params.original_version)
+        ) else None
+        return None
+    requires_variant = params.requires_variant or params.source_mode == "original"
+    attachment_parent = isinstance(question, SourcedVariant) and provenance is None
     if (
-        question.classification != "variant" or provenance is None
-        or provenance.source_role != "original" or provenance.document_id != params.doc_id
+        question.classification != "variant" or (provenance is None and not attachment_parent)
+        or (provenance is not None and (
+            provenance.source_role != "original" or provenance.document_id != params.doc_id
+            or (params.original_version and (provenance.source_version or "legacy") != params.original_version)
+        ))
     ):
         candidate.classification, candidate.provenance = "innovative", None
         return "无法核对变式出处" if requires_variant else None
@@ -1477,6 +1489,7 @@ def _review_source_classification(
         if isinstance(question, SourcedVariant):
             exercise = question._source_exercise
         else:
+            assert provenance is not None
             blocks = run_checked(
                 cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
                 source="original", source_version=provenance.source_version,
@@ -1491,7 +1504,10 @@ def _review_source_classification(
             )
         if exercise is not None and matches_original(candidate, exercise):
             return "变式与原题相同"
-        if exercise is None or not is_source_variant(candidate, exercise, api_key, cancel_check):
+        if exercise is None or not is_source_variant(
+            candidate, exercise, api_key, cancel_check,
+            "variant_context" if params.source_mode == "variant_context" else "variant_data",
+        ):
             candidate.classification, candidate.provenance = "innovative", None
             return "无法核对变式出处" if requires_variant else None
     candidate.classification, candidate.provenance = "variant", provenance
@@ -1508,6 +1524,8 @@ def _review_candidate(
     original = question.classification == "original" or (
         question.classification is None and params.source_mode == "original"
     )
+    if original and params.requires_variant:
+        return _CandidateResult(reason="无法核对变式出处")
     if (original and question.type in (QuestionType.single, QuestionType.multiple)
             and not question.options):
         return _CandidateResult(reason="原题选项缺失")

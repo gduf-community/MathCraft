@@ -107,6 +107,7 @@ class ExistingQuestion(BaseModel):
     options: list[OptionItem] = Field(default_factory=list, max_length=8)
 
 
+SourceMode = Literal["original", "variant_data", "variant_context", "new"]
 QuestionClassification = Literal["original", "variant", "innovative"]
 OriginalShortageChoice = Literal["original_only", "fill_with_variants"]
 
@@ -238,7 +239,8 @@ class GenerateParams(BaseModel):
     types: list[TypeCount]
     difficulty: Difficulty = Difficulty.mid
     # original=书中原题 variant_data=改数据 variant_context=改背景 new=全新题
-    source_mode: str = "variant_data"
+    source_mode: SourceMode = "variant_data"
+    allow_knowledge_only: bool = False
     original_shortage_choice: OriginalShortageChoice | None = None
     source_version: str | None = None
     original_version: str | None = None
@@ -251,6 +253,14 @@ class GenerateParams(BaseModel):
     existing_stems: list[str] = []
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, exclude=True)
     refill_reasons: tuple[str, ...] = Field(default=(), exclude=True)
+
+    @property
+    def requires_variant(self) -> bool:
+        """Enforce a chosen variant mode while retaining legacy implicit generation."""
+        return self.variants_only or (
+            self.source_mode in ("variant_data", "variant_context")
+            and "source_mode" in self.model_fields_set
+        )
 
 
 class ChatRequestBody(BaseModel):

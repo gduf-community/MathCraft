@@ -116,7 +116,7 @@ def pin_sources(doc: Document, params: GenerateParams) -> None:
     simplified = doc.simplified_version
     if doc.status == "ready" and not original and not simplified and not doc.is_scanned:
         original = simplified = "legacy"
-    version = original if params.source_mode == "original" else simplified
+    version = original if params.source_mode == "original" else simplified or original
     if version is None:
         raise AppError("DOCUMENT_SOURCE_NOT_READY", "所选文档来源尚不可用", 400)
     params.source_version = version
@@ -146,6 +146,7 @@ def _matches_shortage_params(saved_json: str, body: GenerateStartBody) -> bool:
     if saved_json == expected:
         return True
     saved = json.loads(saved_json)
+    saved.setdefault("allow_knowledge_only", False)
     saved["difficulty"] = normalize_difficulty(saved["difficulty"])
     for item in saved["types"]:
         if item.get("difficulty") is not None:
@@ -535,7 +536,9 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
             for t in body.types
         ],
         difficulty=body.difficulty,
-        source_mode=body.source_mode,
+        source_mode=("new" if body.allow_knowledge_only and body.source_mode != "original"
+                     else body.source_mode),
+        allow_knowledge_only=body.allow_knowledge_only,
         original_shortage_choice=body.original_shortage_choice,
         scope=body.scope,
         existing_stems=body.existing_stems,
@@ -735,6 +738,11 @@ def run_generation_task(
     except GenerationCanceled:
         if run_id is not None:
             mark_run_error(run_id, RunErrorCode.USER_CANCELED)
+    except question_gen.ParentRequired as exc:
+        if owns_run and run_id is not None and _fail_task(
+            task_id, run_id, {"kind": "parent_required", "message": str(exc)}, user_id=user_id,
+        ):
+            _observe_run(run, code=RunErrorCode.NEED_CONFIRM)
     except NeedConfirmError as exc:
         label = exc.type_label if exc.type_label in question_gen.TYPE_LABELS.values() else "材料"
         if owns_run and run_id is not None:

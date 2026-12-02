@@ -6,11 +6,11 @@ from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.question import (
     Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
-    QuestionClassification, QuestionProvenance, QuestionType,
+    QuestionClassification, QuestionProvenance, QuestionType, SourceMode,
 )
 
 
@@ -22,7 +22,15 @@ class TypeCountBody(BaseModel):
     difficulty: Difficulty | None = None
 
 
+def _new_generation_schema(schema: dict) -> None:
+    """新建请求须显式选择来源，历史任务解析仍使用旧默认值。"""
+    schema["required"].append("source_mode")
+    schema["properties"]["source_mode"].pop("default", None)
+
+
 class GenerateStartBody(BaseModel):
+    model_config = ConfigDict(json_schema_extra=_new_generation_schema)
+
     request_id: UUID | None = None
     # 新前端使用 bank_id / document_id；旧前端仍可只传 kb_id / doc_id
     bank_id: str = Field(default="", max_length=40)
@@ -30,7 +38,8 @@ class GenerateStartBody(BaseModel):
     types: list[TypeCountBody] = Field(min_length=1)
     difficulty: Difficulty = Difficulty.mid
     scope: str = Field(default="", max_length=512)
-    source_mode: str = Field(default="variant_data", pattern="^(original|variant_data|variant_context|new)$")
+    source_mode: SourceMode = "variant_data"
+    allow_knowledge_only: bool = Field(default=False, description="缺少母题时明确选择仅按知识点创新，可从变式切换为全新命题")
     original_shortage_choice: OriginalShortageChoice | None = None
     original_shortage_request_id: UUID | None = None
     existing_stems: list[str] = Field(default=[], max_length=200)
@@ -108,6 +117,12 @@ class GenerationError(BaseModel):
     message: str
 
 
+class GenerationParentError(GenerationError):
+    """Generation needs a parent or explicit permission to use knowledge points."""
+
+    kind: Literal["parent_required"]
+
+
 class GenerationConfirmationError(GenerationError):
     """原题数量不足时的结构化确认信息。"""
 
@@ -141,7 +156,7 @@ class GenerateProgressResponse(BaseModel):
     batch_id: str | None
     questions: list[Question]
     review: GenerationReviewStats | None
-    error: GenerationConfirmationError | GenerationError | None
+    error: GenerationConfirmationError | GenerationParentError | GenerationError | None
 
 
 class GenerateCancellationResponse(GenerateProgressResponse):
@@ -292,7 +307,7 @@ class ChatMessageMetadata(BaseModel):
     request_id: UUID | None = None
     revision_version: int | None = Field(default=None, ge=0)
     retry_of: UUID | None = None
-    source_mode: Literal["original", "variant_data"] | None = None
+    source_mode: SourceMode | None = None
     message: str = Field(
         default="", max_length=2048, description="消息文本；仅发送附件或重试时可为空",
     )

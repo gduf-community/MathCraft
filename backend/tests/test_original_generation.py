@@ -212,9 +212,9 @@ def test_source_edit_ignores_question_number_and_formula_layout_but_keeps_option
 
 
 
-@pytest.mark.parametrize("related, classification", [(True, "variant"), (False, "innovative")])
+@pytest.mark.parametrize("related", [True, False])
 def test_generated_question_classification_requires_verified_source_relation(
-    monkeypatch, related, classification,
+    monkeypatch, related,
 ):
     source, = extract_source_exercises([
         _block(0, "1. 求 $x+1=2$ 的解。", page=1),
@@ -229,11 +229,15 @@ def test_generated_question_classification_requires_verified_source_relation(
     monkeypatch.setattr(question_gen.llm, "chat_json", lambda *_args, **_kwargs: {
         "is_variant": related,
     })
-    question, = question_gen._gen_batch(
+    questions = question_gen._gen_batch(
         tc, params, "教材.pdf", "", 1, [], False, None, [], "", variant_source=source,
     )
-    assert question.classification == classification
-    assert question.provenance == (source.item.provenance if related else None)
+    if related:
+        question, = questions
+        assert question.classification == "variant"
+        assert question.provenance == source.item.provenance
+    else:
+        assert questions == []
 
 
 def test_variant_choice_options_survive_review_and_repair_rechecks_source(monkeypatch):
@@ -267,8 +271,7 @@ def test_variant_choice_options_survive_review_and_repair_rechecks_source(monkey
     monkeypatch.setattr(question_review, "_repair", Mock(return_value=repaired))
     verdict.return_value = {"is_variant": False}
     result = question_review._review_candidate(candidate, params, None, None)
-    assert result.question.classification == "innovative"
-    assert result.question.provenance is None
+    assert result.question is None
 
 
 def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch):

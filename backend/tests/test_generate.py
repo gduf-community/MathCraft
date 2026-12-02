@@ -18,7 +18,7 @@ GEN_BODY_TEMPLATE = {
     "types": [{"type": "single", "count": 2}],
     "difficulty": "中",
     "scope": "导数",
-    "source_mode": "variant_data",
+    "source_mode": "new",
     "existing_stems": [],
 }
 
@@ -38,6 +38,8 @@ def _body(bank, doc, **overrides):
     body = dict(GEN_BODY_TEMPLATE)
     body["bank_id"] = bank["id"]
     body["document_id"] = doc["document_id"]
+    if "source_mode" not in overrides:
+        body["allow_knowledge_only"] = True  # The CRUD fixture contains only lesson notes.
     body.update(overrides)
     return body
 
@@ -310,3 +312,71 @@ def test_sync_generation_reports_structured_shortage_from_delivery(client, teach
     assert detail["code"] == "NEED_CONFIRM"
     assert detail["original_shortage"]["scope"] == "导数"
     assert detail["original_shortage"]["groups"][0]["reasons"] == {"题设不足": 1}
+
+
+@pytest.mark.parametrize("simplified", [None, "v-guide"])
+def test_new_task_passes_verifiable_parent(client, teacher, db, monkeypatch, simplified):
+    bank, doc = _setup(client, teacher)
+    doc_id = doc["document_id"]
+    row = db.get(Document, doc_id)
+    row.status, row.original_version, row.simplified_version = "parsing", "v-original", simplified
+    db.commit()
+    parent = "已知蓄水池水量随时间变化，求其瞬时变化率。"
+
+    def ordered(bank_id, document_id, *, source, source_version):
+        assert (bank_id, document_id, source, source_version) == (
+            bank["id"], doc_id, "original", "v-original",
+        )
+        return [{"source": source, "source_version": source_version, "document_id": doc_id,
+                 "chunk_id": "c7", "page": 7, "text": f"# 第一章 导数\n## 计算题\n1. {parent}"}]
+
+    prompts = []
+    stream = llm.chat_stream
+
+    def capture(messages, **kwargs):
+        prompts.append(messages[-1]["content"])
+        return stream(messages, **kwargs)
+
+    def locate(bank_id, query, document_id, hyde_text, *, source, source_version):
+        assert simplified is not None and (source, source_version) == ("simplified", simplified)
+        return [{"text": "知识点定位标记"}]
+
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered)
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", locate)
+    monkeypatch.setattr(llm, "chat_stream", capture)
+    response = client.post("/api/generate/start", headers=teacher, json=_body(
+        bank, doc, source_mode="new", scope="第一章", types=[{"type": "compute", "count": 1}],
+    ))
+    assert response.status_code == 202, response.text
+    progress = client.get("/api/generate/progress/" + response.json()["task_id"], headers=teacher).json()
+    assert progress["error"] is None, progress
+    question, = progress["questions"]
+    assert any(parent in prompt for prompt in prompts)
+    assert any("知识点定位标记" in prompt for prompt in prompts) == bool(simplified)
+    assert question["classification"] == "innovative"
+    assert question["provenance"]["source_version"] == "v-original"
+    assert question["provenance"]["page"] == 7
+
+
+@pytest.mark.parametrize(("original_available", "mode"), [
+    (True, "new"), (False, "new"), (True, "variant_data"), (False, "variant_context"),
+])
+def test_parameter_parent_confirmation_and_explicit_retry(client, teacher, db, original_available, mode):
+    bank, doc = _setup(client, teacher)
+    if not original_available:
+        db.get(Document, doc["document_id"]).original_version = None
+        db.commit()
+    body = _body(bank, doc, source_mode=mode, types=[{"type": "compute", "count": 1}])
+    sync = client.post("/api/generate", headers=teacher, json=body)
+    assert sync.status_code == 422, sync.text
+    assert sync.json()["detail"]["code"] == "PARENT_REQUIRED"
+    failed = client.post("/api/generate/start", headers=teacher, json=body)
+    assert failed.status_code == 202, failed.text
+    result = client.get("/api/generate/progress/" + failed.json()["task_id"], headers=teacher).json()
+    assert result["batch_id"] is None and not result["questions"]
+    assert result["error"]["kind"] == "parent_required"
+    assert ("没有可核验" if original_available else "原文尚不可用") in result["error"]["message"]
+    allowed = client.post("/api/generate", headers=teacher, json={**body, "allow_knowledge_only": True})
+    assert allowed.status_code == 200, allowed.text
+    question, = allowed.json()
+    assert question["classification"] == "innovative" and question["provenance"] is None

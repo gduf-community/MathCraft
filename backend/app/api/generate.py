@@ -104,7 +104,7 @@ def get_progress(task_id: str, user: User = Depends(get_current_user)):
 
 @router.post("", response_model=list[GeneratedQuestion] | GenerateSyncResult, responses={
     422: {"model": ErrorResponse | GenerateShortageResponse,
-          "description": "字段验证失败或原题不足，需要确认补题方式"},
+          "description": "字段验证失败、原题缺额或变式或创新缺少母题（PARENT_REQUIRED）"},
     503: {"model": ErrorResponse, "description": "向量存储或嵌入服务暂不可用"},
 })
 @trace_run("parameterized")
@@ -114,7 +114,7 @@ def generate_sync(
     db: Session = Depends(get_db),
     include_review: bool = False,
 ):
-    """同步出题（脚本与旧前端回退用）。原题数量不足时返回 422 need_confirm。"""
+    """同步出题（脚本与旧前端回退用）。原题缺额、变式或创新缺少母题时返回 422。"""
     from app.services.rag import question_gen
 
     auth_version = user.auth_version
@@ -151,6 +151,9 @@ def generate_sync(
                 initial_events=initial_events,
                 preapproved_originals=approved,
             )
+        except question_gen.ParentRequired as exc:
+            run.fail(RunErrorCode.NEED_CONFIRM)
+            raise AppError("PARENT_REQUIRED", str(exc), status_code=422, kind="parent_required") from exc
         except question_gen.NeedConfirmError as exc:
             run.fail(RunErrorCode.NEED_CONFIRM)
             db.rollback()

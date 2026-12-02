@@ -4078,7 +4078,7 @@
           "generate"
         ],
         "summary": "Generate Sync",
-        "description": "同步出题（脚本与旧前端回退用）。原题数量不足时返回 422 need_confirm。",
+        "description": "同步出题（脚本与旧前端回退用）。原题缺额、变式或创新缺少母题时返回 422。",
         "operationId": "generate_sync_api_generate_post",
         "parameters": [
           {
@@ -4141,7 +4141,7 @@
             }
           },
           "422": {
-            "description": "字段验证失败或原题不足，需要确认补题方式",
+            "description": "字段验证失败、原题缺额或变式或创新缺少母题（PARENT_REQUIRED）",
             "content": {
               "application/json": {
                 "schema": {
@@ -10792,6 +10792,9 @@
                 "$ref": "#/components/schemas/GenerationConfirmationError"
               },
               {
+                "$ref": "#/components/schemas/GenerationParentError"
+              },
+              {
                 "$ref": "#/components/schemas/GenerationError"
               },
               {
@@ -10887,6 +10890,9 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/GenerationConfirmationError"
+              },
+              {
+                "$ref": "#/components/schemas/GenerationParentError"
               },
               {
                 "$ref": "#/components/schemas/GenerationError"
@@ -11029,9 +11035,20 @@
           },
           "source_mode": {
             "type": "string",
-            "pattern": "^(original|variant_data|variant_context|new)$",
+            "enum": [
+              "original",
+              "variant_data",
+              "variant_context",
+              "new"
+            ],
             "title": "Source Mode",
             "default": "variant_data"
+          },
+          "allow_knowledge_only": {
+            "type": "boolean",
+            "title": "Allow Knowledge Only",
+            "description": "缺少母题时明确选择仅按知识点创新，可从变式切换为全新命题",
+            "default": false
           },
           "original_shortage_choice": {
             "anyOf": [
@@ -11211,6 +11228,26 @@
         ],
         "title": "GenerationError",
         "description": "脱敏任务错误及原题不足提示。"
+      },
+      "GenerationParentError": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "kind": {
+            "type": "string",
+            "const": "parent_required",
+            "title": "Kind"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "kind"
+        ],
+        "title": "GenerationParentError",
+        "description": "Generation needs a parent or explicit permission to use knowledge points."
       },
       "GenerationReviewGroup": {
         "properties": {
@@ -14351,7 +14388,9 @@
               {
                 "enum": [
                   "original",
-                  "variant_data"
+                  "variant_data",
+                  "variant_context",
+                  "new"
                 ],
                 "type": "string"
               },
@@ -14456,7 +14495,9 @@
               {
                 "enum": [
                   "original",
-                  "variant_data"
+                  "variant_data",
+                  "variant_context",
+                  "new"
                 ],
                 "type": "string"
               },
