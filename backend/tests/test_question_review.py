@@ -439,63 +439,98 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     db, monkeypatch, source_mode, qtype,
 ):
     """命题模型答案和材料答案都必须经过独立解题与审核。"""
+    task = {
+        QuestionType.single: "选出得到红色的概率。",
+        QuestionType.multiple: "关于得到红色的概率，下列说法哪些正确？",
+        QuestionType.judge: "判断得到红色的概率是否大于一半。",
+        QuestionType.blank: "得到红色的概率为____。",
+        QuestionType.compute: "计算得到红色的概率。",
+        QuestionType.essay: "说明得到红色与得到白色的概率为何不同。",
+    }[qtype]
+    bag = "袋中有两个红球和一个白球，等可能地取出一球。"
+    source_stem = bag + task
+    candidate_stem = (
+        "转盘等分为两个红区和一个白区，各区被指到的机会相同。"
+        if source_mode == "variant_context" else bag.replace("两个红球", "三个红球")
+    ) + task
+    choice = qtype in (QuestionType.single, QuestionType.multiple)
+    texts = (
+        ["三分之二", "四分之三", "三分之一", "四分之一"] if qtype == QuestionType.single
+        else ["大于零", "小于一", "等于一", "等于零"]
+    )
+    model_options = [OptionItem(label=label, text=text) for label, text in zip("ABCD", texts)]
+    source_options = [model_options[i] for i in (1, 0, 2, 3)] if choice else []
+    source = [f"# {question_gen.TYPE_LABELS[qtype]}", f"1. {source_stem}"]
+    source.extend(f"{option.label}. {option.text}" for option in source_options)
+    source.append("答案：材料原有答案")
+    blocks = [{
+        "text": "\n".join(source), "source": "original", "page": 2, "document_id": "fake-doc",
+        "chunk_id": "fake-chunk", "chunk_index": 0, "source_version": "fake-version",
+    }]
     payload = {
-        "type": qtype.value, "stem": "命题边界回归：求函数在给定点处的导数。",
-        "answer": "A", "analysis": "",
-        "options": [{"label": "A", "text": "快速模型选项一"},
-                    {"label": "B", "text": "快速模型选项二"}],
+        "type": qtype.value, "stem": candidate_stem, "answer": "A", "analysis": "快速模型解析",
+        "options": [option.model_dump() for option in model_options],
     }
-    stream_calls, solve_calls = [], []
+    stream_calls, solve_calls, relation_calls = [], [], []
 
     def stream(*args, **kwargs):
         stream_calls.append(1)
         yield json.dumps({"questions": [payload]}, ensure_ascii=False)
 
-    def solve(messages, **kwargs):
-        solve_calls.append(messages[0]["content"])
-        return {}
+    def chat_json(messages, **kwargs):
+        prompt = messages[0]["content"]
+        if prompt.startswith(question_review.SOLVE_ANSWER_SYSTEM):
+            solve_calls.append(messages[-1]["content"])
+            return {}
+        relation = json.loads(messages[-1]["content"])
+        relation_calls.append(relation)
+        assert relation["requested_transformation"].startswith(source_mode)
+        assert relation["original"]["stem"] == source_stem
+        assert relation["candidate"]["stem"] == candidate_stem
+        if choice:
+            assert relation["original"]["options"] == [o.model_dump() for o in source_options]
+            assert relation["candidate"]["options"] == payload["options"]
+        return {"is_variant": True}
 
     monkeypatch.setattr(question_gen.llm, "chat_stream", stream)
-    monkeypatch.setattr(question_review.llm, "chat_json", solve)
+    monkeypatch.setattr(question_review.llm, "chat_json", chat_json)
     monkeypatch.setattr(question_review, "evaluate", lambda *a, **k: {"unknown": True})
     tc = TypeCount(type=qtype, count=1)
     params = GenerateParams(kb_id="fake-bank", doc_id="fake-doc", types=[tc],
                             source_mode=source_mode)
-    source_options = [OptionItem(label="B", text="原文选项二"),
-                      OptionItem(label="A", text="原文选项一")]
     if source_mode == "original":
-        source = f"# {question_gen.TYPE_LABELS[qtype]}\n1. {payload['stem']}"
-        if qtype in (QuestionType.single, QuestionType.multiple):
-            source += "\n" + "\n".join(f"{option.label}. {option.text}" for option in source_options)
-        source += "\n答案：材料原有答案"
-        blocks = [{
-            "text": source, "source": "original", "page": 2, "document_id": params.doc_id,
-            "chunk_id": "fake-chunk", "chunk_index": 0, "source_version": "fake-version",
-        }]
         monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **k: blocks)
         generated = question_gen.generate_questions(params, "fake.pdf")
-        assert generated[0].classification == "original"
     else:
-        generated = question_gen._gen_batch(
-            tc, params, "fake.pdf", None, 1, [], False, None,
-            [{"text": "参考材料"}], "",
-        )
-    assert generated[0].answer == generated[0].analysis == ""
+        generated = question_gen._gen_batch(tc, params, "fake.pdf", None, 1, [], False, None,
+                                            blocks, "")
+    assert len(generated) == 1
+    candidate, = generated
+    variant = source_mode in ("variant_data", "variant_context")
+    assert len(relation_calls) == int(variant)
+    if variant:
+        assert candidate.classification == "variant"
+        assert candidate.provenance and candidate.provenance.chunk_ids == ["fake-chunk"]
+    elif source_mode == "original":
+        assert candidate.classification == "original"
     expected = []
     if qtype == QuestionType.judge:
         expected = [OptionItem(label="A", text="正确"), OptionItem(label="B", text="错误")]
-    elif source_mode == "original" and qtype in (QuestionType.single, QuestionType.multiple):
-        expected = source_options
-    assert generated[0].options == expected
+    elif choice and source_mode != "new":
+        expected = source_options if source_mode == "original" else model_options
+    assert candidate.answer == candidate.analysis == ""
+    assert candidate.options == expected
     result, stats = real_review(db, "fake-user", generated, params, "fake.pdf", None)
     assert result == []
     assert stats.solved == 0
     assert stats.rejections == {(qtype, params.difficulty): {"无法验证": 1}}
     assert stream_calls == ([] if source_mode == "original" else [1])
     assert len(solve_calls) == 2
-    assert all(prompt.startswith(question_review.SOLVE_ANSWER_SYSTEM) for prompt in solve_calls)
-    assert generated[0].answer == generated[0].analysis == ""
-    assert generated[0].options == expected
+    for prompt in solve_calls:
+        assert candidate.stem in prompt
+        assert "材料原有答案" not in prompt and "快速模型解析" not in prompt
+    assert candidate.answer == candidate.analysis == ""
+    assert candidate.options == expected
 
 
 def test_original_existing_question_is_rejected_after_failed_solve(db, monkeypatch):
