@@ -9,7 +9,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
@@ -36,6 +36,7 @@ class SymbolicResult:
     answer_matches: bool | None = None
     true_option_indices: tuple[int, ...] | None = None
     _problem: tuple[str, str] | None = field(default=None, repr=False, compare=False)
+    _comparison: tuple[str, tuple[str, ...]] | None = field(default=None, repr=False, compare=False)
 
 
 def solve_symbolic(
@@ -73,7 +74,11 @@ def verify_symbolic(
         or not all(_bounded(option) for option in options)
     ):
         return SymbolicResult("unsupported", result.answer)
-    return _run(result._problem, answer_text, options, cancel_check)
+    comparison = (answer_text, options)
+    if result._comparison == comparison:
+        return result
+    verified = _run(result._problem, answer_text, options, cancel_check)
+    return replace(verified, _comparison=comparison) if verified.status == "solved" else verified
 
 
 def _bounded(text: str) -> bool:

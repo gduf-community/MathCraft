@@ -73,6 +73,26 @@ def test_public_verification_compares_whole_solution_sets() -> None:
     assert verified.true_option_indices == (1,)
 
 
+def test_completed_option_comparison_is_reused_only_for_identical_inputs(monkeypatch) -> None:
+    calls = []
+
+    def worker(problem, submitted, options, cancel):
+        calls.append((submitted, options))
+        return symbolic.SymbolicResult("solved", "2", submitted == "2",
+                                       tuple(i for i, option in enumerate(options) if option == "2"),
+                                       problem)
+
+    monkeypatch.setattr(symbolic, "_run", worker)
+    initial = symbolic.solve_symbolic("1+1", "single")
+    options = ("2", "4")
+    checked = symbolic.verify_symbolic(initial, "2", options)
+    assert symbolic.verify_symbolic(checked, "2", options).true_option_indices == (0,)
+    assert symbolic.verify_symbolic(checked, "2", options, lambda: True).status == "timeout"
+    assert symbolic.verify_symbolic(checked, "2", options[::-1]).true_option_indices == (1,)
+    assert symbolic.verify_symbolic(checked, "4", options).answer_matches is False
+    assert calls == [(None, ()), ("2", options), ("2", options[::-1]), ("4", options)]
+
+
 def test_explicit_selection_compares_individual_roots() -> None:
     stem = "下列哪些是方程 $x^2=4$ 的实数解？"
     result = symbolic.solve_symbolic(stem, "multiple")

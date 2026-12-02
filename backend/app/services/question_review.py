@@ -1284,6 +1284,8 @@ def _symbolic_solve(
                 return None, _Finding(
                     "选项不合格", f"符号验算得到 {len(correct)} 个正确项，与该题型要求不符。",
                 )
+            if verification.status == "solved":
+                symbolic = verification
             answer = _MULTI_SEP.join(options[index] for index in correct)
         elif question.type == QuestionType.multiple:
             stage.decision("skipped", "symbolic_unsupported")
