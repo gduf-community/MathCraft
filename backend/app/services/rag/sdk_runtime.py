@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 from agents import (
     Agent, FunctionTool, Model, ModelSettings, RunConfig, RunContextWrapper, RunHooks, Runner,
+    RunResult,
 )
 from agents.exceptions import AgentsException
 from agents.items import TResponseInputItem, ToolCallItem, ToolCallOutputItem
@@ -44,15 +45,43 @@ async def open_model(runtime: llm.LlmRuntime) -> AsyncIterator[Model]:
         yield OpenAIChatCompletionsModel(runtime.model, client)
 
 
+_CANCEL_POLL_SECONDS = 0.25
+
+
 class _CancellationHooks(RunHooks):
-    def __init__(self, check: Callable[[], None] | None) -> None:
+    def __init__(self, check: Callable[[], None]) -> None:
         self.check = check
 
     async def on_llm_start(
         self, context: RunContextWrapper, agent: Agent, system_prompt: str | None,
         input_items: list[TResponseInputItem],
     ) -> None:
-        check_cancellation(self.check)
+        await asyncio.to_thread(self.check)
+
+
+async def _run_turn(
+    agent: Agent, input_items: str | list[TResponseInputItem],
+    cancel_check: Callable[[], None] | None,
+) -> RunResult:
+    run = Runner.run(
+        agent, input_items, max_turns=5,
+        hooks=_CancellationHooks(cancel_check) if cancel_check is not None else None,
+        run_config=RunConfig(tracing_disabled=True, trace_include_sensitive_data=False),
+    )
+    if cancel_check is None:
+        return await run
+
+    task = asyncio.create_task(run)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=_CANCEL_POLL_SECONDS)
+            if not done:
+                await asyncio.to_thread(cancel_check)
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
 
 
 @private_model_logs()
@@ -70,10 +99,7 @@ def run_agent(
                 tool_use_behavior={"stop_at_tool_names": terminal_tools}
                 if terminal_tools else "run_llm_again",
             )
-            result = await Runner.run(
-                agent, input_items, max_turns=5, hooks=_CancellationHooks(cancel_check),
-                run_config=RunConfig(tracing_disabled=True, trace_include_sensitive_data=False),
-            )
+            result = await _run_turn(agent, input_items, cancel_check)
             if not terminal_tools:
                 return result.final_output
             terminal_ids = {
