@@ -43,11 +43,12 @@ def test_zero_deliveries_and_missing_group_never_pass():
     assert group["shortfall"] == 8 and group["zero_delivery"] == 2 and group["failures"] == 1
 
 
-def test_synthetic_measurements_cannot_claim_sla_and_no_rounding_at_threshold():
+@pytest.mark.parametrize("offline", ["isolated_http", "isolated_browser"])
+def test_synthetic_measurements_cannot_claim_sla_and_no_rounding_at_threshold(offline):
     samples = [attempt("slow", 1, 1, 0, 60.0001)]
     assert summarize({"evidence": "real_client", "samples": samples})["single"]["result"] == "fail"
     samples[0]["visible_s"] = 1
-    assert summarize({"evidence": "isolated_http", "samples": samples})["single"]["result"] == (
+    assert summarize({"evidence": offline, "samples": samples})["single"]["result"] == (
         "application_baseline_only"
     )
 
