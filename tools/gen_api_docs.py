@@ -59,7 +59,8 @@ def main() -> int:
         "单 worker 启动恢复将未完成的持久任务及运行中的会话标为 `interrupted`，",
         "同一事务将对应仍为 `accepted`/`running` 的台账标为 `unknown`，",
         "错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。\n\n",
-        "对话支持快速出题、创新命题、知识答疑和数据管理四种模式。",
+        "聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，",
+        "历史 `creative` 会话可在同一出题模式续聊。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"
@@ -87,7 +88,7 @@ def main() -> int:
         "题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。",
         "参见[单题对话修订设计](design/单题对话修订设计.md)。",
         "图片与数据操作确认的契约和边界见",
-        "[四模式对话与主线整合](design/对话四模式与主线整合.md)。\n\n",
+        "[智能体对话与任务设计](design/对话四模式与主线整合.md)。\n\n",
         "扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，",
         "检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。",
         "出题请求须指定 `source_mode`，结果提供 `classification` 和 `provenance`。",
