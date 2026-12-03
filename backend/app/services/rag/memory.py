@@ -116,7 +116,8 @@ def answer_casually(
     try:
         reply = sdk_runtime.run_agent(
             "普通对话", build_memory_system(mode, doc_name) + SMALLTALK_EXTRA,
-            conversation_input(history, message), api_key, [], cancel_check=cancel_check,
+            conversation_input(history, message), api_key, [],
+            max_output_tokens=600, cancel_check=cancel_check,
         )
     except GenerationCanceled:
         raise

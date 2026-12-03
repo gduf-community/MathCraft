@@ -52,7 +52,7 @@ THINKING_ON_VARIANTS: tuple[dict, ...] = (
     {"chat_template_kwargs": {"thinking": True}},   # vLLM / 自部署
     {"thinking": {"type": "enabled"}},              # DeepSeek 官方
 )
-THINKING_OFF_VARIANTS: tuple[dict, ...] = (
+THINKING_OFF_VARIANTS: tuple[dict[str, dict[str, str | bool]], ...] = (
     {"thinking": {"type": "disabled"}},             # DeepSeek 官方
     {"chat_template_kwargs": {"thinking": False}},  # vLLM / 自部署
 )
@@ -274,41 +274,56 @@ def _create_thinking(
     return client.chat.completions.create(**kwargs)
 
 
+class ThinkingOffProbe:
+    """同步客户端和 Agents SDK 共用的关闭思考探测及缓存。"""
+
+    def __init__(self, runtime: LlmRuntime) -> None:
+        self._key = (runtime.base_url, runtime.model)
+        self._cached = _thinking_off_cache.get(self._key)
+        variants = (*range(len(THINKING_OFF_VARIANTS)), -1)
+        self.order = variants if self._cached is None else (
+            self._cached, *(index for index in variants if index != self._cached),
+        )
+
+    def extra_body(self, index: int) -> dict[str, dict[str, str | bool]] | None:
+        """返回当前写法，或在探测进入裸调时记录降级。"""
+        if index == -1:
+            if self._cached != -1:
+                logger.warning("关闭思考的两种参数写法均被拒绝，退回默认调用")
+            return None
+        return THINKING_OFF_VARIANTS[index]
+
+    def retry_after(self, index: int, exc: APIStatusError) -> bool:
+        """使被拒的缓存失效，并判断是否可尝试下一种写法。"""
+        if not _rejects_parameter(exc):
+            return False
+        if index == self._cached and _thinking_off_cache.get(self._key) == index:
+            _thinking_off_cache.pop(self._key, None)
+        return index != self.order[-1]
+
+    def accepted(self, index: int) -> None:
+        """记住本次成功的写法，包括裸调。"""
+        _thinking_off_cache[self._key] = index
+
+
 def _create_thinking_off(
     client: OpenAI, kwargs: dict, runtime: LlmRuntime,
     cancel_check: Callable[[], None] | None = None,
 ):
     """依次探测两种关闭参数与裸调；缓存方案被拒后重新探测剩余方案。"""
-    cache_key = (runtime.base_url, runtime.model)
-    cached = _thinking_off_cache.get(cache_key)
-    variants = [*range(len(THINKING_OFF_VARIANTS)), -1]
-    order = [cached, *(index for index in variants if index != cached)] if (
-        cached is not None
-    ) else variants
-    last: APIStatusError | None = None
-    for index in order:
+    probe = ThinkingOffProbe(runtime)
+    for index in probe.order:
         check_cancellation(cancel_check)
-        if index == -1 and cached != -1:
-            logger.warning("关闭思考的两种参数写法均被拒绝，退回默认调用")
+        extra_body = probe.extra_body(index)
+        request = {**kwargs, "extra_body": extra_body} if extra_body is not None else kwargs
         try:
-            if index == -1:
-                response = client.chat.completions.create(**kwargs)
-            else:
-                response = client.chat.completions.create(
-                    **kwargs, extra_body=THINKING_OFF_VARIANTS[index]
-                )
+            response = client.chat.completions.create(**request)
         except APIStatusError as exc:
-            if not _rejects_parameter(exc):
+            if not probe.retry_after(index, exc):
                 raise
-            check_cancellation(cancel_check)
-            if index == cached:
-                _thinking_off_cache.pop(cache_key, None)
-            last = exc
             continue
-        _thinking_off_cache[cache_key] = index
+        probe.accepted(index)
         return response
-    if last is not None:
-        raise last
     raise RuntimeError("关闭思考参数探测未产生结果")
 
 

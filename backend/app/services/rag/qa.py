@@ -58,7 +58,7 @@ def answer_with_sdk(
     return sdk_runtime.run_agent(
         "qa", instructions + "\n通过 answer_from_material 提交一次回答。", messages,
         api_key, [*tools, answer_from_material], terminal_tools=[answer_from_material.name],
-        cancel_check=cancel_check,
+        max_output_tokens=2400, cancel_check=cancel_check,
     )
 
 
