@@ -34,10 +34,13 @@ from app.services.rag.original_source import (
     extract_source_exercises,
     is_source_edit,
     matches_original,
+    source_text,
     same_question_content,
 )
 from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EXPLAIN_SYSTEM
-from app.services.rag.question_gen import SourcedVariant, is_source_variant
+from app.services.rag.question_gen import (
+    QuestionWithParent, is_pinned_original, is_source_variant,
+)
 from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, solve_symbolic, verify_symbolic
 from app.services.rag_runtime import with_snapshot
@@ -1464,23 +1467,22 @@ def _review_source_classification(
     cancel_check: Callable[[], None] | None,
 ) -> str | None:
     provenance = question.provenance
+    parent = question.parent if isinstance(question, QuestionWithParent) else None
+    pinned_original = is_pinned_original(provenance, params)
     if params.source_mode == "new" and question.classification == "innovative":
+        if parent is not None and (
+            matches_original(candidate, parent) or source_text(candidate.stem) == source_text(parent.stem)
+        ):
+            return "创新题与母题相同"
         candidate.classification = "innovative"
-        candidate.provenance = provenance if (
-            provenance and provenance.document_id == params.doc_id
-            and provenance.source_role == "original"
-            and (not params.original_version or (provenance.source_version or "legacy") == params.original_version)
-        ) else None
+        candidate.provenance = (
+            provenance if pinned_original and not params.allow_knowledge_only else None
+        )
         return None
-    requires_variant = params.requires_variant or params.source_mode == "original"
-    attachment_parent = isinstance(question, SourcedVariant) and provenance is None
-    if (
-        question.classification != "variant" or (provenance is None and not attachment_parent)
-        or (provenance is not None and (
-            provenance.source_role != "original" or provenance.document_id != params.doc_id
-            or (params.original_version and (provenance.source_version or "legacy") != params.original_version)
-        ))
-    ):
+    original_fill = params.variants_only or params.source_mode == "original"
+    requires_variant = params.requires_variant or original_fill
+    attachment_parent = parent is not None and provenance is None and not original_fill
+    if question.classification != "variant" or not (pinned_original or attachment_parent):
         candidate.classification, candidate.provenance = "innovative", None
         return "无法核对变式出处" if requires_variant else None
     if candidate.type in (QuestionType.single, QuestionType.multiple) and not complete_choice_options(
@@ -1488,8 +1490,8 @@ def _review_source_classification(
     ):
         return "变式选项缺失或不完整"
     if not same_question_content(question.stem, question.options, candidate.stem, candidate.options):
-        if isinstance(question, SourcedVariant):
-            exercise = question._source_exercise
+        if parent is not None:
+            exercise = parent
         else:
             assert provenance is not None
             blocks = run_checked(

@@ -133,6 +133,10 @@ def test_new_request_source_contract_and_legacy_replay(client, teacher, db, monk
     assert db.query(GenerationTask).filter_by(user_id=owner).count() == 0
 
     # 升级前的 SQL 正文只有别名和出题条件，没有来源意图或版本快照。
+    document = db.get(Document, body["document_id"])
+    document.is_scanned = True
+    document.simplified_version = "summary-1"
+    db.commit()
     request = GenerateStartBody.model_validate(old_body)
     task = generation.accept_task(db, owner, request)
     task.params_json = json.dumps(old_body)
@@ -143,10 +147,24 @@ def test_new_request_source_contract_and_legacy_replay(client, teacher, db, monk
                            json={**old_body, "source_mode": "original"})
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["code"] == "GENERATION_REQUEST_CONFLICT"
-    fake_generation(monkeypatch)
+    def nominate(*_args, **_kwargs):
+        return [generation.GeneratedQuestion(type="single", stem="旧任务恢复后的题目")]
+
+    def simplified(_bank, _query, _doc, _hyde, **kwargs):
+        assert kwargs == {"source": "simplified", "source_version": "summary-1"}
+        return [{"text": "导数的定义与应用"}]
+
+    monkeypatch.setattr(generation, "get_hyde", lambda *args, **kwargs: None)
+    monkeypatch.setattr(generation.question_gen.retrieval, "retrieve_for_generation", simplified)
+    monkeypatch.setattr(generation.question_gen, "_plan_points", lambda *args, **kwargs: [])
+    monkeypatch.setattr(generation.question_gen, "_gen_batch", nominate)
     generation.run_generation_task(task.id, owner, "fake-key", request, run_id=task.run_id)
     db.refresh(task)
     assert task.status == "done", task.error_json
+    assert "source_mode" not in json.loads(task.params_json)
+    results = client.get(f"/api/generate/progress/{task.id}", headers=teacher)
+    assert results.status_code == 200
+    assert results.json()["questions"][0]["stem"] == "旧任务恢复后的题目"
     params = json.loads(db.get(GenerationBatch, task.batch_id).params_json)
     assert (params["kb_id"], params["doc_id"]) == (old_body["kb_id"], old_body["doc_id"])
     assert params["source_mode"] == "variant_data"

@@ -141,7 +141,10 @@ class _StoredTaskRequest(GenerateStartBody):
 
 def _task_params_json(body: GenerateStartBody, params: GenerateParams) -> str:
     versions = _TaskSources.model_validate(params, from_attributes=True)
-    return json.dumps({**body.model_dump(mode="json"), "source_versions": versions.model_dump()})
+    serialized = body.model_dump(mode="json")
+    if "source_mode" not in body.model_fields_set:
+        serialized.pop("source_mode", None)
+    return json.dumps({**serialized, "source_versions": versions.model_dump()})
 
 
 def require_explicit_source(body: GenerateStartBody) -> None:
@@ -246,7 +249,10 @@ def accept_task_once(
         ).one_or_none()
         if existing is not None:
             previous = GenerateStartBody.model_validate_json(existing.params_json)
-            if previous != body or existing.mode != mode:
+            source_matches = ("source_mode" in previous.model_fields_set) == (
+                "source_mode" in body.model_fields_set
+            )
+            if previous != body or existing.mode != mode or not source_matches:
                 db.rollback()
                 raise AppError("GENERATION_REQUEST_CONFLICT", "请求标识已用于其他出题参数", 409)
             db.commit()
@@ -546,7 +552,7 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
     """将兼容 HTTP 请求统一转换为内部出题参数。"""
     bank_id = body.bank_id or body.kb_id or ""
     document_id = body.document_id or body.doc_id or ""
-    return GenerateParams(
+    params = GenerateParams(
         kb_id=bank_id,
         doc_id=document_id,
         types=[
@@ -557,14 +563,17 @@ def build_params(body: GenerateStartBody) -> GenerateParams:
             for t in body.types
         ],
         difficulty=body.difficulty,
-        source_mode=("new" if body.allow_knowledge_only and body.source_mode != "original"
-                     else body.source_mode),
         allow_knowledge_only=body.allow_knowledge_only,
         original_shortage_choice=body.original_shortage_choice,
         scope=body.scope,
         existing_stems=body.existing_stems,
         existing_questions=body.existing_questions,
     )
+    if body.allow_knowledge_only and body.source_mode != "original":
+        params.source_mode = "new"
+    elif "source_mode" in body.model_fields_set:
+        params.source_mode = body.source_mode
+    return params
 
 
 def build_params_from_slots(slot_state: dict, bank_id: str, document_id: str) -> GenerateParams:

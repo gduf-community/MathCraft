@@ -107,45 +107,79 @@ _TASK = re.compile(
 )
 
 
+_ATTACHMENT_FRAGMENT = re.compile(r"^\[片段\s+(\d+)(?:\s+·[^\]]*)?\]$")
+_CHOICE_STEM = re.compile(r"选择|选项|下列|以下.{0,10}正确|多选|单选")
+_JUDGE_STEM = re.compile(r"^(?:请)?判断(?:题)?[：:]\s*\S")
+
+
 def attachment_exercises(context: str) -> list[SourceExercise]:
-    """Read self-contained tasks from attachment excerpts without assigning textbook provenance."""
-    parents = []
+    """Read complete exercises across adjacent fragments of a single attachment."""
+    parents: list[SourceExercise] = []
     lines: list[str] = []
+    fragment: int | None = None
+    in_solution = False
 
     def finish() -> None:
         text = "\n".join(lines).strip()
         lines.clear()
         stem, options = _split_options(text)
-        if not _TASK.search(stem) or _INCOMPLETE.search(stem) or _GRAPHIC_REFERENCE.search(text):
+        if len(re.findall(r"[^\W_]", stem)) < 2 or _CHAPTER.match(stem):
             return
-        if re.search(r"学习(?:目标|要求)|教学(?:目标|要求)|[�]|无法识别|缺页", stem):
+        if _INCOMPLETE.search(stem) or _GRAPHIC_REFERENCE.search(text):
+            return
+        if re.search(r"学习(?:目标|要求)|教学(?:目标|要求)|�|无法识别|缺页", stem):
             return
         if any(_formula_incomplete(field) for field in [stem, *(o.text for o in options)]):
             return
-        kind = _kind("", stem, options)
-        if options or re.search(r"选择|选项|下列|以下.{0,10}正确", stem):
+        if options or _CHOICE_STEM.search(stem):
             if _missing_choice_options(stem, options):
                 return
-        if kind is None and re.search(r"求|计算|解方程", stem):
-            kind = QuestionType.compute
+            kind = _kind("", stem, options)
+        elif _JUDGE_STEM.match(stem):
+            kind = QuestionType.judge
+        elif _TASK.search(stem):
+            kind = _kind("", stem, options)
+            if kind is None and re.search(r"求|计算|解方程", stem):
+                kind = QuestionType.compute
+        else:
+            return
         parents.append(SourceExercise(kind, stem, options, OriginalPartialItem(excerpt=stem[:160])))
 
     for line in context.splitlines():
         text = line.strip()
+        if not text:
+            continue
         if text.startswith("[部分内容"):
             lines.clear()
+            fragment = None
+            in_solution = False
             continue
-        if not text or text.startswith(('{"attachment_id"', '[片段', '#', '【截图母题】')):
-            if text:
-                finish()
-            continue
-        marker = _EXAMPLE.match(text) or _QUESTION.match(text)
-        if marker or _ANSWER.match(text):
+        if text.startswith(('{"attachment_id"', '【截图母题】')):
             finish()
-            if not marker:
-                continue
+            fragment = None
+            in_solution = False
+            continue
+        if match := _ATTACHMENT_FRAGMENT.fullmatch(text):
+            number = int(match[1])
+            if fragment is not None and number != fragment + 1:
+                finish()
+                in_solution = False
+            fragment = number
+            continue
+        heading = _MARKDOWN_HEADING.match(text)
+        if heading:
+            text = text[heading.end():]
+        marker = _EXAMPLE.match(text) or _QUESTION.match(text)
+        if marker:
+            finish()
+            in_solution = False
             text = text[marker.end():]
-        lines.append(text)
+        elif heading or _CHAPTER.match(text) or _ANSWER.match(text):
+            finish()
+            in_solution = bool(_ANSWER.match(text))
+            continue
+        if text and not in_solution:
+            lines.append(text)
     finish()
     return parents
 
@@ -153,6 +187,15 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
 def has_attachment_exercise(context: str) -> bool:
     """Return whether the excerpt supplies a complete, usable question."""
     return bool(attachment_exercises(context))
+
+
+def contains_exercise_material(text: str) -> bool:
+    """Identify retrieved practice material before forwarding knowledge-only context."""
+    for line in _lines(text):
+        body = _MARKDOWN_HEADING.sub("", line.lstrip())
+        if _EXERCISE_SECTION.match(body) or _SOLUTIONS_SECTION.match(body) or _EXAMPLE.match(body):
+            return True
+    return has_attachment_exercise(text)
 
 
 def original_source_version(params: GenerateParams) -> str | None:

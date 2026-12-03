@@ -27,6 +27,7 @@ from app.schemas.question import (
     OriginalAvailability,
     OriginalShortage,
     Question,
+    QuestionProvenance,
     QuestionType,
     TypeCount,
 )
@@ -44,9 +45,10 @@ from app.services.rag import llm
 from app.services.rag.chat_attachment_context import attachment_reference_section
 from app.services.rag.original_source import (
     SourceExercise,
-    complete_choice_options,
-    extract_source_exercises,
     attachment_exercises,
+    complete_choice_options,
+    contains_exercise_material,
+    extract_source_exercises,
     matches_original,
     original_candidate_id,
     original_source_version,
@@ -156,10 +158,30 @@ class OriginalCandidates(list[Question]):
         self.partials: list[SourceExercise] = []
 
 
-class SourcedVariant(Question):
-    """A variant with its comparison material kept inside the review pipeline."""
+class QuestionWithParent(Question):
+    """A candidate with comparison material kept inside the review pipeline."""
 
     _source_exercise: SourceExercise = PrivateAttr()
+
+    @classmethod
+    def from_parent(cls, question: Question, parent: SourceExercise) -> "QuestionWithParent":
+        """Capture the parent used to build the candidate without publishing its text."""
+        candidate = cls.model_validate(question.model_dump())
+        candidate._source_exercise = parent
+        return candidate
+
+    @property
+    def parent(self) -> SourceExercise:
+        """Return the exact parent supplied during nomination."""
+        return self._source_exercise
+
+
+def is_pinned_original(provenance: QuestionProvenance | None, params: GenerateParams) -> bool:
+    """Match validated original material to the execution's document and source version."""
+    version = original_source_version(params)
+    return bool(provenance and provenance.source_role == "original"
+                and provenance.document_id == params.doc_id
+                and (version is None or (provenance.source_version or "legacy") == version))
 
 
 class QuestionOutputError(Exception):
@@ -592,13 +614,13 @@ def _gen_batch(
                     ):
                         continue
                     if params.source_mode == "new":
+                        q = QuestionWithParent.from_parent(q, variant_source)
                         q.provenance = variant_source.item.provenance
                     elif is_source_variant(q, variant_source, api_key, cancel_check, params.source_mode):
                         if (tc.type in (QuestionType.single, QuestionType.multiple)
                                 and not complete_choice_options(q.options)):
                             continue
-                        variant = SourcedVariant.model_validate(q.model_dump())
-                        variant._source_exercise = variant_source
+                        variant = QuestionWithParent.from_parent(q, variant_source)
                         variant.classification = "variant"
                         variant.provenance = variant_source.item.provenance
                         q = variant
@@ -744,14 +766,11 @@ def _gen_for_type(
     hits = []
     if retrieve_fn is not None or params.simplified_version or not params.source_version:
         hits = run_checked(cancel_check, retrieve, " ".join(query_parts))
-    sources = parents or []
     knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
-    if (knowledge_only and not hits and not sources and params.original_version
-            and retrieve_fn is None):
-        hits = run_checked(
-            cancel_check, retrieval.retrieve_for_generation, params.kb_id, " ".join(query_parts),
-            params.doc_id, hyde_text, source="original", source_version=params.original_version,
-        )
+    if knowledge_only:
+        hits = [hit for hit in hits if hit.get("source") != "original"
+                and not contains_exercise_material(hit["text"])]
+    sources = parents or []
     if not hits and not sources and not attachment_context and not (knowledge_only and scope):
         if capture_failures:
             return [], NO_USABLE_CANDIDATES
@@ -1008,21 +1027,24 @@ def generate_questions(
         return originals
 
     scope = scope or params.scope
+    knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
+    if params.source_mode == "new" and not directive:
+        directive = CREATIVE_SYSTEM_EXTRA
+    if knowledge_only or params.variants_only:
+        attachment_context = ""
     parents = None
-    if params.source_mode == "new" or params.requires_variant:
-        if params.source_mode == "new" and not directive:
-            directive = CREATIVE_SYSTEM_EXTRA
+    if not knowledge_only and (params.source_mode == "new" or params.requires_variant):
         has_source, exercises = _read_exercises(params, scope, retrieve_fn, cancel_check)
         parents = [item for item in exercises if item.item.reason is None]
-        supplied = attachment_exercises(attachment_context)
-        parents = [*supplied, *parents]
-        if params.source_mode == "new":
-            missing_parent = not parents and not params.allow_knowledge_only
+        if params.variants_only:
+            parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
         else:
+            parents = [*attachment_exercises(attachment_context), *parents]
             kinds = {parent.kind for parent in parents}
-            missing_parent = any(group.type not in kinds for group in params.types)
-        if missing_parent and not params.variants_only:
-            raise ParentRequired(scope, original_unavailable=not has_source)
+            missing_parent = (not parents if params.source_mode == "new" else
+                              any(group.type not in kinds for group in params.types))
+            if missing_parent:
+                raise ParentRequired(scope, original_unavailable=not has_source)
 
     weights = [max(1, tc.count) for tc in params.types]
     total_weight = sum(weights)

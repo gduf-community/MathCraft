@@ -9,7 +9,9 @@ from app.services import question_review
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats
 from app.services.rag import chat_flow, question_gen
-from app.services.rag.original_source import extract_source_exercises, is_source_edit
+from app.services.rag.original_source import (
+    attachment_exercises, extract_source_exercises, is_source_edit,
+)
 
 
 def _block(index, text, *, page=None, paragraph=None, source="original"):
@@ -29,6 +31,31 @@ def _deliver(pool, params, review=None, *, preapproved_originals=None):
         ),
         preapproved_originals=preapproved_originals,
     )
+
+
+@pytest.mark.parametrize(("text", "mode"), [("？", "new"), ("第一章 如何求导？", "variant_data")])
+def test_attachment_heading_and_punctuation_cannot_supply_variant_parent(monkeypatch, text, mode):
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [])
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *args, **kwargs: [])
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", source_mode=mode, scope="导数",
+        types=[TypeCount(type="compute", count=1)],
+    )
+    with pytest.raises(question_gen.ParentRequired):
+        question_gen.generate_questions(params, "教材.pdf", attachment_context=text)
+
+
+@pytest.mark.parametrize("separation", ["\n", "\n[片段 2]\n"])
+def test_attachment_objective_questions_accept_word_paragraphs(separation):
+    text = ("[片段 1]\n1. 下列等式中正确的是（ ）。" + separation + "A. $1+1=2$\n"
+            + ("[片段 3]\n" if separation != "\n" else "") + "B. $1+1=3$")
+    question, = attachment_exercises(text)
+    assert question.kind == "single"
+    assert [(option.label, option.text) for option in question.options] == [
+        ("A", "$1+1=2$"), ("B", "$1+1=3$"),
+    ]
+    judgment, = attachment_exercises("判断：1+1=2。")
+    assert judgment.kind == "judge"
 
 
 def test_original_uses_ordered_source_preserves_options_and_reports_scoped_partials(monkeypatch):
@@ -294,3 +321,83 @@ def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch):
     assert simplified.call_args.kwargs == {"source": "simplified", "source_version": "summary-1"}
     assert nominate.call_args.kwargs["variant_source"].item.provenance.source_version == "src-1"
     assert question.stem == "计算 $2+3$。"
+
+
+def test_knowledge_only_nomination_uses_knowledge_without_a_mother_question(monkeypatch):
+    textbook_stem = "计算特殊教材算式 $313+617$。"
+    attachment_stem = "计算特殊附件算式 $712+388$。"
+    ordered = Mock(return_value=[_block(0, "1. " + textbook_stem, page=2)])
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered)
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[
+        {"text": "单选可以考查结合律。"}, {"text": "1. " + textbook_stem},
+    ]))
+    plan = Mock(return_value={"points": ["结合律", "交换律"]})
+    monkeypatch.setattr(question_gen.llm, "chat_json", plan)
+    suffixes = iter(["加法结合律的适用条件", "自然数加法的交换律"])
+    stream = Mock(side_effect=lambda *_args, **_kwargs: iter([json.dumps({"questions": [
+        {"type": "single", "stem": f"怎么理解{next(suffixes)}？"},
+    ]})]))
+    monkeypatch.setattr(question_gen.llm, "chat_stream", stream)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", scope="加法", source_mode="new", allow_knowledge_only=True,
+        original_version="src-1", source_version="summary-1", simplified_version="summary-1",
+        types=[TypeCount(type="single", count=2)],
+    )
+
+    questions = question_gen.generate_questions(params, "教材.pdf", attachment_context=attachment_stem)
+
+    ordered.assert_not_called()
+    for call in [plan.call_args, *stream.call_args_list]:
+        prompt = str(call.args[0])
+        assert "结合律" in prompt
+        assert "特殊教材算式" not in prompt and "特殊附件算式" not in prompt
+    assert len(questions) == 2
+    assert all(q.classification == "innovative" and q.provenance is None for q in questions)
+
+
+def test_original_shortage_cannot_use_attachment_as_a_locatable_parent(monkeypatch):
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", Mock(return_value=[
+        _block(0, "1. 计算 $1+2$。", page=2),
+    ]))
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[]))
+    nominate = Mock(return_value=[Question(type="single", stem="附件变式")])
+    monkeypatch.setattr(question_gen, "_gen_batch", nominate)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", scope="加法", source_mode="original",
+        original_shortage_choice="fill_with_variants", original_version="src-1",
+        types=[TypeCount(type="single", count=1)],
+    )
+    result, _, groups = review_with_refill(
+        [], params, 1, None, lambda questions, *_args: (questions, ReviewStats()),
+        lambda pending, stems, progress, on_failure: question_gen.generate_questions(
+            pending, "教材.pdf", existing_stems=stems,
+            attachment_context="下列等式正确的是？\nA. $1+1=2$\nB. $1+1=3$",
+        ),
+    )
+
+    assert result == []
+    nominate.assert_not_called()
+    group, = groups
+    assert (group.delivered, group.missing) == (0, 1)
+
+
+def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch):
+    source, = extract_source_exercises([
+        _block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1),
+    ], "", lambda: None, complete_document=True)
+    tc = TypeCount(type="single", count=1)
+    params = GenerateParams(kb_id="bank", doc_id="doc", source_mode="new", types=[tc])
+    monkeypatch.setattr(question_gen.llm, "chat_stream", Mock(return_value=iter([json.dumps({
+        "questions": [{"type": "single", "stem": "下列哪个结论成立？"}],
+    })])))
+    candidate, = question_gen._gen_batch(
+        tc, params, "教材.pdf", "", 1, [], False, None, [], "", variant_source=source,
+    )
+    assert candidate.provenance == source.item.provenance
+    monkeypatch.setattr(question_review, "_check_candidate", Mock(side_effect=[
+        question_review._Finding("解析不成立", "需要修订"), None,
+    ]))
+    repaired = candidate.model_copy(update={"stem": source.stem, "options": source.options})
+    monkeypatch.setattr(question_review, "_repair", Mock(return_value=repaired))
+    review = question_review._review_candidate(candidate, params, None, None)
+    assert review.question is None and review.reason == "创新题与母题相同"
