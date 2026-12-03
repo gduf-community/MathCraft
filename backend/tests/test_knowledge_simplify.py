@@ -36,3 +36,42 @@ def test_simplify_keeps_end_of_long_section_and_source_order(monkeypatch):
     markdown, _ = simplify.build_simplified_markdown(source)
     assert markdown.count(f"### {first}\n") == 1
     assert f"### {first}\n\n定义标记\n\n步骤标记\n\n### {second}\n\n结论标记" in markdown
+
+
+
+def test_simplify_locates_chapters_when_ocr_keeps_only_body_section_headings(monkeypatch):
+    """正文缺章标题时，目录与各章近邻仍不会串入概括。"""
+    sections = {
+        "§ 1 数域": "四则封闭标记。",
+        "§ 2 一元多项式": "有限幂和标记。",
+        "§ 1 引言": "面积计算标记。",
+    }
+    source = "\n\n".join((
+        "## 目录\n第一章 多项式 …… 1\n§ 1 数域 …… 1\n§ 2 一元多项式 …… 2\n"
+        "第二章 行列式 …… 3\n§ 1 引言 …… 3",
+        *(f"## {title}\n\n{body}" for title, body in sections.items()),
+    ))
+    toc = {"chapters": [
+        {"title": "第一章 多项式", "sections": [
+            {"title": "§ 1 数域"}, {"title": "§ 2 一元多项式"},
+        ]},
+        {"title": "第二章 行列式", "sections": [{"title": "§ 1 引言"}]},
+    ]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+
+    def summarize(messages, **kwargs):
+        prompt_body = messages[-1]["content"].split("\n\n正文：\n", 1)[1]
+        results = []
+        for block in re.split(r"^## 节：", prompt_body, flags=re.M)[1:]:
+            title, _, body = block.partition("\n")
+            assert "……" not in body
+            assert [fact for fact in sections.values() if fact in body] == [sections[title]]
+            results.append(f"### {title}\n\n{sections[title]}")
+        return "\n\n".join(results), {}
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    source_ranges: dict[int, tuple[int, int]] = {}
+    markdown, _ = simplify.build_simplified_markdown(source, source_ranges=source_ranges)
+
+    assert all(f"### {title}\n\n{body}" in markdown for title, body in sections.items())
+    assert set(source_ranges.values()) == {(2, 3), (4, 5), (6, 7)}

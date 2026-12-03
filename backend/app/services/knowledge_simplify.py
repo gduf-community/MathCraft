@@ -484,6 +484,20 @@ def _find_chapters(
         matches = [span for span in spans.get(key, []) if start <= span.start < end]
         if matches:
             found[ci] = next((span for span in matches if span.markdown), matches[0])
+
+    for ci, keys in enumerate(section_keys):
+        if ci in found or not keys:
+            continue
+        start = max((span.end for index, span in found.items() if index < ci), default=0)
+        end = min((span.start for index, span in found.items() if index > ci), default=len(corpus))
+        first_sections = [
+            span for span in spans.get(keys[0], [])
+            if span.markdown and start <= span.start < end
+            and _has_section_body(corpus, span, end, section_starts, chapter_starts)
+        ]
+        if len(first_sections) == 1:
+            first = first_sections[0]
+            found[ci] = _TitleSpan(first.start, first.start, markdown=True)
     return found
 
 
