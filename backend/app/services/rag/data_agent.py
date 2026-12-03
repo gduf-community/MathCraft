@@ -1,6 +1,7 @@
 """数据管理按账号归属和白名单查询，写操作由原会话审批冻结目标。"""
 import re
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
@@ -55,6 +56,15 @@ def _match(value, op: str, expected) -> bool:
     except (TypeError, ValueError):
         return False
     return {"gt": a > b, "lt": a < b, "ge": a >= b, "le": a <= b}.get(op, False)
+
+
+def _attempt_score(value: object) -> Decimal | None:
+    """Parse an exact, finite score for an attempt equality filter."""
+    try:
+        score = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return score if score.is_finite() else None
 
 
 def _row_limit(dsl: dict) -> int:
@@ -167,7 +177,11 @@ def _collect_rows(
         expected = f.get("value")
         if raw_key == "difficulty" and isinstance(expected, str):
             expected = normalize_difficulty(expected)
-        rows = [r for r in rows if _match(r["raw"].get(raw_key), op, expected)]
+        if entity == "attempts" and raw_key == "score" and op == "eq":
+            score = _attempt_score(expected)
+            rows = [row for row in rows if row["raw"][raw_key] == score] if score is not None else []
+        else:
+            rows = [r for r in rows if _match(r["raw"].get(raw_key), op, expected)]
 
     order_by = str(dsl.get("order_by") or "none")
     if order_by != "none":

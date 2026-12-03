@@ -14,6 +14,7 @@ from app.models import (
 from app.models.base import as_utc, new_id, utcnow
 from app.services.rag import data_agent
 from conftest import make_questions
+from test_chat_modes import chat_context as chat_context
 
 
 @pytest.fixture
@@ -319,3 +320,49 @@ def test_unsupported_mutation_has_no_confirmation(owner, db, monkeypatch, action
     })
     result = data_agent.run_data_request(db, owner, "操作数据", "fake-model-key")
     assert "confirm" not in result
+
+
+def test_sdk_filters_attempt_details_and_count_by_numeric_score(client, teacher, chat_context, db, sdk_model):
+    _, _, session_id, owner = chat_context
+    student = db.query(User).filter_by(account="student").one()
+    other_teacher = User(
+        id=new_id("u"), account="score-other-teacher", display_name="外空间教师",
+        password_hash="unused-test-hash", role="teacher", identity=owner.identity, user_no="TK20240002",
+    )
+    db.add(other_teacher)
+    db.flush()
+    space = StudySpace(id=new_id("sp"), name="所辖空间", code=new_id("SP"),
+                       creator_id=owner.id, capacity=30)
+    other_space = StudySpace(id=new_id("sp"), name="外空间", code=new_id("SP"),
+                             creator_id=other_teacher.id, capacity=30)
+    db.add_all([space, other_space])
+    for name, location, score in [
+        ("所辖 80 分试卷", space, 80), ("其他分数试卷", space, 81),
+        ("空分试卷", space, None), ("外空间同分试卷", other_space, 80),
+    ]:
+        paper = Paper(id=new_id("p"), name=name, owner_id=location.creator_id)
+        db.add(paper)
+        db.flush()
+        db.add(PaperAttempt(id=new_id("att"), paper_id=paper.id, space_id=location.id,
+                            student_id=student.id, total_score=100, score=score,
+                            status="answering" if score is None else "submitted"))
+    db.commit()
+
+    for aggregate in ("none", "count"):
+        sdk_model.on_tool("query_data", lambda _: {"queries": [{
+            "entity": "attempts", "aggregate": aggregate,
+            "selection": {"filters": [{"field": "score", "op": "eq", "value": 80}]},
+        }]})
+        result = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                             json={"mode": "data", "message": "查询得分等于 80 的作答"})
+        assert result.status_code == 200, result.text
+        reply = result.json()["reply"]
+        assert reply.splitlines()[0] == "共 1 条记录。"
+        assert "试卷：所辖 80 分试卷" in reply and "得分：80" in reply
+        assert all(name not in reply for name in ("外空间同分试卷", "空分试卷", "其他分数试卷"))
+
+    for score, match in [("80", True), ("080.0", True), (80.5, False), ("NaN", False)]:
+        plan = {"entity": "attempts", "aggregate": "count",
+                "filters": [{"field": "score", "op": "eq", "value": score}]}
+        reply = data_agent.execute_data_plan(db, owner, plan)["reply"]
+        assert reply.splitlines()[0] == f"共 {int(match)} 条记录。"
