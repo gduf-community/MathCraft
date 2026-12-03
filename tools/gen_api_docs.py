@@ -61,6 +61,8 @@ def main() -> int:
         "错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。\n\n",
         "聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，",
         "历史 `creative` 会话可在同一出题模式续聊。",
+        "本轮取材选择与文字要求冲突时返回 `done=false` 和空题目列表，"
+        "保留题型、数量和难度，下一轮可通过文字或 `source_mode` 明确取材方式。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"

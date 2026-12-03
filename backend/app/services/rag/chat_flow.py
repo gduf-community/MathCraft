@@ -238,10 +238,20 @@ def handle_chat(
                     and has_attachment_exercise(transcript)):
                 state["image_exercise"] = transcript.strip()
         state.pop("original_shortage_message_id", None)
-        if source_mode is not None:
-            state["source_mode"] = source_mode
+        stated_source = extracted.get("source_mode")
+        disagrees_with_selection = source_mode and stated_source and stated_source != source_mode
+        if stated_source == "conflict" or disagrees_with_selection:
+            state["source_clarification_pending"] = True
+        elif source_mode or stated_source:
+            state.pop("source_clarification_pending", None)
+            if source_mode:
+                state["source_mode"] = source_mode
     state.pop("parent_confirmation_pending", None)
     state.pop("original_shortage_pending", None)
+    if state.get("source_clarification_pending"):
+        state.pop("source_mode", None)
+        return {"reply": "这次的取材要求有冲突，请确认要取教材原题、改数据、换背景，还是全新命题？",
+                "slot_state": state, "questions": [], "done": False}
     generation_state, generation_context = _with_document_scope(
         state, message, document_id, attachment_context,
     )

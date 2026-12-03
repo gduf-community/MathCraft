@@ -341,7 +341,7 @@ def test_missing_parent_requires_attachment_with_question_or_changed_scope(monke
 @pytest.mark.parametrize(("previous", "extracted", "button", "expected"), [
     (None, None, None, "new"), ("variant_context", None, None, "variant_context"),
     ("new", "original", None, "original"), ("original", "variant_data", None, "variant_data"),
-    ("variant_data", "new", "variant_context", "variant_context"),
+    ("variant_data", None, "variant_context", "variant_context"),
 ])
 def test_legacy_creative_source_precedence(previous, extracted, button, expected, monkeypatch):
     generate = Mock(return_value=[])

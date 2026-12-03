@@ -35,6 +35,52 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
     ]
 
 
+@pytest.mark.parametrize(("mode", "selected", "stated"), [
+    ("generate", "original", "new"), ("creative", None, "conflict"),
+])
+def test_conflicting_sources_wait_for_choice_across_chat_turns(
+    client, teacher, chat_context, sdk_model, mode, selected, stated,
+):
+    """Hold the quota until the user resolves competing delivery instructions."""
+    _, _, session_id, _ = chat_context
+    url = f"/api/chat/sessions/{session_id}/messages"
+    quota = {"type": "compute", "count": 2, "difficulty": "中"}
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "source_mode": stated, "types": [quota], "scope": "导数",
+    }})
+    request = {"mode": mode, "message": "出两道中难导数计算题，全部全新命题"}
+    if selected:
+        request["source_mode"] = selected
+    else:
+        request["message"] += "，同时必须逐字照抄原题"
+    first = client.post(url, headers=teacher, json=request)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert "取材要求有冲突" in body["reply"] and not body["done"]
+    assert body["questions"] == [] and body.get("batch_id") is None
+    assert body["slot_state"]["types"] == [quota]
+
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    repeated = client.post(url, headers=teacher, json={"mode": mode, "message": "继续"})
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["reply"] == body["reply"]
+
+    resolve = {"mode": mode, "message": "取教材原题"}
+    if selected:
+        resolve.update(source_mode="original", message="按所选方式")
+    else:
+        sdk_model.on_tool(
+            "request_questions", lambda _: {"requirements": {"source_mode": "original"}},
+        )
+    confirmed = client.post(url, headers=teacher, json=resolve)
+    assert confirmed.status_code == 200, confirmed.text
+    result = confirmed.json()
+    assert result["slot_state"]["source_mode"] == "original"
+    assert result["slot_state"]["types"] == [quota]
+    group, = result["original_shortage"]["groups"]
+    assert (group["type"], group["difficulty"], group["requested"]) == ("compute", "中", 2)
+
+
 @pytest.mark.parametrize("action,second_groups,expected", [
     ("append", [("高", 1)], [("中", 2), ("高", 1)]),
     ("append", [("高", 1), ("低", 3)], [("中", 2), ("高", 1), ("低", 3)]),

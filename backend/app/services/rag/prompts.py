@@ -207,7 +207,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   "count": 总题量（仅在用户给了总数、未按题型分别说明时填写，否则 null）,
   "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高），否则 null",
   "mixed_difficulty": true/false,
-  "source_mode": "original|variant_data|variant_context|new 或 null",
+  "source_mode": "original|variant_data|variant_context|new|conflict 或 null",
   "image_note": "若用户上传了图片，一句话描述图片中的题型结构与设问方式，否则 null",
   "image_exercise": "仅从本轮实际图片逐字转录一道完整母题的条件、公式、设问和所有有序选项。无图片、仅有知识点、裁切缺失或图形条件无法完整表达时填 null。禁止根据说明补写题面。"
 }
@@ -231,7 +231,8 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   当前消息没有新的难度表述时不得自行挑选档位。
 8 多题型分别计数：如 5 道选择题和 3 道判断题 →
   "types": [{"type":"single","count":5},{"type":"judge","count":3}]，"count" 填 null。
-9 source_mode 只在用户明确要求原题/改数据/换背景/全新时填写，未提及一律 null。
+9 source_mode 仅抽取本轮文字明确要求的交付方式。原题/改数据/换背景/全新各对应一个取值，
+  同时要求互斥的交付方式时填 conflict。参考原题出全新题填 new。只提到材料或未说明交付方式填 null。
 10 只用明确的知识点或章节填写 scope。用户仅说「按附件内容」或「按当前文档」时，scope 填 null。
 只输出 JSON。"""
 

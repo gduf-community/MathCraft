@@ -37,7 +37,9 @@ class QuestionRequest(BaseModel):
     mixed_difficulty: bool | None = None
     image_note: str | None = None
     image_exercise: str | None = Field(default=None, max_length=8000)
-    source_mode: Literal["original", "variant_data", "variant_context", "new"] | None = None
+    source_mode: Literal[
+        "original", "variant_data", "variant_context", "new", "conflict"
+    ] | None = None
 
 
 @function_tool(failure_error_function=None)
@@ -130,7 +132,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         instruction += SLOT_EXTRACT_SYSTEM + "\n用 request_questions 提交抽取结果，未给出的参数留空。"
 
     context = {"history": ctx.history, "document": ctx.doc_name,
-               "message": ctx.message, "selected_source": ctx.source_mode}
+               "message": ctx.message}
     if mode != "data":
         context["current_quotas"] = ctx.slot_state.get("types", [])
         context["current_difficulty"] = ctx.slot_state.get("difficulty")
