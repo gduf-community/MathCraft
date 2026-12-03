@@ -77,6 +77,13 @@ def _without_question_number(stem: str) -> str:
     return text[match.end():] if match else text
 
 
+def same_innovation_stem(left: str, right: str) -> bool:
+    """Compare parent and innovation stems while ignoring title numbering and final stops."""
+    left_stem = _without_question_number(left).rstrip("。．. \t\r\n")
+    right_stem = _without_question_number(right).rstrip("。．. \t\r\n")
+    return source_text(left_stem) == source_text(right_stem)
+
+
 def same_question_content(
     left_stem: str, left_options: list[OptionItem],
     right_stem: str, right_options: list[OptionItem],
@@ -109,7 +116,17 @@ _TASK = re.compile(
 
 _ATTACHMENT_FRAGMENT = re.compile(r"^\[片段\s+(\d+)(?:\s+·[^\]]*)?\]$")
 _CHOICE_STEM = re.compile(r"选择|选项|下列|以下.{0,10}正确|多选|单选")
-_JUDGE_STEM = re.compile(r"^(?:请)?判断(?:题)?[：:]\s*\S")
+_CHOICE_START = re.compile(r"^(?:在\s*)?(?:下列|以下|(?:请)?选出|单[项选]|多[项选])")
+_JUDGE_STEM = re.compile(
+    r"^(?:请)?判断(?:题|(?:下列|以下)(?:命题|说法|等式|结论)(?:的)?(?:正误|对错|是否正确))?"
+    r"\s*[：:]\s*(?P<statement>\S[\s\S]*)"
+)
+_DIRECTORY_HEADING = re.compile(r"^目\s*录\s*[：:]?$")
+_PRACTICE_HEADING = re.compile(
+    r"^(?:(?:[一二三四五六七八九十]+|\d+)[、.．]\s*)?"
+    r"(?:(?:单项|多项|不定项)?选择|单选|多选|填空|判断|计算|证明|简答|解答|应用)题"
+    r"\s*(?:[：:]|[（(][^（）()]*[）)])?$"
+)
 
 
 def attachment_exercises(context: str) -> list[SourceExercise]:
@@ -117,6 +134,7 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
     parents: list[SourceExercise] = []
     lines: list[str] = []
     fragment: int | None = None
+    directory_level: int | None = None
     in_solution = False
 
     def finish() -> None:
@@ -131,12 +149,14 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             return
         if any(_formula_incomplete(field) for field in [stem, *(o.text for o in options)]):
             return
-        if options or _CHOICE_STEM.search(stem):
+        if judgment := _JUDGE_STEM.match(stem):
+            if len(re.findall(r"[^\W_]", judgment["statement"])) < 2:
+                return
+            kind = QuestionType.judge
+        elif options or _CHOICE_STEM.search(stem):
             if _missing_choice_options(stem, options):
                 return
             kind = _kind("", stem, options)
-        elif _JUDGE_STEM.match(stem):
-            kind = QuestionType.judge
         elif _TASK.search(stem):
             kind = _kind("", stem, options)
             if kind is None and re.search(r"求|计算|解方程", stem):
@@ -157,6 +177,7 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
         if text.startswith(('{"attachment_id"', '【截图母题】')):
             finish()
             fragment = None
+            directory_level = None
             in_solution = False
             continue
         if match := _ATTACHMENT_FRAGMENT.fullmatch(text):
@@ -167,8 +188,19 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             fragment = number
             continue
         heading = _MARKDOWN_HEADING.match(text)
+        heading_level = None
         if heading:
+            heading_level = len(heading[0].rstrip())
             text = text[heading.end():]
+        if _DIRECTORY_HEADING.fullmatch(text):
+            finish()
+            directory_level = heading_level or 6
+            in_solution = False
+            continue
+        if directory_level is not None:
+            if heading_level is None or heading_level > directory_level:
+                continue
+            directory_level = None
         marker = _EXAMPLE.match(text) or _QUESTION.match(text)
         if marker:
             finish()
@@ -179,6 +211,10 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             in_solution = bool(_ANSWER.match(text))
             continue
         if text and not in_solution:
+            if lines and (_CHOICE_START.match(text) or _JUDGE_STEM.match(text)):
+                previous_stem, previous_options = _split_options("\n".join(lines))
+                if not _missing_choice_options(previous_stem, previous_options):
+                    finish()
             lines.append(text)
     finish()
     return parents
@@ -189,11 +225,13 @@ def has_attachment_exercise(context: str) -> bool:
     return bool(attachment_exercises(context))
 
 
-def contains_exercise_material(text: str) -> bool:
+def contains_exercise_material(text: str, *, section: str = "") -> bool:
     """Identify retrieved practice material before forwarding knowledge-only context."""
-    for line in _lines(text):
-        body = _MARKDOWN_HEADING.sub("", line.lstrip())
-        if _EXERCISE_SECTION.match(body) or _SOLUTIONS_SECTION.match(body) or _EXAMPLE.match(body):
+    for line in [*section.split(" / "), *_lines(text)]:
+        body = _SECTION_CONTEXT.sub("", line.lstrip())
+        body = _MARKDOWN_HEADING.sub("", body)
+        if (_EXERCISE_SECTION.match(body) or _SOLUTIONS_SECTION.match(body)
+                or _EXAMPLE.match(body) or _PRACTICE_HEADING.fullmatch(body)):
             return True
     return has_attachment_exercise(text)
 

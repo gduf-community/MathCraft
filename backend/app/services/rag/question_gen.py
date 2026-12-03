@@ -52,6 +52,7 @@ from app.services.rag.original_source import (
     matches_original,
     original_candidate_id,
     original_source_version,
+    same_innovation_stem,
     source_text,
 )
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA, QUESTION_SYSTEM, QUESTION_USER_TEMPLATE
@@ -608,10 +609,13 @@ def _gen_batch(
                       or tc.type not in (QuestionType.single, QuestionType.multiple)):
                     q.options = []
                 if variant_source is not None:
-                    if matches_original(q, variant_source) or (
-                        (params.source_mode == "new" or not q.options)
-                        and source_text(q.stem) == source_text(variant_source.stem)
-                    ):
+                    if params.source_mode == "new":
+                        repeats_parent = same_innovation_stem(q.stem, variant_source.stem)
+                    else:
+                        repeats_parent = matches_original(q, variant_source) or (
+                            not q.options and source_text(q.stem) == source_text(variant_source.stem)
+                        )
+                    if repeats_parent:
                         continue
                     if params.source_mode == "new":
                         q = QuestionWithParent.from_parent(q, variant_source)
@@ -768,8 +772,11 @@ def _gen_for_type(
         hits = run_checked(cancel_check, retrieve, " ".join(query_parts))
     knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
     if knowledge_only:
-        hits = [hit for hit in hits if hit.get("source") != "original"
-                and not contains_exercise_material(hit["text"])]
+        hits = [
+            hit for hit in hits
+            if hit.get("source") != "original" and hit.get("chunk_type") not in ("question", "answer")
+            and not contains_exercise_material(hit["text"], section=hit.get("section") or "")
+        ]
     sources = parents or []
     if not hits and not sources and not attachment_context and not (knowledge_only and scope):
         if capture_failures:

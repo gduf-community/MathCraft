@@ -34,7 +34,7 @@ from app.services.rag.original_source import (
     extract_source_exercises,
     is_source_edit,
     matches_original,
-    source_text,
+    same_innovation_stem,
     same_question_content,
 )
 from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EXPLAIN_SYSTEM
@@ -1470,9 +1470,7 @@ def _review_source_classification(
     parent = question.parent if isinstance(question, QuestionWithParent) else None
     pinned_original = is_pinned_original(provenance, params)
     if params.source_mode == "new" and question.classification == "innovative":
-        if parent is not None and (
-            matches_original(candidate, parent) or source_text(candidate.stem) == source_text(parent.stem)
-        ):
+        if parent is not None and same_innovation_stem(candidate.stem, parent.stem):
             return "创新题与母题相同"
         candidate.classification = "innovative"
         candidate.provenance = (

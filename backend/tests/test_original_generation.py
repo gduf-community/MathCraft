@@ -7,7 +7,7 @@ import pytest
 from app.schemas.question import GenerateParams, Question, TypeCount
 from app.services import question_review
 from app.services.question_delivery import review_with_refill
-from app.services.question_review import ReviewStats
+from app.services.question_review import ReviewStats, review_questions as real_review
 from app.services.rag import chat_flow, question_gen
 from app.services.rag.original_source import (
     attachment_exercises, extract_source_exercises, is_source_edit,
@@ -33,7 +33,12 @@ def _deliver(pool, params, review=None, *, preapproved_originals=None):
     )
 
 
-@pytest.mark.parametrize(("text", "mode"), [("？", "new"), ("第一章 如何求导？", "variant_data")])
+@pytest.mark.parametrize(("text", "mode"), [
+    ("？", "new"),
+    ("第一章 如何求导？", "variant_data"),
+    ("# 目录\n1. 如何求导？\n2. 如何求极限？", "variant_data"),
+    ("目 录\n第一章 导数\n1. 如何求导？", "variant_data"),
+])
 def test_attachment_heading_and_punctuation_cannot_supply_variant_parent(monkeypatch, text, mode):
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [])
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *args, **kwargs: [])
@@ -56,6 +61,39 @@ def test_attachment_objective_questions_accept_word_paragraphs(separation):
     ]
     judgment, = attachment_exercises("判断：1+1=2。")
     assert judgment.kind == "judge"
+
+
+def test_attachment_resumes_after_directory_heading():
+    text = "# 目录\n1. 如何求导？\n# 第一章 导数\n1. 求 $f(x)=x^2$ 的导数。"
+    question, = attachment_exercises(text)
+    assert (question.kind, question.stem) == ("compute", "求 $f(x)=x^2$ 的导数。")
+
+
+def test_attachment_keeps_consecutive_word_choice_questions_separate():
+    fragments = [
+        "下列等式中正确的是（ ）。", "A. $1+1=2$", "B. $1+1=3$",
+        "下列不等式中成立的是（ ）。", "A. $2>1$", "B. $2<1$",
+    ]
+    text = "\n".join(f"[片段 {i}]\n{part}" for i, part in enumerate(fragments, 1))
+    first, second = attachment_exercises(text)
+    assert (first.kind, first.stem) == ("single", fragments[0])
+    assert [(option.label, option.text) for option in first.options] == [
+        ("A", "$1+1=2$"), ("B", "$1+1=3$"),
+    ]
+    assert (second.kind, second.stem) == ("single", fragments[3])
+    assert [(option.label, option.text) for option in second.options] == [
+        ("A", "$2>1$"), ("B", "$2<1$"),
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "请判断下列命题的正误：若 $x>1$，则 $x^2>1$。（ ）",
+    "判断：下列等式成立：$1+1=2$。",
+])
+def test_attachment_classifies_judgments_containing_choice_cues(text):
+    judgment, = attachment_exercises(text)
+    assert judgment.kind == "judge"
+    assert judgment.stem == text
 
 
 def test_original_uses_ordered_source_preserves_options_and_reports_scoped_partials(monkeypatch):
@@ -326,10 +364,19 @@ def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch):
 def test_knowledge_only_nomination_uses_knowledge_without_a_mother_question(monkeypatch):
     textbook_stem = "计算特殊教材算式 $313+617$。"
     attachment_stem = "计算特殊附件算式 $712+388$。"
-    ordered = Mock(return_value=[_block(0, "1. " + textbook_stem, page=2)])
+    shared_exam = _block(
+        1, "# 一、计算题\n1. 设 $x=313$，给出 $x^2$ 的值。", page=2, source="simplified",
+    )
+    ordered = Mock(return_value=[
+        _block(0, "1. " + textbook_stem, page=2), shared_exam | {"source": "original"},
+    ])
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered)
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[
-        {"text": "单选可以考查结合律。"}, {"text": "1. " + textbook_stem},
+        {"text": "1. 加法结合律允许改变分组。"},
+        {"text": "1. " + textbook_stem},
+        shared_exam | {"chunk_type": "general"},
+        {"text": "325+731", "source": "simplified", "chunk_type": "question"},
+        {"text": "最终结果为 1056。", "source": "simplified", "chunk_type": "answer"},
     ]))
     plan = Mock(return_value={"points": ["结合律", "交换律"]})
     monkeypatch.setattr(question_gen.llm, "chat_json", plan)
@@ -349,8 +396,9 @@ def test_knowledge_only_nomination_uses_knowledge_without_a_mother_question(monk
     ordered.assert_not_called()
     for call in [plan.call_args, *stream.call_args_list]:
         prompt = str(call.args[0])
-        assert "结合律" in prompt
-        assert "特殊教材算式" not in prompt and "特殊附件算式" not in prompt
+        assert "加法结合律允许改变分组" in prompt
+        for material in ("特殊教材算式", "特殊附件算式", "x=313", "325+731", "1056"):
+            assert material not in prompt
     assert len(questions) == 2
     assert all(q.classification == "innovative" and q.provenance is None for q in questions)
 
@@ -381,23 +429,28 @@ def test_original_shortage_cannot_use_attachment_as_a_locatable_parent(monkeypat
     assert (group.delivered, group.missing) == (0, 1)
 
 
-def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch):
-    source, = extract_source_exercises([
-        _block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1),
-    ], "", lambda: None, complete_document=True)
+@pytest.mark.parametrize("sentence_end", ["。", "."])
+def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch, db, sentence_end):
+    blocks = [_block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1)]
+    source, = extract_source_exercises(blocks, "", lambda: None, complete_document=True)
     tc = TypeCount(type="single", count=1)
     params = GenerateParams(kb_id="bank", doc_id="doc", source_mode="new", types=[tc])
     monkeypatch.setattr(question_gen.llm, "chat_stream", Mock(return_value=iter([json.dumps({
         "questions": [{"type": "single", "stem": "下列哪个结论成立？"}],
     })])))
-    candidate, = question_gen._gen_batch(
-        tc, params, "教材.pdf", "", 1, [], False, None, [], "", variant_source=source,
-    )
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", Mock(return_value=blocks))
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[]))
+    candidate, = question_gen.generate_questions(params, "教材.pdf")
     assert candidate.provenance == source.item.provenance
     monkeypatch.setattr(question_review, "_check_candidate", Mock(side_effect=[
         question_review._Finding("解析不成立", "需要修订"), None,
     ]))
-    repaired = candidate.model_copy(update={"stem": source.stem, "options": source.options})
+    repaired = candidate.model_copy(update={
+        "stem": source.stem.removesuffix("。") + sentence_end, "options": source.options,
+    })
     monkeypatch.setattr(question_review, "_repair", Mock(return_value=repaired))
-    review = question_review._review_candidate(candidate, params, None, None)
-    assert review.question is None and review.reason == "创新题与母题相同"
+    reviewed, stats = real_review(
+        db, "teacher", [candidate], params, "教材.pdf", None, deduplicate=False,
+    )
+    assert reviewed == []
+    assert stats.candidate_rejections[candidate.id] == "创新题与母题相同"
