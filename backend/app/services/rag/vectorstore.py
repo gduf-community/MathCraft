@@ -116,26 +116,37 @@ def add_chunks(
     ids = chunk_ids or [f"{doc_id}_{i}" for i in range(len(chunks))]
     vectors: list[PyEmbedding] = [vector for vector in embeddings]
     with _operation("write"):
-        col.add(
-            ids=ids,
-            documents=[c.text for c in chunks],
-            embeddings=vectors,
-            metadatas=[
-                {
-                    "chunk_id": ids[i],
-                    "bank_id": bank_id,
-                    "doc_id": doc_id,
-                    "doc_name": doc_name,
-                    "chunk_index": c.meta.get("chunk_index", i),
-                    "chunk_type": c.meta.get("chunk_type", "general"),
-                    "section": c.meta.get("section", ""),
-                    "source_version": c.meta.get("source_version", "legacy"),
-                    "has_original": c.meta.get("has_original", True),
-                    "has_simplified": c.meta.get("has_simplified", True),
-                }
-                for i, c in enumerate(chunks)
-            ],
-        )
+        if len(ids) != len(chunks) or len(vectors) != len(chunks):
+            raise ValueError("vector batch fields must have the same length")
+        if len(set(ids)) != len(ids):
+            raise ValueError("vector chunk IDs must be unique")
+        batch_size = get_client().get_max_batch_size()
+        for start in range(0, len(chunks), batch_size):
+            stop = start + batch_size
+            batch_ids = ids[start:stop]
+            batch_chunks = chunks[start:stop]
+            col.add(
+                ids=batch_ids,
+                documents=[chunk.text for chunk in batch_chunks],
+                embeddings=vectors[start:stop],
+                metadatas=[
+                    {
+                        "chunk_id": chunk_id,
+                        "bank_id": bank_id,
+                        "doc_id": doc_id,
+                        "doc_name": doc_name,
+                        "chunk_index": chunk.meta.get("chunk_index", index),
+                        "chunk_type": chunk.meta.get("chunk_type", "general"),
+                        "section": chunk.meta.get("section", ""),
+                        "source_version": chunk.meta.get("source_version", "legacy"),
+                        "has_original": chunk.meta.get("has_original", True),
+                        "has_simplified": chunk.meta.get("has_simplified", True),
+                    }
+                    for index, (chunk_id, chunk) in enumerate(
+                        zip(batch_ids, batch_chunks, strict=True), start=start,
+                    )
+                ],
+            )
 
 
 def search(
@@ -183,7 +194,9 @@ def delete_chunks(bank_id: str, chunk_ids: list[str]) -> None:
     col = get_collection(bank_id, create=False)
     if col is not None and chunk_ids:
         with _operation("delete"):
-            col.delete(ids=chunk_ids)
+            batch_size = get_client().get_max_batch_size()
+            for start in range(0, len(chunk_ids), batch_size):
+                col.delete(ids=chunk_ids[start:start + batch_size])
 
 
 def delete_document_chunks(bank_id: str, doc_id: str) -> None:

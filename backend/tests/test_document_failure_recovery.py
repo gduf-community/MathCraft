@@ -114,6 +114,7 @@ def test_vector_operations_propagate_failures(monkeypatch, snapshot, operation):
     monkeypatch.setattr(vectorstore, "_client", SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, delete_collection=fail,
+        get_max_batch_size=lambda: 128,
     ))
     with pytest.raises(vectorstore.VectorStoreError) as error:
         if operation == "query":
@@ -152,6 +153,30 @@ def test_native_chroma_persists_queries_and_deletes_fake_vectors(monkeypatch, tm
     assert vectorstore.search("bank_native", [1.0, 0.0], 1) == []
     vectorstore.delete_bank_collection("bank_native")
     assert vectorstore.get_collection("bank_native", create=False) is None
+
+
+def test_large_native_vector_write_and_rollback(monkeypatch, tmp_path, snapshot):
+    """超过 Chroma 批次上限时，整份写入并能按 ID 回收，不影响已发布向量。"""
+    client = chromadb.PersistentClient(
+        path=str(tmp_path / "chroma"), settings=Settings(anonymized_telemetry=False),
+    )
+    monkeypatch.setattr(vectorstore, "_client", client)
+    bank_id = "bank_large"
+    vectorstore.add_chunks(bank_id, "doc", "book", [Chunk("旧版正文")], [[1.0, 0.0]],
+                           chunk_ids=["published"])
+    size = client.get_max_batch_size() + 1
+    ids = [f"draft_{index}" for index in range(size)]
+    chunks = [Chunk(f"片段 {index}") for index in range(size)]
+
+    vectorstore.add_chunks(bank_id, "doc", "book", chunks, [[0.0, 1.0]] * size, chunk_ids=ids)
+    collection = vectorstore.get_collection(bank_id)
+    assert collection.count() == size + 1
+    tail = collection.get(ids=ids[-1:])
+    assert tail["documents"] == [chunks[-1].text]
+    assert tail["metadatas"][0]["chunk_index"] == size - 1
+
+    vectorstore.delete_chunks(bank_id, ids)
+    assert collection.get(include=[])["ids"] == ["published"]
 
 
 @pytest.mark.parametrize(("failure", "category", "message"), [
@@ -238,6 +263,7 @@ def document_store(monkeypatch):
     client = SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, heartbeat=lambda: 1,
+        get_max_batch_size=lambda: 128,
     )
     monkeypatch.setattr(vectorstore, "_client", client)
     return collection
