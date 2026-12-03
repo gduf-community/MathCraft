@@ -62,7 +62,11 @@ def main() -> int:
         "聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，",
         "历史 `creative` 会话可在同一出题模式续聊。",
         "本轮取材选择与文字要求冲突时返回 `done=false` 和空题目列表，"
-        "保留题型、数量和难度，下一轮可通过文字或 `source_mode` 明确取材方式。",
+        "保留题型、数量和难度。用户可用文字回复，也可仅发送包含新 `request_id`、"
+        "`source_clarification_id` 和 `source_mode` 的 JSON。"
+        "`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，"
+        "会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。"
+        "已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"
@@ -73,7 +77,11 @@ def main() -> int:
         "可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。",
         "会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。改名预览的 `new_name` 取自冻结快照。",
         "确认接口返回 `reply`、`done` 和实际提交的 `accepted`，重放返回已提交的首次决定回执。",
-        "`pending_mode_switch` 返回待继续处理的消息所建议切换的模式。",
+        "会话详情的 `pending_mode_switch` 和 `mode_suggestion_id` 提供当前建议的模式和标识。"
+        "消息响应和请求状态的 `result` 通过 `suggested_template` 和 `mode_suggestion_id` 返回该轮建议。"
+        "接受建议时提交新 `request_id`、`switch_only=true`、建议标识 `mode_suggestion_id` 和目标 `mode`，"
+        "服务端按原消息正文和附件继续处理。已处理、已替换或目标模式不符时返回"
+        " `409 CHAT_MODE_SUGGESTION_STALE`。收到以上 409 后可重新读取会话详情获取当前状态。",
         "会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、"
         "提取截断状态和认证下载路径。旧消息返回空数组。",
         "历史会话未保存模式时返回 `generate`。",

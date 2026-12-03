@@ -364,6 +364,43 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'createChatSession').length), 1)
   }, 'attachments')
 
+  await providerCase('source clarification survives opening history and accepts only a dropdown choice', async page => {
+    const pending = { id: '28d51f25-9d98-4ff0-9bf5-13b5a3c1c4f7', choices: ['original', 'variant_context'] }
+    await page.evaluate(pendingSource => {
+      const h = window.mergeHarness
+      const history = [
+        {id:'conflict-user', role:'user', text:'两道中等导数计算题，换背景'},
+        {id:'conflict-reply', role:'assistant', text:'取材要求有冲突，请选择。'},
+      ]
+      h.getSession = {mode:'generate', bank_id:'bank-A', document_id:'doc-bank-A',
+        messages:history, pending_source_clarification:pendingSource}
+      h.backend.getChatSession = () => h.getSession
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.backend.request = (_url, init) => {
+        const payload = JSON.parse(init.body)
+        h.choice = payload
+        const answer = {id:'choice-user', role:'user', text:'取教材原题'}
+        return h.chatReply({reply:'已确认取材方式', user_message:answer, pending_source_clarification:null})
+      }
+    }, pending)
+    await selectBank(page)
+    await page.evaluate(() => window.mergeApp.openSession({id:'session-A', title:'历史', bankId:'bank-A', docId:'doc-bank-A'}))
+    await page.getByText('取材要求有冲突，请选择。', {exact:true}).waitFor()
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    assert.equal(await page.getByRole('button', {name:'重新生成'}).count(), 0)
+    assert.equal(await send.isEnabled(), false)
+    await page.getByLabel('出题意图').selectOption('original')
+    assert.equal(await send.isEnabled(), true)
+    await send.click()
+    await page.getByText('已确认取材方式', {exact:true}).waitFor()
+    const payload = await page.evaluate(() => window.mergeHarness.choice)
+    assert.equal(payload.source_clarification_id, pending.id)
+    assert.equal(payload.source_mode, 'original')
+    assert.equal(payload.message, '')
+    assert.match(payload.request_id, /^[0-9a-f-]{36}$/)
+    assert.equal(await page.evaluate(() => window.mergeApp.messages.at(-2)?.text), '取教材原题')
+  }, 'attachments')
+
   await providerCase('published original remains selectable during reparse and shortage actions follow the server message', async page => {
     const shortage = {scope:'第一章', groups:[], choices:['original_only', 'fill_with_variants']}
     await page.evaluate(shortage => {
@@ -804,6 +841,64 @@ async function prepareConfirmation(page, entity, action = 'delete') {
       await settleRender(page)
       assert.equal(await modes.count(), 0)
       assert.equal(await page.evaluate(() => window.mergeApp.modeSuggested), null)
+    }, 'attachments')
+  }
+
+  for (const recovery of ['automatic', 'manual']) {
+    await providerCase(recovery + ' chat recovery preserves a newer approval and loads only the latest batch', async page => {
+      const session = {id:'session-A', bankId:'bank-A', docId:'doc-bank-A', title:'会话 A'}
+      await selectBank(page)
+      await page.evaluate(async ({ session, recovery }) => {
+        const h = window.mergeHarness
+        const clarification = {id:'28d51f25-9d98-4ff0-9bf5-13b5a3c1c4f7', choices:['variant_context']}
+        const history = [{id:'question-about-source', role:'assistant', text:'请选择取材方式'}]
+        const saved = {id:'source-choice', role:'user', text:'换背景'}
+        const oldReply = {id:'old-reply', role:'assistant', text:'上一轮出题完成', batch_id:'old-batch'}
+        const newReply = {id:'new-reply', role:'assistant', text:'另一标签页已生成新批次', batch_id:'new-batch'}
+        const confirm = {id:'new-approval', action:'delete', entity:'favorites', entity_label:'收藏',
+          affected:1, samples:['另一标签页选中的收藏'], explanation:'另一标签页发起审批'}
+        h.backend.getChatSession = () => h.latestPublished ? {
+          ...session, mode:'data', pending_confirmation:confirm, pending_source_clarification:null,
+          messages:[...history, saved, oldReply, newReply, {id:'approval', role:'assistant', text:'请确认操作'}],
+        } : { ...session, mode:'generate', pending_source_clarification:clarification, messages:history }
+        h.backend.sendChatMessage = () => { throw new TypeError('发送响应丢失') }
+        h.backend.getChatTurn = () => {
+          if (recovery === 'manual' && !h.allowStatusRead) throw new TypeError('状态暂不可用')
+          h.latestPublished = true
+          return {status:'done', execution_finished:true, user_message:saved, result:h.chatReply({
+            reply:oldReply.text, assistant_message_id:oldReply.id, batch_id:oldReply.batch_id,
+            questions:[{id:'old-question', stem:'旧回执中的题'}],
+          })}
+        }
+        h.backend.listQuestions = ({batch_id}) => ({items:batch_id === newReply.batch_id
+          ? [{id:'new-question', stem:'最后一批的题'}] : []})
+        await window.mergeApp.openSession(session)
+      }, {session, recovery})
+      await page.getByLabel('出题意图').selectOption('variant_context')
+      await page.getByRole('button', {name:'发送', exact:true}).click()
+      if (recovery === 'manual') {
+        const check = page.getByRole('button', {name:'查看发送状态'})
+        await check.waitFor()
+        await page.evaluate(() => { window.mergeHarness.allowStatusRead = true })
+        await check.click()
+        await check.waitFor({state:'hidden'})
+      }
+      await page.getByText('另一标签页已生成新批次', {exact:true}).waitFor()
+      await page.waitForFunction(() => !window.mergeApp.botThinking && !window.mergeApp.checkingChatStatus)
+      assert.deepEqual(await page.evaluate(() => {
+        const { calls } = window.mergeHarness
+        const app = window.mergeApp
+        return {
+          confirmation:app.pendingConfirm?.id ?? null, mode:app.sessionMode,
+          pendingSource:app.pendingSourceClarification,
+          questions:app.questions.map(question => question.id),
+          queriedBatches:calls.filter(call => call.name === 'listQuestions' && call.args[0].batch_id)
+            .map(call => call.args[0].batch_id),
+          sends:calls.filter(call => call.name === 'sendChatMessage').length,
+        }
+      }), {confirmation:'new-approval', mode:'data', pendingSource:null, questions:['new-question'],
+        queriedBatches:['new-batch'], sends:1})
+      await page.getByRole('alertdialog', {name:'高危操作确认'}).getByText('另一标签页选中的收藏').waitFor()
     }, 'attachments')
   }
 

@@ -72,7 +72,8 @@ export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
     selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
-    mode, setMode, sessionMode, modeSuggested, modeVisible, messages, confirmBusy, pendingConfirm,
+    mode, setMode, sessionMode, modeSuggested, modeSuggestionId, modeVisible, messages, confirmBusy, pendingConfirm,
+    pendingSourceClarification, sourceChoiceReady,
     sessionLoading, questionsClearing, generating, generationRecoveryError,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
@@ -83,7 +84,8 @@ export default function ChatInput() {
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
   const showSource = !revising && isGenerationMode(mode) && Boolean(selectedDocId)
-  const canSend = (inputDraft.trim().length > 0 || (!revising && chatAttachments.length > 0))
+  const canSend = (inputDraft.trim().length > 0 || (!revising && (chatAttachments.length > 0
+    || (showSource && sourceChoiceReady))))
     && !interactionBusy && !chatStatusUnconfirmed && deepseekReady && !(showSource && chatSourceIssue)
 
   const submit = () => {
@@ -106,7 +108,8 @@ export default function ChatInput() {
       : next === 'generate' && isGenerationMode(sessionMode) ? sessionMode : next
     setMode(target)
     if (messages.length > 0 && (target !== sessionMode || target === modeSuggested)) {
-      void sendChat(`已切换到${CHAT_MODE_LABELS[target]}`, [], { switchOnly: true, mode: target })
+      void sendChat(`已切换到${CHAT_MODE_LABELS[target]}`, [], { switchOnly: true, mode: target,
+        modeSuggestionId: target === modeSuggested ? modeSuggestionId ?? undefined : undefined })
     }
   }
 
@@ -231,7 +234,9 @@ export default function ChatInput() {
                     className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
                   >
                     <option value="">用自然语言描述</option>
-                    {Object.entries(GENERATION_SOURCE_LABELS).map(([source, label]) => (
+                    {Object.entries(GENERATION_SOURCE_LABELS).filter(([source]) => !pendingSourceClarification
+                      || (isGenerationSourceMode(source) && pendingSourceClarification.choices.includes(source)))
+                      .map(([source, label]) => (
                       <option key={source} value={source}>{label}</option>
                     ))}
                   </select>

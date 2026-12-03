@@ -404,6 +404,7 @@ export interface GenerateBody {
   difficulty: Difficulty
   scope?: string
   source_mode?: GenerationSourceMode
+  allow_knowledge_only?: boolean
   doc_name?: string
   original_shortage_choice?: OriginalShortageChoice
   original_shortage_request_id?: string
@@ -1142,6 +1143,8 @@ export interface BackendChatDetail {
   pending_original_shortage_message_id?: string | null
   pending_confirmation?: ChatConfirm | null
   pending_mode_switch?: ChatMode | null
+  mode_suggestion_id?: string | null
+  pending_source_clarification?: PendingSourceClarification | null
   retryable_requests?: ApiRetryableChatRequest[]
   revision?: ApiQuestionRevision
 }
@@ -1198,7 +1201,14 @@ export interface ChatTurnError {
   message: string
 }
 
+export interface PendingSourceClarification {
+  id: string
+  choices: GenerationSourceMode[]
+}
+
 export interface ChatMessageResult extends Omit<ChatReply, 'questions'> {
+  mode_suggestion_id?: string | null
+  pending_source_clarification?: PendingSourceClarification | null
   assistant_message_id?: string | null
   questions: ApiQuestion[]
   revision?: ApiQuestionRevision
@@ -1226,9 +1236,15 @@ export async function sendChatMessage(
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
-  options?: { retryOf?: string; revisionVersion?: number; sourceMode?: GenerationSourceMode },
+  options?: {
+    retryOf?: string
+    revisionVersion?: number
+    sourceMode?: GenerationSourceMode
+    sourceClarificationId?: string
+    modeSuggestionId?: string
+  },
 ): Promise<ChatMessageResult> {
-  const { retryOf, revisionVersion, sourceMode } = options ?? {}
+  const { retryOf, revisionVersion, sourceMode, sourceClarificationId, modeSuggestionId } = options ?? {}
   const files = attachments.filter((attachment) => attachment instanceof File)
   const images = attachments.filter((attachment) => typeof attachment === 'string')
   if ((files.length || retryOf) && !requestId) {
@@ -1246,6 +1262,8 @@ export async function sendChatMessage(
         mode,
         switch_only: switchOnly,
         source_mode: sourceMode,
+        source_clarification_id: sourceClarificationId,
+        mode_suggestion_id: modeSuggestionId,
         request_id: requestId,
         ...(images.length ? { images } : {}),
       }

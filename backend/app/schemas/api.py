@@ -283,6 +283,13 @@ class ChatRetryableRequest(BaseModel):
 ChatMode = Literal["generate", "creative", "qa", "data"]
 
 
+class ChatSourceClarification(BaseModel):
+    """The current generation turn awaiting a source selection."""
+
+    id: UUID
+    choices: list[SourceMode]
+
+
 class ChatSessionDetailResponse(BaseModel):
     """恢复会话时同时恢复服务端模式，避免发送时隐式切换。"""
 
@@ -295,6 +302,8 @@ class ChatSessionDetailResponse(BaseModel):
     retryable_requests: list[ChatRetryableRequest] = Field(default_factory=list)
     pending_confirmation: "ChatOperationPreview | None" = None
     pending_mode_switch: ChatMode | None = None
+    mode_suggestion_id: UUID | None = None
+    pending_source_clarification: ChatSourceClarification | None = None
     pending_original_shortage_message_id: str | None = None
     original_shortage: OriginalShortage | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -307,9 +316,11 @@ class ChatMessageMetadata(BaseModel):
     request_id: UUID | None = None
     revision_version: int | None = Field(default=None, ge=0)
     retry_of: UUID | None = None
+    source_clarification_id: UUID | None = None
+    mode_suggestion_id: UUID | None = None
     source_mode: SourceMode | None = None
     message: str = Field(
-        default="", max_length=2048, description="消息文本；仅发送附件或重试时可为空",
+        default="", max_length=2048, description="消息文本；发送附件、重试或回答取材追问时可为空",
     )
     existing_stems: list[str] = Field(default=[], max_length=200)
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
@@ -354,7 +365,19 @@ class ChatMessageBody(ChatMessageMetadata):
     @model_validator(mode="after")
     def require_content(self) -> Self:
         """新 JSON 轮次必须包含正文或图片。"""
-        if not self.message.strip() and not self.images and self.retry_of is None:
+        if self.source_clarification_id is not None and (
+            self.request_id is None or self.source_mode is None or self.message.strip()
+            or self.images or self.retry_of or self.switch_only or self.mode_suggestion_id
+            or self.revision_version is not None
+        ):
+            raise ValueError("取材确认需要请求标识、追问标识和单个来源选项")
+        if self.mode_suggestion_id is not None and (
+            self.request_id is None or not self.switch_only or self.retry_of or self.images
+            or self.revision_version is not None or "mode" not in self.model_fields_set
+        ):
+            raise ValueError("接受模式建议需要请求标识、建议标识和目标模式")
+        if not (self.message.strip() or self.images or self.retry_of
+                or self.source_clarification_id or self.mode_suggestion_id):
             raise ValueError("请提供消息文本或图片")
         return self
 
@@ -429,6 +452,8 @@ class ChatMessageResponse(BaseModel):
     slot_state: dict[str, object]
     original_shortage: OriginalShortage | None = None
     assistant_message_id: str | None = None
+    mode_suggestion_id: UUID | None = None
+    pending_source_clarification: ChatSourceClarification | None = None
     kind: Literal["reply", "mode_mismatch", "mode_confirm"]
     mode: Literal["generate", "creative", "qa", "data"]
     mode_changed: bool

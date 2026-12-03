@@ -63,6 +63,8 @@ function requestBody(value: unknown): api.GenerateBody | null {
   if (value.doc_name !== undefined && typeof value.doc_name !== 'string') return null
   const source = value.source_mode
   if (source !== undefined && !isGenerationSourceMode(source)) return null
+  const allowKnowledgeOnly = value.allow_knowledge_only
+  if (allowKnowledgeOnly !== undefined && typeof allowKnowledgeOnly !== 'boolean') return null
   const confirmationId = value.original_shortage_request_id
   if (confirmationId !== undefined && !isRequestId(confirmationId)) return null
   const choice = value.original_shortage_choice
@@ -86,7 +88,8 @@ function requestBody(value: unknown): api.GenerateBody | null {
     }
   }
   return { bank_id: value.bank_id, document_id: value.document_id, types, difficulty,
-    scope: value.scope, source_mode: source, original_shortage_choice: choice,
+    scope: value.scope, source_mode: source, allow_knowledge_only: allowKnowledgeOnly,
+    original_shortage_choice: choice,
     original_shortage_request_id: confirmationId, doc_name: value.doc_name,
     existing_stems: value.existing_stems,
     existing_questions: value.existing_questions === undefined ? undefined : existingQuestions }

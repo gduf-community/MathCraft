@@ -17,7 +17,7 @@ from app.models.ops_run import RunErrorCode
 from app.schemas.question import GenerateParams
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext
-from app.services.rag.chat_flow import ChatCanceled
+from app.services.rag.chat_flow import ChatCanceled, confirms_knowledge_only, repeats_source_prompt
 from app.services.rag.modes import MODES, mode_label
 from app.services.rag.question_gen import FailureCB
 
@@ -47,6 +47,8 @@ class ChatContext:
     extracted_slots: dict | None = None
     qa_source: RetrievalSource = "simplified"
     has_original: bool = False
+    source_selection: bool = False
+    screenshot_message_id: str | None = None
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -72,6 +74,7 @@ def run_generate(ctx: ChatContext) -> dict:
         attachment_context=ctx.attachment_context,
         source_mode=ctx.source_mode,
         resuming_originals=ctx.resuming_originals,
+        screenshot_message_id=ctx.screenshot_message_id,
     )
 
 
@@ -98,6 +101,7 @@ def run_creative(ctx: ChatContext) -> dict:
         attachment_context=ctx.attachment_context,
         source_mode=ctx.source_mode,
         resuming_originals=ctx.resuming_originals,
+        screenshot_message_id=ctx.screenshot_message_id,
     )
 
 
@@ -150,6 +154,13 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
         return run_generate(ctx)
     if mode == "qa":
         return run_qa(ctx)
+    if mode != "data" and (
+        ctx.source_selection
+        or confirms_knowledge_only(ctx.slot_state, ctx.message, ctx.source_mode)
+        or repeats_source_prompt(ctx.slot_state, ctx.message, ctx.source_mode)
+    ):
+        execute = run_creative if mode == "creative" else run_generate
+        return execute(replace(ctx, extracted_slots={}))
     plan = plan_turn(ctx, mode)
     if mode == "data":
         if "clarification" in plan:

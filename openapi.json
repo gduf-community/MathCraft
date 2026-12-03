@@ -5381,8 +5381,8 @@
         "tags": [
           "chat"
         ],
-        "summary": "Send Message",
-        "description": "认领会话后收录附件，最后发布 Agent 回复和业务结果。",
+        "summary": "发送对话消息、确认取材或接受模式建议",
+        "description": "发送消息、回答取材追问或接受模式建议。",
         "operationId": "send_message_api_chat_sessions__session_id__messages_post",
         "parameters": [
           {
@@ -5423,7 +5423,7 @@
             }
           },
           "409": {
-            "description": "请求已受理或当前会话正在处理消息",
+            "description": "请求进行中、会话繁忙或待确认事项已更新",
             "content": {
               "application/json": {
                 "schema": {
@@ -5465,6 +5465,7 @@
         },
         "requestBody": {
           "required": true,
+          "description": "取材追问可只提交 request_id、source_clarification_id 和 source_mode。接受模式建议时提供 request_id、switch_only、目标 mode 和 mode_suggestion_id。",
           "content": {
             "application/json": {
               "schema": {
@@ -9449,6 +9450,28 @@
             ],
             "title": "Assistant Message Id"
           },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode Suggestion Id"
+          },
+          "pending_source_clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatSourceClarification"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "type": "string",
             "enum": [
@@ -10055,6 +10078,28 @@
             ],
             "title": "Pending Mode Switch"
           },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode Suggestion Id"
+          },
+          "pending_source_clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatSourceClarification"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending_original_shortage_message_id": {
             "anyOf": [
               {
@@ -10176,6 +10221,35 @@
         ],
         "title": "ChatSessionSummaryResponse",
         "description": "侧栏历史会话的展示字段。"
+      },
+      "ChatSourceClarification": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "choices": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "original",
+                "variant_data",
+                "variant_context",
+                "new"
+              ]
+            },
+            "type": "array",
+            "title": "Choices"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "choices"
+        ],
+        "title": "ChatSourceClarification",
+        "description": "The current generation turn awaiting a source selection."
       },
       "CurrentPasswordBody": {
         "properties": {
@@ -14423,6 +14497,32 @@
             "default": null,
             "title": "Retry Of"
           },
+          "source_clarification_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Clarification Id"
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode Suggestion Id"
+          },
           "source_mode": {
             "anyOf": [
               {
@@ -14443,7 +14543,7 @@
           },
           "message": {
             "default": "",
-            "description": "消息文本；仅发送附件或重试时可为空",
+            "description": "消息文本；发送附件、重试或回答取材追问时可为空",
             "maxLength": 2048,
             "title": "Message",
             "type": "string"
@@ -14530,6 +14630,32 @@
             "default": null,
             "title": "Retry Of"
           },
+          "source_clarification_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Clarification Id"
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode Suggestion Id"
+          },
           "source_mode": {
             "anyOf": [
               {
@@ -14550,7 +14676,7 @@
           },
           "message": {
             "default": "",
-            "description": "消息文本；仅发送附件或重试时可为空",
+            "description": "消息文本；发送附件、重试或回答取材追问时可为空",
             "maxLength": 2048,
             "title": "Message",
             "type": "string"

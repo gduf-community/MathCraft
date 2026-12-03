@@ -2,6 +2,8 @@
 import base64
 import importlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -10,7 +12,7 @@ from pydantic import ValidationError
 
 from app.api import chat
 from approval_helpers import stub_data_model
-from app.models import BankMember, ChatApproval, Document, Paper, User
+from app.models import BankMember, ChatApproval, ChatRequest, Document, Paper, User
 from app.models.chat import ChatSession
 from app.models.base import new_id
 from app.schemas.api import ChatMessageBody
@@ -184,6 +186,234 @@ def test_history_restores_and_clears_pending_text_mode_switch(client, teacher, c
     assert "接着处理" in switched.json()["reply"]
     assert skill.run.call_args.args[0].message == message
     assert client.get(base, headers=teacher).json()["pending_mode_switch"] is None
+
+
+def test_latest_text_suggestion_owns_its_mode_and_input(client, teacher, chat_context, monkeypatch):
+    _, _, session_id, _ = chat_context
+    base = f"/api/chat/sessions/{session_id}"
+    first_text, second_text = "解释这个定义", "统计我的收藏"
+    directions = {first_text: "qa", second_text: "data"}
+    monkeypatch.setattr(chat, "detect_intent", lambda text, *a, **kw: {
+        "intent": directions[text], "confidence": "high",
+    })
+    skill = Mock()
+    skill.run.return_value = {"reply": "已统计收藏", "done": True}
+    get_skill = Mock(return_value=skill)
+    monkeypatch.setattr(chat, "get_skill", get_skill)
+
+    first = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "message": first_text, "mode": "generate",
+    })
+    second = client.post(f"{base}/messages", headers=teacher, json={
+        "message": second_text, "mode": "generate",
+    })
+    assert first.json()["suggested_template"] == "qa"
+    assert second.json()["suggested_template"] == "data"
+    detail = client.get(base, headers=teacher).json()
+    suggestion_id = second.json()["mode_suggestion_id"]
+    assert detail["mode_suggestion_id"] == suggestion_id
+    assert detail["pending_mode_switch"] == "data"
+
+    old = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "switch_only": True, "mode": "qa",
+        "mode_suggestion_id": first.json()["mode_suggestion_id"],
+    })
+    assert old.status_code == 409, old.text
+    get_skill.assert_not_called()
+    assert client.get(base, headers=teacher).json()["mode_suggestion_id"] == suggestion_id
+
+    accept = {"request_id": str(uuid4()), "switch_only": True, "mode": "data",
+              "mode_suggestion_id": suggestion_id}
+    switched = client.post(f"{base}/messages", headers=teacher, json=accept)
+    assert switched.status_code == 200, switched.text
+    get_skill.assert_called_once_with("data")
+    assert skill.run.call_args.args[0].message == second_text
+    assert client.post(f"{base}/messages", headers=teacher, json=accept).json() == switched.json()
+    assert skill.run.call_count == 1
+    detail = client.get(base, headers=teacher).json()
+    assert detail["mode_suggestion_id"] is None
+    assert [m["text"] for m in detail["messages"] if m["role"] == "user"] == [first_text, second_text]
+
+
+@pytest.mark.parametrize("use_retry", [False, True])
+def test_suggestion_can_resume_only_once_after_a_canceled_attempt(
+    client, teacher, chat_context, monkeypatch, use_retry,
+):
+    _, _, session_id, _ = chat_context
+    base = f"/api/chat/sessions/{session_id}"
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "data", "confidence": "high",
+    })
+    proposed = client.post(f"{base}/messages", headers=teacher, json={"message": "统计我的收藏"})
+    assert proposed.status_code == 200, proposed.text
+    suggestion_id = proposed.json()["mode_suggestion_id"]
+    entered, release = Event(), Event()
+    calls = []
+
+    def run(ctx):
+        calls.append(ctx.message)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(15)
+        return {"reply": "已统计收藏", "done": True}
+
+    monkeypatch.setattr(chat, "get_skill", lambda mode: Mock(run=run))
+    target = str(uuid4())
+    accept = {"switch_only": True, "mode": "data", "mode_suggestion_id": suggestion_id}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(client.post, f"{base}/messages", headers=teacher,
+                                  json={**accept, "request_id": target})
+        try:
+            assert entered.wait(15)
+            cancel = client.post(f"{base}/cancel", headers=teacher, params={"request_id": target})
+            assert cancel.status_code == 202, cancel.text
+        finally:
+            release.set()
+        assert pending.result(timeout=15).json()["reply"] == chat.chat_flow.PAUSED_REPLY
+    detail = client.get(base, headers=teacher).json()
+    assert detail["mode_suggestion_id"] == suggestion_id
+    assert [r["request_id"] for r in detail["retryable_requests"]] == [target]
+
+    continuation = {"retry_of": target} if use_retry else accept
+    continued = client.post(f"{base}/messages", headers=teacher,
+                            json={**continuation, "request_id": str(uuid4())})
+    assert continued.status_code == 200, continued.text
+    detail = client.get(base, headers=teacher).json()
+    assert detail["mode_suggestion_id"] is None
+    assert detail["retryable_requests"] == []
+    stale_retry = client.post(f"{base}/messages", headers=teacher,
+                              json={"request_id": str(uuid4()), "retry_of": target})
+    assert stale_retry.status_code == 409, stale_retry.text
+    assert "CHAT_RETRY_UNAVAILABLE" in stale_retry.text
+    assert calls == ["统计我的收藏", "统计我的收藏"]
+
+
+def test_legacy_pending_text_uses_the_verified_original_suggestion(
+    client, teacher, chat_context, db, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    base = f"/api/chat/sessions/{session_id}"
+    original_id = str(uuid4())
+    message = "统计我的收藏"
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "data", "confidence": "high",
+    })
+    proposed = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": original_id, "message": message,
+    })
+    assert proposed.status_code == 200, proposed.text
+    original_message_id = proposed.json()["user_message"]["id"]
+    session = db.get(ChatSession, session_id)
+    session.slot_state_json = "{}"
+    session.pending_message = message
+    receipt = db.get(ChatRequest, (session_id, original_id))
+    result = json.loads(receipt.result_json)
+    result.pop("mode_suggestion_id")
+    result.pop("user_message")
+    receipt.result_json = json.dumps(result)
+    receipt.user_message_id = None
+    db.commit()
+
+    detail = client.get(base, headers=teacher).json()
+    assert detail["pending_mode_switch"] == "data"
+    suggestion_id = detail["mode_suggestion_id"]
+    assert suggestion_id
+    assert client.get(base, headers=teacher).json()["mode_suggestion_id"] == suggestion_id
+    skill = Mock()
+    skill.run.return_value = {"reply": "已统计收藏", "done": True}
+    monkeypatch.setattr(chat, "get_skill", lambda mode: skill)
+    continued = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "switch_only": True, "mode": "data",
+        "mode_suggestion_id": suggestion_id,
+    })
+    assert continued.status_code == 200, continued.text
+    assert continued.json()["user_message"]["id"] == original_message_id
+    assert skill.run.call_args.args[0].message == message
+    assert client.get(base, headers=teacher).json()["pending_mode_switch"] is None
+
+
+def test_source_choice_can_continue_without_text_or_replaying_the_conflict(
+    client, teacher, chat_context, sdk_model, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    base = f"/api/chat/sessions/{session_id}"
+    message = "两道中等导数计算题，换背景"
+    quota = {"type": "compute", "count": 2, "difficulty": "中"}
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "generate", "confidence": "high",
+    })
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [quota], "scope": "导数", "source_mode": "variant_context",
+    }})
+    original = {"mode": "generate", "message": message, "source_mode": "original"}
+    first = client.post(f"{base}/messages", headers=teacher, json=original)
+    assert first.status_code == 200, first.text
+    clarification = first.json()["pending_source_clarification"]
+    assert client.get(base, headers=teacher).json()["pending_source_clarification"] == clarification
+    repeated = client.post(f"{base}/messages", headers=teacher, json={"message": message})
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["pending_source_clarification"] == clarification
+    assert not repeated.json()["done"]
+    empty = client.post(f"{base}/messages", headers=teacher, json={"source_mode": "original"})
+    assert empty.status_code == 422, empty.text
+
+    before = len(sdk_model.calls)
+    choose = {"request_id": str(uuid4()), "source_clarification_id": clarification["id"],
+              "source_mode": "original"}
+    selected = client.post(f"{base}/messages", headers=teacher, json=choose)
+    assert selected.status_code == 200, selected.text
+    assert len(sdk_model.calls) == before
+    assert selected.json()["pending_source_clarification"] is None
+    assert selected.json()["slot_state"]["types"] == [quota]
+    assert selected.json()["user_message"]["text"] == "取教材原题"
+    assert client.post(f"{base}/messages", headers=teacher, json=choose).json() == selected.json()
+    stale = client.post(f"{base}/messages", headers=teacher, json={
+        **choose, "request_id": str(uuid4()),
+    })
+    assert stale.status_code == 409, stale.text
+
+
+def test_exact_parent_consent_bypasses_intent_and_sdk_planning(
+    client, teacher, chat_context, db, sdk_model, monkeypatch,
+):
+    from app.services.rag import chat_flow, sdk_tools
+
+    _, _, session_id, _ = chat_context
+    url = f"/api/chat/sessions/{session_id}/messages"
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 2, "difficulty": "中"}],
+        "scope": "导数", "source_mode": "variant_context",
+    }})
+    captured = []
+    directives = []
+
+    def generate(params, *args, **kwargs):
+        directives.append(kwargs["directive"])
+        captured.append(params)
+        if not params.allow_knowledge_only:
+            raise chat_flow.ParentRequired("导数", original_unavailable=False)
+        return []
+
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(chat.question_gen, "generate_questions", generate)
+    first = client.post(url, headers=teacher, json={"message": "换背景出两道中等导数计算题"})
+    assert first.status_code == 200, first.text
+    assert first.json()["slot_state"]["parent_confirmation_pending"]
+    session = db.get(ChatSession, session_id)
+    session.slot_state_json = json.dumps({**first.json()["slot_state"], "image_note": "之前截图的构型"})
+    db.commit()
+    intent = Mock(side_effect=AssertionError("确认不需要意图分类"))
+    monkeypatch.setattr(chat, "detect_intent", intent)
+    planner = Mock(return_value="普通文字，没有工具结果")
+    monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", planner)
+    confirmed = client.post(url, headers=teacher, json={"message": "同意只按知识点创新。"})
+    assert confirmed.status_code == 200, confirmed.text
+    planner.assert_not_called()
+    intent.assert_not_called()
+    assert len(captured) >= 2 and all(params.allow_knowledge_only for params in captured[1:])
+    assert captured[1].source_mode == "new" and captured[1].scope == "导数"
+    assert captured[1].types == captured[0].types
+    assert all(directive == chat_flow.CREATIVE_SYSTEM_EXTRA for directive in directives[1:])
 
 
 @pytest.mark.parametrize("stored,selected", [("creative", "generate"), ("generate", "creative"),

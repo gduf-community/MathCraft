@@ -204,7 +204,8 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       const h = window.mergeHarness
       h.sessions = ['generate', 'creative'].map(mode => ({session_id:mode, mode, title:mode,
         bank_id:'bank-A', document_id:'doc-bank-A'}))
-      h.backend.getChatSession = () => ({mode:'generate', pending_mode_switch:'creative', messages:[
+      h.backend.getChatSession = () => ({mode:'generate', pending_mode_switch:'creative',
+        mode_suggestion_id:'creative-suggestion', messages:[
         {id:'old-user', role:'user', text:'请参考附件命题'}, {id:'ask', role:'assistant', text:'请切换模式'},
       ]})
       h.generation++
@@ -226,6 +227,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     assert.equal(request[0], 'generate')
     assert.deepEqual(request.slice(4, 7), [[], 'creative', true])
     assert.equal(request[8]?.sourceMode, undefined)
+    assert.equal(request[8]?.modeSuggestionId, 'creative-suggestion')
   }, 'history')
 
   await providerCase('empty restored QA session keeps the controller visible with QA selected', async page => {
@@ -754,11 +756,12 @@ export async function runGenerationTaskCases({providerCase, settleRender}) {
         h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
         h.held.getGenerationProgress = true
         void window.generationTask.start(body).catch(error => { h.startError = error.message })
-      }, {body, replayStatus})
+      }, {body:{...body, allow_knowledge_only:true}, replayStatus})
       await page.waitForFunction(status => status ? !!window.mergeHarness.startError : window.mergeHarness.pending.getGenerationProgress?.length === 1, replayStatus)
       const calls = await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'startGeneration').map(c => c.args[0]))
       assert.equal(calls.length, 2)
       assert.deepEqual(calls[0], calls[1])
+      assert.equal(calls[0].allow_knowledge_only, true)
       if (replayStatus) {
         assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).rejected), true)
       }

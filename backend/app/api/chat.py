@@ -4,7 +4,7 @@ import logging
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
@@ -65,6 +65,7 @@ from app.services.rag.slots import normalize_difficulty_slots
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 LEGACY_APPROVAL_SCAN_LIMIT = 32
+_MODE_SUGGESTION = "pending_mode_suggestion"
 WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
 
 
@@ -74,11 +75,19 @@ class _TurnState:
 
     slots: dict
     mode: str
-    pending_message: str | None
-    pending_images: list[str]
-    pending_user_message_id: str | None
     auth_version: int
     preserve_session_state: bool = False
+    mode_suggestion: "_ModeSuggestion | None" = None
+    continuing_mode_suggestion: bool = False
+
+
+class _ModeSuggestion(BaseModel):
+    """The target and frozen input of one published suggestion."""
+
+    id: UUID
+    mode: ChatMode
+    message_id: str
+    body: ChatMessageMetadata
 
 
 class _AttachmentTurnInput(BaseModel):
@@ -88,6 +97,7 @@ class _AttachmentTurnInput(BaseModel):
     slot_state: dict[str, object]
     session_mode: str | None
     include_history: bool = True
+    mode_suggestion_id: UUID | None = None
     preserve_session_state: bool = False
 
 
@@ -206,7 +216,7 @@ def _begin_run(
     if s.question_revision_json is not None:
         revision = chat_question_revision.RevisionState.model_validate_json(s.question_revision_json)
         chat_question_revision.require_version(revision, revision_version)
-    retry_source = _retry_source(db, session_id, retry_of) if retry_of else None
+    retry_source = _retry_source(db, s, retry_of) if retry_of else None
     retry_input = _retry_input(retry_source, s) if retry_source is not None else None
     if request_id is None:
         generation.validate_resources(db, user_id, s.bank_id, s.document_id)
@@ -224,7 +234,8 @@ def _begin_run(
     return s
 
 
-def _retry_source(db: Session, session_id: str, request_id: str) -> ChatRequest:
+def _retry_source(db: Session, session: ChatSession, request_id: str) -> ChatRequest:
+    session_id = session.id
     source = db.get(ChatRequest, (session_id, request_id))
     if source is None:
         raise AppError("CHAT_REQUEST_NOT_FOUND", "对话请求不存在", 404)
@@ -235,13 +246,22 @@ def _retry_source(db: Session, session_id: str, request_id: str) -> ChatRequest:
             or source.execution_finished_at is None
             or source.status not in ("failed", "interrupted", "canceled")):
         raise AppError("CHAT_RETRY_UNAVAILABLE", "此请求当前无法重试", 409)
+    if not _can_retry_frozen_suggestion(
+        source.input_json, _current_mode_suggestion(db, session, _read_slots(session)),
+    ):
+        raise AppError("CHAT_RETRY_UNAVAILABLE", "此请求当前无法重试", 409)
     return source
+
+
+def _can_retry_frozen_suggestion(input_json: str, active: _ModeSuggestion | None) -> bool:
+    suggestion_id = _AttachmentTurnInput.model_validate_json(input_json).mode_suggestion_id
+    return suggestion_id is None or (active is not None and suggestion_id == active.id)
 
 
 def _retry_input(source: ChatRequest, session: ChatSession) -> _AttachmentTurnInput:
     assert source.input_json is not None and source.execution_finished_at is not None
     frozen = _AttachmentTurnInput.model_validate_json(source.input_json)
-    if (session.last_message_at is not None
+    if (frozen.mode_suggestion_id is None and session.last_message_at is not None
             and session.last_message_at > source.execution_finished_at):
         frozen.preserve_session_state = True
     return frozen
@@ -340,7 +360,8 @@ def _end_failed_run(
 def _paused_response(session: ChatSession | None) -> ChatMessageResponse:
     return ChatMessageResponse.model_validate({
         "reply": chat_flow.PAUSED_REPLY, "questions": [], "done": False, "batch_id": None,
-        "slot_state": normalize_difficulty_slots(json.loads(session.slot_state_json or "{}")) if session else {},
+        "slot_state": normalize_difficulty_slots(_public_slots(json.loads(session.slot_state_json or "{}")))
+        if session else {},
         "kind": "reply", "mode": _normalize_stored_mode(session.mode if session else None),
         "mode_changed": False, "suggested_template": None, "confirm": None,
     })
@@ -524,14 +545,17 @@ def create_question_revision_session(
     return response
 
 
-def _retryable_requests(db: Session, session_id: str) -> list[ChatRetryableRequest]:
+def _retryable_requests(
+    db: Session, session_id: str, suggestion: _ModeSuggestion | None,
+) -> list[ChatRetryableRequest]:
     successor = aliased(ChatRequest)
     has_retry = select(successor.request_id).where(
         successor.session_id == ChatRequest.session_id,
         successor.retry_of == ChatRequest.request_id,
     ).exists()
     rows = db.execute(select(
-        ChatRequest.user_message_id, ChatRequest.request_id, ChatRequest.status, ChatRequest.error_json,
+        ChatRequest.user_message_id, ChatRequest.request_id, ChatRequest.status,
+        ChatRequest.error_json, ChatRequest.input_json,
     ).where(
         ChatRequest.session_id == session_id, ChatRequest.user_message_id.is_not(None),
         ChatRequest.input_json.is_not(None), ChatRequest.execution_finished_at.is_not(None),
@@ -544,6 +568,8 @@ def _retryable_requests(db: Session, session_id: str) -> list[ChatRetryableReque
     }
     latest: dict[str, ChatRetryableRequest] = {}
     for row in rows:
+        if not _can_retry_frozen_suggestion(row.input_json, suggestion):
+            continue
         error = ChatRequestError.model_validate_json(row.error_json) if row.error_json else None
         latest[row.user_message_id] = ChatRetryableRequest(
             user_message_id=row.user_message_id, request_id=UUID(row.request_id),
@@ -574,21 +600,65 @@ def _pending_confirmation(db: Session, session: ChatSession) -> ChatOperationPre
     return None
 
 
-def _pending_mode_switch(db: Session, session: ChatSession) -> ChatMode | None:
-    if session.pending_user_message_id is None and session.pending_message is None:
-        return None
-    latest = db.scalar(select(ChatRequest.result_json).where(
-        ChatRequest.session_id == session.id, ChatRequest.status == "done",
-        ChatRequest.user_message_id == session.pending_user_message_id,
-        ChatRequest.result_json.is_not(None),
-    ).order_by(ChatRequest.execution_finished_at.desc()).limit(1))
-    if latest is None:
-        return None
-    result = ChatMessageResponse.model_validate_json(latest)
-    if result.kind == "mode_mismatch" and result.suggested_template not in (None, "none"):
-        return result.suggested_template
+def _read_slots(session: ChatSession) -> dict:
+    slots = json.loads(session.slot_state_json or "{}")
+    if slots.get("source_clarification_pending") and not slots.get("source_clarification_id"):
+        slots["source_clarification_id"] = str(uuid5(NAMESPACE_URL, f"mathcraft:chat-source:{session.id}"))
+    return slots
+
+
+def _mode_suggestion(slots: dict) -> _ModeSuggestion | None:
+    if data := slots.get(_MODE_SUGGESTION):
+        return _ModeSuggestion.model_validate(data)
     return None
 
+
+def _public_slots(slots: dict) -> dict:
+    return {key: value for key, value in slots.items()
+            if key not in (_MODE_SUGGESTION, "source_conflict_message")}
+
+
+def _current_mode_suggestion(
+    db: Session, session: ChatSession, slots: dict,
+) -> _ModeSuggestion | None:
+    current = _mode_suggestion(slots)
+    if current is not None:
+        return current
+    message_id = session.pending_user_message_id
+    if message_id is None and session.pending_message is None:
+        return None
+    receipt = db.execute(select(
+        ChatRequest.request_id, ChatRequest.result_json, ChatRequest.input_json,
+    ).where(
+        ChatRequest.session_id == session.id, ChatRequest.status == "done",
+        ChatRequest.user_message_id == message_id, ChatRequest.result_json.is_not(None),
+    ).order_by(ChatRequest.execution_finished_at.desc(), ChatRequest.request_id).limit(1)).first()
+    if receipt is None:
+        return None
+    result = ChatMessageResponse.model_validate_json(receipt.result_json)
+    if result.kind != "mode_mismatch" or result.suggested_template in (None, "none"):
+        return None
+    if message_id is None:
+        recent = list(db.scalars(select(ChatMessage).where(
+            ChatMessage.session_id == session.id,
+        ).order_by(ChatMessage.created_at.desc(),
+                   case((ChatMessage.role == "assistant", 1), else_=0).desc(),
+                   ChatMessage.id.desc()).limit(2)))
+        if (len(recent) != 2 or recent[0].role != "assistant" or recent[0].content != result.reply
+                or recent[1].role != "user" or recent[1].content != session.pending_message):
+            return None
+        message_id = recent[1].id
+        frozen_body = ChatMessageMetadata(
+            message=recent[1].content, images=json.loads(session.pending_images_json or "[]"),
+        )
+    elif receipt.input_json is None:
+        return None
+    else:
+        frozen_body = _AttachmentTurnInput.model_validate_json(receipt.input_json).body
+    return _ModeSuggestion(
+        id=uuid5(NAMESPACE_URL, f"mathcraft:mode-suggestion:{session.id}:{receipt.request_id}"),
+        mode=result.suggested_template, message_id=message_id, body=frozen_body,
+    )
 
 @router.get("/sessions/{session_id}", response_model=ChatSessionDetailResponse)
 def get_session(
@@ -624,8 +694,9 @@ def get_session(
         ).all()
     attachments = _attachment_metadata(db, s.id)
     mode = _normalize_stored_mode(s.mode)
-    slots = json.loads(s.slot_state_json or "{}")
+    slots = _read_slots(s)
     shortage = slots.get("original_shortage_pending")
+    suggestion = _current_mode_suggestion(db, s, slots)
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": mode,
@@ -636,9 +707,12 @@ def get_session(
         "messages": [
             _history_message(m, attachments.get(m.id, [])) for m in messages
         ],
-        "retryable_requests": _retryable_requests(db, s.id),
+        "retryable_requests": _retryable_requests(db, s.id, suggestion),
         "pending_confirmation": _pending_confirmation(db, s),
-        "pending_mode_switch": _pending_mode_switch(db, s),
+        "pending_mode_switch": suggestion.mode if suggestion else None,
+        "mode_suggestion_id": suggestion.id if suggestion else None,
+        "pending_source_clarification": chat_flow.pending_source_clarification(slots)
+        if product_mode(mode) == "generate" else None,
     }
 
 
@@ -656,6 +730,10 @@ _MULTIPART_PAYLOAD_LIMIT = 16 * 1024 * 1024
 _MULTIPART_LIMIT = 25 * 1024 * 1024 + _MULTIPART_PAYLOAD_LIMIT + 64 * 1024
 _MESSAGE_REQUEST_BODY = {
     "required": True,
+    "description": (
+        "取材追问可只提交 request_id、source_clarification_id 和 source_mode。"
+        "接受模式建议时提供 request_id、switch_only、目标 mode 和 mode_suggestion_id。"
+    ),
     "content": {
         "application/json": {"schema": {"$ref": "#/components/schemas/ChatMessageBody"}},
         "multipart/form-data": {
@@ -704,8 +782,6 @@ async def _message_input(
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type in ("", "application/json"):
         body = _decode_message(await request.body(), ChatMessageBody)
-        if not (body.message.strip() or body.images or body.switch_only or body.retry_of):
-            raise AppError("VALIDATION_ERROR", "请提供消息文本或附件", 422)
         if body.retry_of and (not body.request_id or body.switch_only or body.images
                               or body.message.strip()):
             raise AppError("VALIDATION_ERROR", "重试需要新的 request_id 和原请求标识", 422)
@@ -733,7 +809,8 @@ async def _message_input(
                 or len(form.multi_items()) != len(files) + 1):
             raise AppError("VALIDATION_ERROR", "请提供消息参数和有效附件", 422)
         body = _decode_message(payload, ChatMessageMetadata)
-        if not body.request_id or body.images or body.switch_only or body.retry_of:
+        if (not body.request_id or body.images or body.switch_only or body.retry_of
+                or body.source_clarification_id or body.mode_suggestion_id):
             raise AppError("VALIDATION_ERROR", "上传附件需要 request_id 和原始文件", 422)
         yield _MessageInput(body, files)
     finally:
@@ -742,10 +819,11 @@ async def _message_input(
 
 @router.post(
     "/sessions/{session_id}/messages", response_model=ChatMessageResponse,
+    summary="发送对话消息、确认取材或接受模式建议",
     response_model_exclude_unset=True,
     openapi_extra={"requestBody": _MESSAGE_REQUEST_BODY},
     responses={
-        409: {"model": ErrorResponse, "description": "请求已受理或当前会话正在处理消息"},
+        409: {"model": ErrorResponse, "description": "请求进行中、会话繁忙或待确认事项已更新"},
         413: {"model": ErrorResponse, "description": "附件体积超出限制"},
         415: {"model": ErrorResponse, "description": "请求内容类型不可用"},
         422: {"model": ErrorResponse, "description": "请求参数或附件无法读取"},
@@ -758,7 +836,7 @@ def send_message(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatMessageResponse:
-    """认领会话后收录附件，最后发布 Agent 回复和业务结果。"""
+    """发送消息、回答取材追问或接受模式建议。"""
     body = incoming.body
     if body.images and body.request_id is None and not body.switch_only:
         body = body.model_copy(update={"request_id": uuid4()})
@@ -799,7 +877,8 @@ def send_message(
                 files=incoming.files,
             )
     except AppError as exc:
-        if incoming.files or body.images or body.retry_of:
+        if (incoming.files or body.images or body.retry_of or body.source_clarification_id
+                or body.mode_suggestion_id):
             request_error = exc
         raise
     except chat_attachments.AttachmentError as exc:
@@ -877,14 +956,17 @@ def _save_attachment_message(
 
 def _freeze_attachment_input(
     body: ChatMessageMetadata, session: ChatSession, *, include_history: bool = True,
+    suggestion_id: UUID | None = None,
 ) -> _AttachmentTurnInput:
     return _AttachmentTurnInput(
         body=body.model_copy(update={
-            "images": [], "retry_of": None, "request_id": None, "switch_only": False,
+            "images": body.images if suggestion_id is not None else [],
+            "retry_of": None, "request_id": None, "switch_only": False,
+            "mode_suggestion_id": None, "source_clarification_id": None,
             "mode": body.mode if "mode" in body.model_fields_set else _normalize_stored_mode(session.mode),
         }),
-        slot_state=json.loads(session.slot_state_json or "{}"), session_mode=session.mode,
-        include_history=include_history,
+        slot_state=_read_slots(session), session_mode=session.mode,
+        include_history=include_history, mode_suggestion_id=suggestion_id,
     )
 
 
@@ -896,7 +978,7 @@ def _saved_attachment_input(
         images = chat_attachments.load_message_images(db, session_id, message_id)
     except FileNotFoundError as exc:
         raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始附件文件不存在", 404) from exc
-    return body.model_copy(update={"images": images, "request_id": request_id})
+    return body.model_copy(update={"images": images or body.images, "request_id": request_id})
 
 
 def _send_message(
@@ -959,30 +1041,22 @@ def _send_message(
             return _paused_turn(db, db.get(ChatSession, session_id, populate_existing=True), saved)
 
 
-def _resume_attachment_message(
+def _resume_message(
     db: Session, session_id: str, user_id: str, auth_version: int, run_id: str,
-    message_id: str, body: ChatMessageMetadata,
+    body: ChatMessageMetadata, suggestion: _ModeSuggestion,
 ) -> ChatMessageMetadata:
-    session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复附件")
-    source_input = db.scalar(select(ChatRequest.input_json).where(
-        ChatRequest.session_id == session_id, ChatRequest.user_message_id == message_id,
-        ChatRequest.input_json.is_not(None),
-    ).limit(1))
-    if source_input is None:
-        raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "找不到待恢复的附件消息", 404)
-    stored = _AttachmentTurnInput.model_validate_json(source_input)
-    resumed = stored.body.model_copy(update={"mode": body.mode})
+    session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复原消息")
+    resumed = suggestion.body.model_copy(update={"mode": body.mode})
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
         if request is None or request.run_id != run_id:
             raise ChatCanceled
-        request.user_message_id = message_id
+        request.user_message_id = suggestion.message_id
         request.input_json = _freeze_attachment_input(
-            resumed, session, include_history=False,
+            resumed, session, include_history=False, suggestion_id=suggestion.id,
         ).model_dump_json()
     db.commit()
-    return _saved_attachment_input(db, session_id, message_id, resumed, body.request_id)
-
+    return _saved_attachment_input(db, session_id, suggestion.message_id, resumed, body.request_id)
 
 def _run_message(
     db: Session, user: User, s: ChatSession, body: ChatMessageMetadata, api_key: str, run_id: str,
@@ -998,12 +1072,11 @@ def _run_message(
     has_original = doc.original_version is not None
     qa_source = "original" if has_original and not doc.simplified_version else "simplified"
     base_mode = retry_input.session_mode if retry_input is not None else s.mode
-    slots = retry_input.slot_state if retry_input is not None else json.loads(s.slot_state_json or "{}")
+    stored_slots = _read_slots(s)
+    slots = dict(retry_input.slot_state) if retry_input is not None else dict(stored_slots)
+    slots.pop(_MODE_SUGGESTION, None)
     state = _TurnState(
         slots=normalize_difficulty_slots(slots), mode=_normalize_stored_mode(base_mode),
-        pending_message=s.pending_message,
-        pending_images=json.loads(s.pending_images_json or "[]"),
-        pending_user_message_id=s.pending_user_message_id,
         auth_version=user.auth_version,
         preserve_session_state=retry_input.preserve_session_state if retry_input else False,
     )
@@ -1011,24 +1084,29 @@ def _run_message(
         return _run_question_revision(db, user, s, body, state, api_key, run_id)
 
     has_mode = base_mode in MODES
-    pending_message = state.pending_message if body.switch_only else None
-    pending_id = state.pending_user_message_id if body.switch_only else None
-    if not body.switch_only:
-        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
-    switch_continues = body.switch_only and (pending_message is not None or pending_id is not None)
     requested_mode = body.mode if "mode" in body.model_fields_set else state.mode
-    pending_target = _pending_mode_switch(db, s) if switch_continues else None
-    if pending_target and product_mode(pending_target) != product_mode(requested_mode):
-        switch_continues = False
-        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
+    suggestion = _current_mode_suggestion(db, s, stored_slots) if body.switch_only else None
+    if suggestion is not None and product_mode(suggestion.mode) != product_mode(requested_mode):
+        suggestion = None
+    if body.mode_suggestion_id is not None and (
+        suggestion is None or body.mode_suggestion_id != suggestion.id
+    ):
+        raise AppError("CHAT_MODE_SUGGESTION_STALE", "模式建议已更新，请重新查看会话", 409)
+    state.continuing_mode_suggestion = suggestion is not None or (
+        retry_input is not None and retry_input.mode_suggestion_id is not None
+    )
+    source_selection = body.source_clarification_id is not None
+    if source_selection:
+        pending_source = chat_flow.pending_source_clarification(state.slots)
+        if (product_mode(state.mode) != "generate" or product_mode(requested_mode) != "generate"
+                or pending_source is None or body.source_clarification_id != pending_source.id
+                or body.source_mode not in pending_source.choices):
+            raise AppError("CHAT_SOURCE_CLARIFICATION_STALE", "取材追问已更新，请重新查看会话", 409)
     mode_changed = product_mode(requested_mode) != product_mode(state.mode)
     state.mode = requested_mode
-    guard_skip = mode_changed and has_mode and not switch_continues
+    guard_skip = mode_changed and has_mode and not state.continuing_mode_suggestion
     if mode_changed:
         state.slots = {}
-        if not switch_continues:
-            state.pending_message, state.pending_images = None, []
-            state.pending_user_message_id = None
 
     def base_result(**overrides) -> dict:
         out = {"reply": "", "questions": [], "done": False, "slot_state": state.slots,
@@ -1043,19 +1121,13 @@ def _run_message(
     db.expunge(user)
     db.rollback()
     switch_prefix = ""
-    if body.switch_only and switch_continues:
-        if pending_id is not None:
-            body = _resume_attachment_message(
-                db, session_id, user_id, state.auth_version, run_id, pending_id,
-                body.model_copy(update={"mode": requested_mode}),
-            )
-            user_message_id, reuse_attachments = pending_id, True
-            use_selected_mode_if_blank = True
-        else:
-            body = body.model_copy(update={
-                "message": pending_message, "images": state.pending_images, "switch_only": False,
-            })
-        state.pending_message, state.pending_images, state.pending_user_message_id = None, [], None
+    if suggestion is not None:
+        body = _resume_message(
+            db, session_id, user_id, state.auth_version, run_id,
+            body.model_copy(update={"mode": requested_mode}), suggestion,
+        )
+        user_message_id, reuse_attachments = suggestion.message_id, True
+        use_selected_mode_if_blank = True
         switch_prefix = f"已切换到「{mode_label(state.mode)}」模式，接着处理你刚才的需求。\n\n"
     elif body.switch_only:
         result = base_result(
@@ -1100,22 +1172,29 @@ def _run_message(
         ).limit(12).all()[::-1]
     ])
     db.rollback()
+    confirms_parent = product_mode(state.mode) == "generate" and chat_flow.confirms_knowledge_only(
+        state.slots, body.message, body.source_mode,
+    )
+    repeats_source = product_mode(state.mode) == "generate" and chat_flow.repeats_source_prompt(
+        state.slots, body.message, body.source_mode,
+    )
     detected = (
         run_checked(
             check_canceled, detect_intent, body.message, state.mode,
             api_key=api_key, cancel_check=check_canceled, history=history, doc_name=doc_name,
         )
-        if not shortage_choice and not (switch_continues and pending_target)
+        if not (shortage_choice or confirms_parent or source_selection
+                or state.continuing_mode_suggestion or repeats_source)
         and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
     )
     suggested = product_mode(detected["intent"])
     cross_mode = suggested in MODES and suggested != product_mode(state.mode)
     if not guard_skip and cross_mode and detected["confidence"] == "high":
-        if user_message_id is not None:
-            state.pending_user_message_id = user_message_id
-        else:
-            state.pending_message, state.pending_images = body.message, list(body.images)
+        state.mode_suggestion = _ModeSuggestion.model_validate({
+            "id": uuid4(), "mode": suggested, "message_id": user_message_id or new_id("msg"),
+            "body": body.model_copy(update={"images": [], "request_id": None, "retry_of": None}),
+        })
         result = base_result(
             reply=(f"当前处于「{mode_label(state.mode)}」模式，而你的需求看起来是「{mode_label(suggested)}」"
                    f"（{detected.get('reason', '')}）。请点击输入框上方的分段控制器切换到"
@@ -1135,6 +1214,9 @@ def _run_message(
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, user_message_id=user_message_id)
 
+    if (product_mode(state.mode) == "generate"
+            and chat_flow.screenshot_reference(body.message) == "exclude"):
+        body = body.model_copy(update={"images": []})
     hyde_text = None
     include_history = retry_input.include_history if retry_input else not reuse_attachments
     attachment_context = AttachmentContext()
@@ -1145,7 +1227,8 @@ def _run_message(
             slot_state=state.slots if include_history and state.mode in ("generate", "creative")
             else None,
         )
-    if not (attachment_context.fresh_text or user_message_id) and (
+    if not (source_selection or confirms_parent or state.continuing_mode_suggestion
+            or repeats_source or attachment_context.fresh_text or user_message_id) and (
         detected.get("intent") == "smalltalk" or (
             not attachment_context.text and detected.get("intent") == "unknown"
             and detected.get("confidence") in ("low", "mid")
@@ -1192,7 +1275,8 @@ def _run_message(
         on_generate=begin_generation,
         on_generation_failure=initial_events.record,
         attachment_context=attachment_context,
-        source_mode=body.source_mode,
+        source_mode=body.source_mode, source_selection=source_selection,
+        screenshot_message_id=user_message_id,
         resuming_originals=prior_shortage is not None, qa_source=qa_source, has_original=has_original,
     )
     failure_code = None
@@ -1233,7 +1317,9 @@ def _run_message(
                 cancel_check=check_canceled, deduplicate=False,
             )
 
-        directive = chat_flow.creative_directive(params, result["slot_state"])
+        directive = result.get("generation_directive")
+        if directive is None:
+            directive = chat_flow.creative_directive(params, result["slot_state"])
 
         def gen_fn(refill_params, stems, report, on_failure):
             return question_gen.generate_questions(
@@ -1268,6 +1354,8 @@ def _run_message(
                 ))
                 result["reply"] = switch_prefix + result["reply"]
             else:
+                if confirms_parent or source_selection:
+                    result["slot_state"] = state.slots
                 result["reply"] = switch_prefix + friendly_error(exc)
         else:
             result["questions"] = [q.model_dump() for q in questions]
@@ -1364,8 +1452,20 @@ def _commit_turn(
         user_message_id is not None and failure_code is not None
         and failure_code != RunErrorCode.NEED_CONFIRM and batch_id is None
     )
+    saved_message_id = user_message_id
     if user_message_id is None:
-        db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user", content=body.message))
+        content = body.message
+        if body.source_clarification_id:
+            assert body.source_mode is not None
+            content = {
+                "original": "取教材原题", "variant_data": "改数据",
+                "variant_context": "换背景", "new": "全新命题",
+            }[body.source_mode]
+        message_id = state.mode_suggestion.message_id if state.mode_suggestion else new_id("msg")
+        db.add(ChatMessage(id=message_id, session_id=session_id, role="user", content=content))
+        if body.source_clarification_id or state.mode_suggestion:
+            db.flush()
+            saved_message_id = message_id
     shortage = result.get("original_shortage")
     assistant_message_id = None
     if not retryable_failure:
@@ -1388,27 +1488,39 @@ def _commit_turn(
                            content=result["reply"], batch_id=batch_id,
                            original_shortage_json=shortage_json,
                            question_revision_json=preview.model_dump_json() if preview else None))
-    if not state.preserve_session_state:
-        s.slot_state_json = json.dumps(result["slot_state"], ensure_ascii=False)
+    preserve_session_state = state.preserve_session_state or (
+        state.continuing_mode_suggestion and retryable_failure
+    )
+    if not preserve_session_state:
+        stored_slots = dict(result["slot_state"])
+        if state.mode_suggestion:
+            stored_slots[_MODE_SUGGESTION] = state.mode_suggestion.model_dump(mode="json")
+        s.slot_state_json = json.dumps(stored_slots, ensure_ascii=False)
         s.mode = state.mode
-        s.pending_message = state.pending_message
-        s.pending_images_json = json.dumps(state.pending_images, ensure_ascii=False)
-        s.pending_user_message_id = state.pending_user_message_id
+        s.pending_message = None
+        s.pending_images_json = "[]"
+        s.pending_user_message_id = None
     s.last_message_at = utcnow()
     s.run_status = "failed" if retryable_failure else "done"
     s.run_progress, s.run_stage = (0, "请求未完成，请重试") if retryable_failure else (100, "")
+    stored_slots = _read_slots(s)
+    suggestion = _current_mode_suggestion(db, s, stored_slots)
     response = ChatMessageResponse.model_validate({
-        "reply": result["reply"], "slot_state": json.loads(s.slot_state_json or "{}"),
+        "reply": result["reply"], "slot_state": _public_slots(stored_slots),
         "questions": result["questions"], "done": result["done"], "batch_id": batch_id,
         "kind": result.get("kind", "reply"), "mode": _normalize_stored_mode(s.mode),
-        "mode_changed": not state.preserve_session_state and result.get("mode_changed", False),
-        "suggested_template": result.get("suggested_template"), "confirm": result.get("confirm"),
+        "mode_changed": not preserve_session_state and result.get("mode_changed", False),
+        "suggested_template": suggestion.mode if suggestion and result.get("kind") == "mode_mismatch"
+        else result.get("suggested_template"), "confirm": result.get("confirm"),
         "revision": preview,
         "original_shortage": shortage.model_dump(mode="json") if shortage is not None else None,
         "assistant_message_id": assistant_message_id,
+        "mode_suggestion_id": suggestion.id if suggestion else None,
+        "pending_source_clarification": chat_flow.pending_source_clarification(stored_slots)
+        if product_mode(_normalize_stored_mode(s.mode)) == "generate" else None,
     })
-    if user_message_id is not None:
-        response.user_message = _stored_user_message(db, session_id, user_message_id)
+    if saved_message_id is not None:
+        response.user_message = _stored_user_message(db, session_id, saved_message_id)
     if retryable_failure and failure_code is not None:
         response.error = ChatRequestError(code=failure_code.value, message=response.reply)
     if body.request_id is not None:
@@ -1416,6 +1528,7 @@ def _commit_turn(
         assert request is not None and request.run_id == run_id and request.status == "running"
         request.status = "failed" if retryable_failure else "done"
         request.batch_id = batch_id
+        request.user_message_id = saved_message_id
         request.error_json = response.error.model_dump_json() if response.error else None
         request.result_json = response.model_copy(update={"questions": []}).model_dump_json(
             exclude_unset=True,

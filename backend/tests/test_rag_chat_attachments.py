@@ -508,6 +508,55 @@ def test_attachment_scope_reaches_shortage_refill(
     assert refill_calls and set(refill_calls) == {(scope, generation_context)}
 
 
+@pytest.mark.parametrize("scope", [None, "导数"])
+def test_source_selection_restores_attachment_scope_and_parent(
+    client, teacher, resources, sdk_model, monkeypatch, scope,
+):
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    parent = "已知 f(x)=x^2+2x，求 f'(2)。"
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 2, "difficulty": "中"}],
+        "source_mode": "variant_context", "scope": scope,
+    }})
+    generation_calls = []
+
+    def generate(params, _doc_name, **kwargs):
+        generation_calls.append((params, kwargs["attachment_context"]))
+        return []
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "generate", "confidence": "high",
+    })
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
+    first = client.post(
+        f"{base}/messages", headers=teacher,
+        files={"files": ("exercise.md", parent.encode(), "text/markdown")},
+        data={"payload": json.dumps({
+            "request_id": str(uuid4()), "source_mode": "original", "mode": "generate",
+            "message": "按附件内容出两道中等计算题，换背景" if scope is None
+            else "以附件例题为母题，出两道中等导数计算题，换背景",
+        })},
+    )
+    assert first.status_code == 200, first.text
+    clarification = client.get(base, headers=teacher).json()["pending_source_clarification"]
+    assert clarification and not generation_calls
+
+    selected = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "source_clarification_id": clarification["id"],
+        "source_mode": "variant_context",
+    })
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["pending_source_clarification"] is None
+    assert len(generation_calls) >= 2
+    for params, materials in generation_calls:
+        assert params.scope == (scope or "附件参考片段覆盖的知识点")
+        assert params.source_mode == "variant_context"
+        assert sum(group.count for group in params.types) == 2
+        assert "exercise.md" in materials and parent in materials
+    assert not selected.json()["slot_state"].get(chat_attachment_context.SCOPE_ATTACHMENT_REFERENCES)
+
+
 @pytest.mark.parametrize(("mode", "transcribed"), [
     ("new", False), ("new", True), ("variant_context", True),
 ])
@@ -566,3 +615,61 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
         assert len(prompts) >= 2 and all(stem in prompt for prompt in prompts)
     else:
         assert body["slot_state"]["parent_confirmation_pending"] and not prompts
+
+
+@pytest.mark.parametrize(("followup", "scope", "use_image"), [
+    ("一道", "截图覆盖的知识点", True),
+    ("一道，范围是加法", "加法", True),
+    ("不要根据截图出题，出一道导数题", "导数", False),
+    ("这张截图不用了，范围是导数", "导数", False),
+])
+def test_screenshot_context_follows_explicit_turn_changes(
+    client, teacher, resources, sdk_model, monkeypatch, followup, scope, use_image,
+):
+    stem = "17 + 29 = ____"
+    png = io.BytesIO()
+    Image.new("RGB", (120, 36), "white").save(png, format="PNG")
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "blank"}], "difficulty": "低", "image_exercise": stem,
+        "image_note": "截图里的加法题",
+    }})
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    first = client.post(f"{base}/messages", headers=teacher,
+                        files={"files": ("exercise.png", png.getvalue(), "image/png")},
+                        data={"payload": json.dumps({"mode": "generate", "source_mode": "new",
+                              "request_id": str(uuid4()), "message": "根据截图出低难填空题"})})
+    assert first.status_code == 200, first.text
+    assert first.json()["slot_state"]["image_exercise"] == stem
+    assert first.json()["slot_state"]["screenshot_scope"] == first.json()["user_message"]["id"]
+    assert not first.json()["done"]
+
+    scope_only = followup == "这张截图不用了，范围是导数"
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "count": None if scope_only else 1, "scope": scope if followup != "一道" else None,
+    }})
+    seen = []
+
+    def generate(params, *_args, **kwargs):
+        seen.append((params.scope, kwargs["attachment_context"], kwargs["directive"]))
+        return []
+
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
+    continued = client.post(f"{base}/messages", headers=teacher, json={"message": followup})
+    assert continued.status_code == 200, continued.text
+    if scope_only:
+        pending = continued.json()["slot_state"]
+        assert pending["scope"] == "导数"
+        assert not pending.keys() & {"image_exercise", "image_note", "screenshot_scope"}
+        assert not seen
+        sdk_model.on_tool("request_questions", lambda _: {"requirements": {"count": 1}})
+        continued = client.post(f"{base}/messages", headers=teacher, json={"message": "一道"})
+        assert continued.status_code == 200, continued.text
+    assert len(seen) >= 2
+    for actual_scope, materials, directive in seen:
+        assert actual_scope == scope
+        assert (stem in materials) == use_image
+        assert ("截图里的加法题" in directive) == use_image
+    assert "image_exercise" not in continued.json()["slot_state"]
+    if followup == "一道":
+        assert continued.json()["slot_state"].get("scope") != scope
