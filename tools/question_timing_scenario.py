@@ -19,8 +19,9 @@ from app.services.rag import llm, question_gen, retrieval
 from conftest import create_bank, upload_markdown
 
 # Capture the application implementation before pytest replaces it in the shared fixture.
-ENTRY = os.environ["MATHCRAFT_TIMING_ENTRY"]
-CASE = os.environ["MATHCRAFT_TIMING_CASE"]
+ENTRY = os.environ.get("MATHCRAFT_TIMING_ENTRY", "parameter")
+CASE = os.environ.get("MATHCRAFT_TIMING_CASE", "standard")
+OBSERVATION_TIMEOUT = 120
 REAL_REVIEW = question_review.review_questions
 EXERCISES = (
     ("抛物线 $y=x^2$ 在横坐标为 2 的点处切线斜率是多少？", "4", "斜率等于导数 $2x$ 在 2 处的值。"),
@@ -105,31 +106,44 @@ def install_probes(monkeypatch, totals: Counter) -> None:
         monkeypatch.setattr(chat, "persist_batch", timed_persist)
 
 
-def observe(client, teacher, body, sample):
+def append_record(path: Path, record: dict) -> None:
+    """Write a complete JSONL record before the next potentially blocking operation."""
+    with path.open("a", encoding="ascii") as output:
+        print(json.dumps(record), file=output)
+
+
+def observe(client, teacher, body, sample, checkpoint: Path | None = None):
     """Record the terminal client observation, then verify its approved IDs by a fresh read."""
     start = perf_counter()
-    sample["submitted_s"] = start
-    sample["outcome"] = "failed"
-    sample["delivered"] = 0
+    deadline = start + OBSERVATION_TIMEOUT
+    sample.update(submitted_s=start, outcome="failed", delivered=0)
+    if checkpoint is not None:
+        append_record(checkpoint, {"submitted_s": start})
     response = client.post("/api/generate/start", json=body, headers=teacher)
     sample["visible_s"] = perf_counter()
+    if sample["visible_s"] >= deadline:
+        sample.update(outcome="timeout", reason="parameter_observation_timeout")
+        return
     if response.status_code != 202:
         sample["reason"] = f"start_http_{response.status_code}"
         return
     task = response.json()["task_id"]
-    while True:
+    while sample["visible_s"] < deadline:
         progress = client.get(f"/api/generate/progress/{task}", headers=teacher)
         sample["visible_s"] = perf_counter()
+        if sample["visible_s"] >= deadline:
+            break
         if progress.status_code != 200:
             sample["reason"] = f"progress_http_{progress.status_code}"
             return
         state = progress.json()
         if state["done"]:
             break
-        if perf_counter() - start >= 120:
-            sample["outcome"] = "timeout"
-            return
-        sleep(0.05)
+        sleep(min(0.05, deadline - sample["visible_s"]))
+        sample["visible_s"] = perf_counter()
+    if sample["visible_s"] >= deadline:
+        sample.update(outcome="timeout", reason="parameter_observation_timeout")
+        return
     failed = bool(state["error"]) or state["status"] != "done"
     if failed:
         sample["reason"] = "task_" + state["status"]
@@ -137,6 +151,10 @@ def observe(client, teacher, body, sample):
             sample["outcome"] = "canceled"
         if not state["batch_id"]:
             return
+    if checkpoint is not None:
+        observation = {key: sample[key] for key in ("submitted_s", "visible_s", "outcome")}
+        observation["reason"] = sample.get("reason", "delivery_verification_interrupted")
+        append_record(checkpoint, observation)
     verify_delivery(client, teacher, state, sample, failed)
 
 
@@ -147,11 +165,11 @@ def verify_delivery(client, teacher, state, sample, failed, rendered_ids=None):
     if rendered_ids is not None:
         visible.intersection_update(rendered_ids)
     if not state["batch_id"]:
-        sample["reason"] = "missing_batch"
+        sample.setdefault("reason", "missing_batch")
         return
     listing = client.get("/api/questions", params={"batch_id": state["batch_id"]}, headers=teacher)
     if listing.status_code != 200:
-        sample["reason"] = f"verification_http_{listing.status_code}"
+        sample.setdefault("reason", f"verification_http_{listing.status_code}")
         return
     rows = listing.json()
     stored = {q["id"] for q in rows["items"] if (q["difficulty_review"] or {}).get("passed") is True
@@ -193,7 +211,7 @@ def setup_chat(body, monkeypatch, totals):
     return sdk
 
 
-@pytest.mark.parametrize("repeat", range(int(os.environ["MATHCRAFT_TIMING_REPEATS"])))
+@pytest.mark.parametrize("repeat", range(int(os.environ.get("MATHCRAFT_TIMING_REPEATS", "1"))))
 @pytest.mark.parametrize("count", [1, 3] if CASE == "standard" else [3])
 def test_collect(client, teacher, monkeypatch, repeat, count):
     """Prepare an independent bank and attempt before each timed submission."""
@@ -209,23 +227,42 @@ def test_collect(client, teacher, monkeypatch, repeat, count):
     totals = Counter()
     install_probes(monkeypatch, totals)
     sample = {"attempt": f"{count}-{repeat + 1}", "requested": count, "human_waits": []}
-    try:
-        if ENTRY == "chat":
-            from question_timing_workbench import observe_workbench
+    if ENTRY == "chat":
+        from question_timing_workbench import observe_workbench
 
-            sdk = setup_chat(body, monkeypatch, totals)
-            observed, state = observe_workbench(client, count)
-            rendered = observed.pop("ids")
-            sample.update(observed, sdk_calls=len(sdk.calls), delivered=0)
-            if state and state.get("batch_id"):
-                failed = sample["outcome"] != "completed"
-                if not failed:
-                    sample["outcome"] = "failed"  # Only promote after durable verification.
-                verify_delivery(client, teacher, state, sample, failed, rendered)
+        sdk = setup_chat(body, monkeypatch, totals)
+
+        def browser_observer(progress):
+            observed, state = observe_workbench(client, count, progress)
+            return observed | {"sdk_calls": len(sdk.calls)}, state
+    else:
+        browser_observer = None
+    collect_sample(client, teacher, body, sample, totals, browser_observer)
+
+
+def collect_sample(client, teacher, body, sample, totals, browser_observer=None) -> None:
+    """Collect one attempt into the batch journal, including reviewed partial delivery."""
+    progress = Path(f"attempt-{sample['attempt']}.jsonl")
+    append_record(progress, {"attempt": sample["attempt"], "requested": sample["requested"]})
+    try:
+        if browser_observer is None:
+            observe(client, teacher, body, sample, progress)
         else:
-            observe(client, teacher, body, sample)
+            observed, state = browser_observer(progress)
+            if "collection_error" in observed:
+                append_record(Path("collection-errors.jsonl"), {"attempt": sample["attempt"], **observed})
+                return
+            rendered = observed.pop("ids")
+            sample.update(observed, delivered=0)
+            failed = sample["outcome"] != "completed"
+            if not failed:
+                sample["outcome"] = "failed"  # Only promote after durable verification.
+            if state and state.get("batch_id"):
+                verify_delivery(client, teacher, state, sample, failed, rendered)
+            else:
+                sample.setdefault("reason", "missing_batch")
     except TransportError:
-        sample.update(visible_s=perf_counter(), reason="transport_error")
+        sample.setdefault("visible_s", perf_counter())
+        sample.setdefault("reason", "transport_error")
     sample["stages_s"] = dict(totals)
-    with Path("samples.jsonl").open("a", encoding="ascii") as output:
-        print(json.dumps(sample), file=output)
+    append_record(Path("samples.jsonl"), sample)

@@ -15,6 +15,11 @@ import zipfile
 from importlib.metadata import version
 from pathlib import Path
 
+if __package__:
+    from .question_timing_workbench import ProcessTimeout, read_records, run_process
+else:
+    from question_timing_workbench import ProcessTimeout, read_records, run_process
+
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = Path(__file__).with_name("question_timing_scenario.py")
 # This fixture was checked for FakeRedis, network denial and disabled secret sources.
@@ -104,7 +109,7 @@ def summarize(dataset: dict) -> dict:
 
 def git(*args: str) -> bytes:
     """Read a committed snapshot without switching the shared worktree."""
-    return subprocess.check_output(["git", *args], cwd=ROOT)
+    return run_process(["git", *args], cwd=ROOT, timeout=120, capture=True)
 
 
 def prepare_browser(revision: str, sandbox: Path, env: dict[str, str]) -> None:
@@ -116,13 +121,13 @@ def prepare_browser(revision: str, sandbox: Path, env: dict[str, str]) -> None:
     frontend = sandbox / "frontend"
     modules = ROOT / "frontend/node_modules"
     if os.name == "nt":
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                        "New-Item -ItemType Junction -Path node_modules -Target $env:TIMING_MODULES | Out-Null"],
-                       cwd=frontend, env=env | {"TIMING_MODULES": str(modules)}, check=True)
+        run_process(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                     "New-Item -ItemType Junction -Path node_modules -Target $env:TIMING_MODULES | Out-Null"],
+                    cwd=frontend, env=env | {"TIMING_MODULES": str(modules)}, timeout=30)
     else:
         (frontend / "node_modules").symlink_to(modules, target_is_directory=True)
-    subprocess.run(["node", str(modules / "vite/bin/vite.js"), "build", "--logLevel", "error", "--target", "esnext", "--minify", "false"],
-                   cwd=frontend, env=env, check=True)
+    run_process(["node", str(modules / "vite/bin/vite.js"), "build", "--logLevel", "error",
+                 "--target", "esnext", "--minify", "false"], cwd=frontend, env=env, timeout=180)
     shutil.copyfile(SCENARIO.with_name("question_timing_browser.mjs"), frontend / "question_timing_browser.mjs")
     shutil.copyfile(SCENARIO.with_name("question_timing_workbench.py"),
                     sandbox / "backend/tests/question_timing_workbench.py")
@@ -137,6 +142,8 @@ def measure(ref: str, repeats: int, entry: str = "parameter", case: str = "stand
     if repeats < 1:
         raise ValueError("repeats must be positive")
     revision = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
+    frontend_tree = git("rev-parse", f"{revision}:frontend").decode().strip() if entry == "chat" else None
+    app_tree = git("rev-parse", f"{revision}:backend/app").decode().strip()
     with tempfile.TemporaryDirectory(prefix="mathcraft-timing-") as dirname:
         sandbox = Path(dirname)
         archive = git("archive", "--format=zip", revision, "backend/app",
@@ -161,22 +168,129 @@ def measure(ref: str, repeats: int, entry: str = "parameter", case: str = "stand
         env.update(PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", ANONYMIZED_TELEMETRY="False",
                    HF_HUB_OFFLINE="1", MATHCRAFT_TIMING_REPEATS=str(repeats),
                    MATHCRAFT_TIMING_ENTRY=entry, MATHCRAFT_TIMING_CASE=case)
-        if entry == "chat":
-            prepare_browser(revision, sandbox, env)
-        subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", str(tests)],
-                       cwd=sandbox, env=env, check=True, timeout=680 * repeats + 120)
-        samples = [json.loads(line) for line in (sandbox / "samples.jsonl").read_text().splitlines()]
-    if len(samples) != repeats * (2 if case == "standard" else 1):
-        raise ValueError("incomplete collection")
+        expected = repeats * (2 if case == "standard" else 1)
+        samples, collection = collect_batch(revision, sandbox, env, entry, repeats, expected)
     return {"evidence": "isolated_browser" if entry == "chat" else "isolated_http",
-            "frontend_tree": git("rev-parse", f"{revision}:frontend").decode().strip() if entry == "chat" else None, "revision": revision, "fixture_revision": FIXTURE_REF,
+            "frontend_tree": frontend_tree, "revision": revision, "fixture_revision": FIXTURE_REF,
             "scenario_sha256": scenario_hash, "entry": entry, "case": case,
             "sdk_fixture_revision": SDK_FIXTURE_REF if entry == "chat" else None,
-            "app_tree": git("rev-parse", f"{revision}:backend/app").decode().strip(),
+            "app_tree": app_tree,
             "python": platform.python_version(), "platform": platform.platform(),
             "packages": {name: version(name) for name in ("sqlalchemy", "fastapi", "chromadb",
                                                           "fakeredis", "sympy", "pytest")},
-            "model": "synthetic-calculus-v1", "concurrency": 1, "worker_limit": 6, "samples": samples}
+            "model": "synthetic-calculus-v1", "concurrency": 1, "worker_limit": 6,
+            "collection": collection, "samples": samples}
+
+
+def collect_chat_samples(command: list[str], sandbox: Path, env: dict[str, str],
+                         repeats: int) -> tuple[dict[str, dict], list[dict]]:
+    """Run one pytest process per sample so blocked relay threads have a process boundary."""
+    counts = (1, 3) if env["MATHCRAFT_TIMING_CASE"] == "standard" else (3,)
+    recovered = {}
+    faults = []
+    for count in counts:
+        for repeat in range(repeats):
+            attempt_id = f"{count}-{repeat + 1}"
+            node = sandbox / "backend/tests/test_scenario.py"
+            target = f"{node}::test_collect[{count}-{repeat}]"
+            try:
+                run_process([*command, target], cwd=sandbox, env=env, timeout=380)
+            except ProcessTimeout as exc:
+                latest = read_records(sandbox / f"attempt-{attempt_id}.jsonl")
+                if latest and "submitted_s" in latest[-1]:
+                    recovered[attempt_id] = interrupted_sample(
+                        latest[0], latest[-1], exc.observed_s, "sample_process_timeout",
+                    )
+                else:
+                    faults.append({"attempt": attempt_id, "collection_error": "sample_process_timeout"})
+                if exc.cleanup_error:
+                    faults.append({"attempt": attempt_id, "collection_error": "process_tree_cleanup_failed"})
+                    return recovered, faults
+            except subprocess.CalledProcessError:
+                faults.append({"attempt": attempt_id, "collection_error": "sample_process_failed"})
+    return recovered, faults
+
+
+def collect_batch(revision: str, sandbox: Path, env: dict[str, str], entry: str,
+                  repeats: int, expected: int) -> tuple[list[dict], dict]:
+    """Recover fully written samples and submission evidence even if the collector stops."""
+    error = None
+    expired_at = None
+    cleanup_error = False
+    phase = "preparation"
+    command = [sys.executable, "-m", "pytest", "-q", "--tb=short"]
+    recovered: dict[str, dict] = {}
+    faults: list[dict] = []
+    try:
+        if entry == "chat":
+            prepare_browser(revision, sandbox, env)
+            recovered, faults = collect_chat_samples(command, sandbox, env, repeats)
+        else:
+            phase = "pytest"
+            run_process([*command, str(sandbox / "backend/tests")],
+                        cwd=sandbox, env=env, timeout=680 * repeats + 120)
+    except ProcessTimeout as exc:
+        error = f"{phase}_timeout"
+        expired_at = exc.observed_s
+        cleanup_error = exc.cleanup_error
+    except subprocess.CalledProcessError:
+        error = f"{phase}_failed"
+
+    samples = read_records(sandbox / "samples.jsonl")
+    faults.extend(read_records(sandbox / "collection-errors.jsonl"))
+    collected = len(samples)
+    submitted = {sample["attempt"] for sample in samples}
+    samples.extend(sample for attempt_id, sample in recovered.items() if attempt_id not in submitted)
+    for sample in samples:
+        if sample.get("cleanup_error") == "browser_process_tree_cleanup_failed":
+            faults.append({"attempt": sample["attempt"], "collection_error": sample["cleanup_error"]})
+    submitted.update(recovered)
+    for progress in sorted(sandbox.glob("attempt-*.jsonl")):
+        records = read_records(progress)
+        if not records:
+            continue
+        attempt = records[0]
+        if attempt["attempt"] in submitted:
+            continue
+        observation = next((r for r in reversed(records) if "submitted_s" in r), None)
+        if observation is None:
+            continue
+        submitted.add(attempt["attempt"])
+        if expired_at is not None:
+            samples.append(interrupted_sample(attempt, observation, expired_at))
+    collection = {"complete": error is None and not faults and len(samples) == expected,
+                  "planned": expected, "submitted": len(submitted), "collected": collected}
+    if len(samples) > collected:
+        collection["recovered"] = len(samples) - collected
+    if error is not None:
+        collection["error"] = error
+    if cleanup_error:
+        collection["cleanup_error"] = "process_tree_cleanup_failed"
+    if faults:
+        collection["attempt_errors"] = faults
+    return samples, collection
+
+
+def interrupted_sample(attempt: dict, observation: dict, expired_at: float,
+                       timeout_reason: str = "pytest_timeout") -> dict:
+    """Account for a submitted attempt whose verified sample was interrupted by its process."""
+    observed_end = observation.get("visible_s")
+    if observed_end is not None:
+        outcome = observation["outcome"]
+        if outcome == "completed":
+            outcome = "failed"
+        reason = observation.get("reason", "delivery_verification_interrupted")
+    elif str(observation.get("reason", "")).startswith("chat_http_"):
+        outcome, reason = "failed", observation["reason"]
+    else:
+        outcome, reason = "timeout", timeout_reason
+    waits = observation.get("human_waits", [])
+    last_observed = waits[-1][1] if waits else observation["submitted_s"]
+    details = {key: observation[key] for key in ("observation_error", "cleanup_error") if key in observation}
+    return {**attempt, **details, "submitted_s": observation["submitted_s"],
+            "visible_s": observed_end if observed_end is not None else max(last_observed, expired_at),
+            "outcome": outcome, "reason": reason, "human_waits": waits, "stages_s": {},
+            "delivered": 0, "collection_error": timeout_reason}
 
 
 def main() -> None:
@@ -199,7 +313,12 @@ def main() -> None:
     else:
         dataset = json.loads(args.input.read_text(encoding="utf-8-sig"))
         summary = summarize(dataset)
-    print(json.dumps({"evidence": dataset["evidence"], "groups": summary}, indent=2))
+    report = {"evidence": dataset["evidence"], "groups": summary}
+    if "collection" in dataset:
+        report["collection"] = dataset["collection"]
+    print(json.dumps(report, indent=2))
+    if args.command == "bench" and not dataset["collection"]["complete"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
