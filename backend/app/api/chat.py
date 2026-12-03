@@ -1086,13 +1086,18 @@ def _run_message(
     has_mode = base_mode in MODES
     requested_mode = body.mode if "mode" in body.model_fields_set else state.mode
     suggestion = _current_mode_suggestion(db, s, stored_slots) if body.switch_only else None
+    legacy_message = (
+        s.pending_message if body.switch_only and body.mode_suggestion_id is None
+        and suggestion is None and s.pending_user_message_id is None else None
+    )
+    legacy_images = json.loads(s.pending_images_json or "[]") if legacy_message is not None else []
     if suggestion is not None and product_mode(suggestion.mode) != product_mode(requested_mode):
         suggestion = None
     if body.mode_suggestion_id is not None and (
         suggestion is None or body.mode_suggestion_id != suggestion.id
     ):
         raise AppError("CHAT_MODE_SUGGESTION_STALE", "模式建议已更新，请重新查看会话", 409)
-    state.continuing_mode_suggestion = suggestion is not None or (
+    state.continuing_mode_suggestion = suggestion is not None or legacy_message is not None or (
         retry_input is not None and retry_input.mode_suggestion_id is not None
     )
     source_selection = body.source_clarification_id is not None
@@ -1128,7 +1133,10 @@ def _run_message(
         )
         user_message_id, reuse_attachments = suggestion.message_id, True
         use_selected_mode_if_blank = True
-        switch_prefix = f"已切换到「{mode_label(state.mode)}」模式，接着处理你刚才的需求。\n\n"
+    elif legacy_message is not None:
+        body = body.model_copy(update={
+            "message": legacy_message, "images": legacy_images, "switch_only": False,
+        })
     elif body.switch_only:
         result = base_result(
             reply=(f"已切换到「{mode_label(state.mode)}」模式。"
@@ -1138,6 +1146,8 @@ def _run_message(
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result)
+    if suggestion is not None or legacy_message is not None:
+        switch_prefix = f"已切换到「{mode_label(state.mode)}」模式，接着处理你刚才的需求。\n\n"
 
     def check_canceled() -> None:
         if _is_canceled(session_id, run_id):
