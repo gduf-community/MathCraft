@@ -21,6 +21,7 @@ from openai import APIStatusError, AsyncOpenAI, OpenAIError
 from openai.types.responses import ResponseInputMessageContentListParam, ResponsePromptParam
 
 from app.config import settings
+from app.evaluation.capture import capture_enabled, finish_span, span_parent, start_span
 from app.services import latex_utils
 from app.services.generation_cancellation import check_cancellation
 from app.services.rag import llm
@@ -126,9 +127,34 @@ async def _run_turn(
     agent: Agent, input_items: str | list[TResponseInputItem],
     cancel_check: Callable[[], None] | None,
 ) -> RunResult:
+    if not capture_enabled():
+        return await _execute_turn(agent, input_items, cancel_check)
+    from app.evaluation.sdk_capture import EvaluationHooks, captured_agent, is_cancellation, snapshot
+
+    text, images = snapshot({"instructions": agent.instructions, "messages": input_items})
+    span = start_span("agent", agent.name, text, image_count=images)
+    if span is None:
+        return await _execute_turn(agent, input_items, cancel_check)
+    with span_parent(span):
+        try:
+            result = await _execute_turn(
+                captured_agent(agent), input_items, cancel_check, EvaluationHooks(cancel_check),
+            )
+        except BaseException as exc:
+            finish_span(span, None, status="canceled" if is_cancellation(exc) else "error")
+            raise
+        text, images = snapshot(result.final_output)
+        finish_span(span, text, image_count=images)
+        return result
+
+
+async def _execute_turn(
+    agent: Agent, input_items: str | list[TResponseInputItem],
+    cancel_check: Callable[[], None] | None, hooks: RunHooks | None = None,
+) -> RunResult:
     run = Runner.run(
         agent, input_items, max_turns=5,
-        hooks=_CancellationHooks(cancel_check) if cancel_check is not None else None,
+        hooks=hooks or (_CancellationHooks(cancel_check) if cancel_check is not None else None),
         run_config=RunConfig(tracing_disabled=True, trace_include_sensitive_data=False),
     )
     if cancel_check is None:

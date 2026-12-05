@@ -2,14 +2,14 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
 from app.schemas.question import OptionItem, QuestionProvenance
 
 NominationOutcome = Literal["produced", "invalid_output", "filtered", "model_error"]
 ApprovedData = Literal["public", "redacted"]
 RerankOutcome = Literal["applied", "fallback", "skipped", "empty"]
-CaseKind = Literal["qa", "generation"]
+CaseKind = Literal["qa", "generation", "agent", "conversation"]
 QAOutcome = Literal["answered", "no_context", "refused", "invalid_output", "model_error"]
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -102,6 +102,35 @@ class Delivery(Record):
     groups: list[DeliveryGroup] = Field(default_factory=list)
 
 
+class TraceSpan(Record):
+    """Ordered SDK evidence captured only inside an approved evaluation context."""
+
+    id: NonEmpty
+    parent_id: NonEmpty | None = None
+    kind: Literal["agent", "llm", "tool"]
+    name: NonEmpty
+    input: str
+    output: str | None = None
+    status: Literal["incomplete", "completed", "error", "canceled"] = "incomplete"
+    call_id: str | None = None
+    image_count: int = Field(default=0, ge=0)
+
+
+class ExpectedTool(Record):
+    """An ordered expected tool invocation, with optional exact argument matching."""
+
+    name: NonEmpty
+    arguments: dict[str, JsonValue] | None = None
+
+
+class ConversationTurn(Record):
+    """A visible message, optionally linked to the SDK runs that produced its reply."""
+
+    role: Literal["user", "assistant"]
+    content: NonEmpty
+    span_ids: list[NonEmpty] = Field(default_factory=list)
+
+
 class EvaluationCase(Record):
     """One reviewed case from an isolated run, with optional reference labels."""
 
@@ -116,10 +145,42 @@ class EvaluationCase(Record):
     qa: QAResult | None = None
     nominations: list[Nomination] = Field(default_factory=list)
     delivery: Delivery | None = None
+    actual_output: NonEmpty | None = None
+    trajectory: list[TraceSpan] = Field(default_factory=list)
+    expected_tools: list[ExpectedTool] | None = None
+    turns: list[ConversationTurn] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_evidence(self) -> "EvaluationCase":
         """Reject incomplete or mixed snapshots before invoking a judge."""
+        seen: dict[str, TraceSpan] = {}
+        for span in self.trajectory:
+            if span.id in seen or (span.parent_id is not None and span.parent_id not in seen):
+                raise ValueError("trajectory IDs must be unique and parents must precede children")
+            if span.parent_id is None and span.kind != "agent":
+                raise ValueError("trajectory roots must be agents")
+            seen[span.id] = span
+        for turn in self.turns:
+            if any(key not in seen or seen[key].kind != "agent" for key in turn.span_ids):
+                raise ValueError("conversation links must identify captured agents")
+        if self.kind in ("agent", "conversation"):
+            if self.qa is not None or self.delivery is not None or self.nominations:
+                raise ValueError("agent and conversation cases cannot contain QA or delivery evidence")
+            if self.expected_outcome is not None:
+                raise ValueError("QA outcome labels require a QA case")
+            if self.kind == "agent" and (not self.trajectory or self.actual_output is None):
+                raise ValueError("agent case requires a trajectory and actual output")
+            if self.kind == "conversation":
+                if len(self.turns) < 4 or len(self.turns) % 2:
+                    raise ValueError("conversation requires at least two completed exchanges")
+                for index, turn in enumerate(self.turns):
+                    if turn.role != ("user" if index % 2 == 0 else "assistant"):
+                        raise ValueError("conversation roles must alternate from user to assistant")
+            elif self.turns:
+                raise ValueError("conversation turns require a conversation case")
+            return self
+        if self.turns or self.actual_output is not None or self.expected_tools is not None:
+            raise ValueError("agent labels and conversation turns require their respective case kinds")
         if self.kind == "qa":
             if self.qa is None or self.nominations or self.delivery is not None:
                 raise ValueError("QA case requires only QA evidence")

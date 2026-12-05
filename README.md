@@ -202,14 +202,7 @@ Agent 对话支持上传 PDF、DOCX、Markdown 和 PNG、JPEG、WebP 图片。�
 
 ### 可选离线评估
 
-在仓库根或 `backend/` 下安装同名 `eval` extra。两处锁文件均固定 DeepEval 4.3.7。
-
-```powershell
-uv sync --extra eval
-uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judge MODEL
-```
-
-将 `PATH` 分别替换为获准评估的数据集和本地报告路径，将 `MODEL` 替换为裁判模型。默认后端安装通过 `app.services.run_events` 将阶段元数据按 JSON 行写入标准错误流。详见[运维后台运行手册](docs/operations/运维后台运行手册.md)。
+可选 `eval` extra 锁定 DeepEval 4.3.7，支持知识答疑、出题、Agent 执行轨迹和多轮对话评估。获准样本可做工具调用的确定性比较，语义指标需显式指定 OpenAI 裁判。采集、评分与数据边界见[运维后台运行手册](docs/operations/运维后台运行手册.md#运行离线评估)。
 
 ## 开发检查
 

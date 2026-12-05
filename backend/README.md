@@ -12,7 +12,7 @@ backend/
 │   ├── api/             # HTTP 与 WebSocket 路由
 │   │   ├── admin_ops.py # V2 管理员只读运行查询
 │   │   └── export.py    # POST /api/export/docx 与导出请求契约
-│   ├── evaluation/      # 独立样本采集与离线评分入口
+│   ├── evaluation/      # 答疑、出题、Agent 轨迹与多轮对话的独立采集和评分
 │   ├── models/          # 数据库模型
 │   │   └── ops_run.py   # 最小运行摘要、UTC 时间和状态分类
 │   ├── schemas/         # 请求与响应契约
@@ -130,14 +130,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 默认后端安装通过 `app.services.run_events` 将出题阶段元数据按 JSON 行写入标准错误流。对话出题使用业务运行 ID 关联事件与 SQL 台账。管理接口继续读取 SQL 台账。
 
-在 `backend/` 下执行以下命令以使用锁定的 DeepEval 4.3.7。
-
-```powershell
-uv sync --extra eval
-uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judge MODEL
-```
-
-将 `PATH` 分别替换为获准评估的数据集路径及本地报告路径，将 `MODEL` 替换为裁判模型。通过受保护的进程环境提供 `OPENAI_API_KEY`，裁判模型会收到样本中的评分内容。详见[运维后台运行手册](../docs/operations/运维后台运行手册.md)。
+可选 `eval` extra 锁定 DeepEval 4.3.7。版本 1 数据集支持 `qa`、`generation`、`agent` 和 `conversation`；隔离采集可记录 Agent、模型和工具轨迹，以及多轮消息与运行的关联。标注工具调用可做确定性比较，语义指标通过显式指定的 OpenAI 裁判评分。采集标记不执行自动脱敏，裁判会收到评分内容。操作与报告边界见[运维后台运行手册](../docs/operations/运维后台运行手册.md#运行离线评估)。
 
 ## 最小运行台账基础
 
