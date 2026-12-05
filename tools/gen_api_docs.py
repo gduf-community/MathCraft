@@ -117,6 +117,8 @@ def main() -> int:
         "候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。",
         "对话消息可通过 `existing_questions` 提交最多 200 道已展示题目，",
         "每项含 `type`、`stem` 和可选的有序 `options`。旧字段 `existing_stems` 继续接受明确排除的题干。",
+        "已交付题目的 `difficultyReview` 或 `difficulty_review` 可包含 `judgeTotals` 和试行盲评 `shadow`。"
+        "难度缺额区分偏低、偏高与待复核。"
         "参见[出题审核设计](design/出题审核中间件设计.md)。\n\n",
         "运维 V2 提供管理员只读概览、运行列表及基本详情，响应 `schema_version` 为 `v2`。",
         "查询仅投影正式 SQL 台账，支持受理时间、账号、入口、状态及会话／任务／批次筛选，",

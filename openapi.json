@@ -2057,7 +2057,7 @@
                 }
               }
             },
-            "description": "Unprocessable Entity"
+            "description": "Unprocessable Content"
           },
           "503": {
             "content": {
@@ -2175,7 +2175,7 @@
                 }
               }
             },
-            "description": "Unprocessable Entity"
+            "description": "Unprocessable Content"
           }
         }
       }
@@ -2252,7 +2252,7 @@
                 }
               }
             },
-            "description": "Unprocessable Entity"
+            "description": "Unprocessable Content"
           }
         }
       }
@@ -2329,7 +2329,7 @@
                 }
               }
             },
-            "description": "Unprocessable Entity"
+            "description": "Unprocessable Content"
           }
         }
       }
@@ -9677,7 +9677,8 @@
                 "type": "null"
               }
             ],
-            "title": "Difficulty Review"
+            "title": "Difficulty Review",
+            "description": "四维审核明细，可含 judgeTotals 和 shadow 试行盲评。"
           },
           "stem": {
             "type": "string",
@@ -12524,6 +12525,7 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Difficultyreview",
+            "description": "四维审核明细，可含 judgeTotals 和 shadow 试行盲评。",
             "default": {}
           },
           "starred": {

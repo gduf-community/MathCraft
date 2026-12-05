@@ -181,7 +181,9 @@ class Question(BaseModel):
     # 中间件盲评得到的加权总分（1~5），0 表示未评估
     difficultyScore: float = 0.0
     # 盲评明细：各维分、判定档、缺陷码与建议
-    difficultyReview: dict = {}
+    difficultyReview: dict = Field(
+        default={}, description="四维审核明细，可含 judgeTotals 和 shadow 试行盲评。",
+    )
     starred: bool = False
     docName: str = ""
     classification: QuestionClassification | None = None

@@ -11,6 +11,7 @@ import type {
   PaperModule,
   Question,
   QuestionClassification,
+  QuestionDifficultyReview,
   QuestionProvenance,
   QuestionRevision,
   ChatAttachment,
@@ -400,18 +401,11 @@ export interface ApiQuestion {
   type: QuestionType
   score: number
   difficulty: ApiQuestionDifficulty
-  /** 盲评加权总分 1~5，0 表示未评估（列表接口用 snake_case，出题结果用 camelCase） */
+  /** 四维加权总分 1~5，0 表示未评估（列表接口用 snake_case，出题结果用 camelCase） */
   difficulty_score?: number
   difficultyScore?: number
-  /** 盲评明细：各维分、判定档与缺陷码 */
-  difficulty_review?: {
-    total?: number
-    tier?: string
-    scores?: Record<string, number>
-    defectCodes?: string[]
-    suggestion?: string
-    passed?: boolean
-  } | null
+  difficulty_review?: QuestionDifficultyReview | null
+  difficultyReview?: QuestionDifficultyReview | null
   stem: string
   options: OptionItem[]
   answer?: string
@@ -438,7 +432,7 @@ export function mapQuestion(q: ApiQuestion): Question {
     score: q.score,
     difficulty: q.difficulty === '地狱' ? '高' : q.difficulty,
     difficultyScore: q.difficulty_score ?? q.difficultyScore ?? 0,
-    difficultyReview: q.difficulty_review ?? undefined,
+    difficultyReview: q.difficulty_review ?? q.difficultyReview ?? undefined,
     stem: q.stem,
     options: q.options ?? [],
     answer: q.answer ?? '',

@@ -267,6 +267,8 @@ def fake_models(monkeypatch):
     monkeypatch.setattr(llm, "chat_json", fake_llm_chat_json)
 
     def review_json(messages, api_key=None, **options):
+        if messages and messages[0].get("content") == question_review.BLIND_DIFFICULTY_PROMPT:
+            return {"tier": "低", "evidence": "测试题可直接按定义求解。"}
         if options.get("temperature") != 0.2:
             return llm.chat_json(messages, api_key=api_key, **options)
         from app.services import latex_utils

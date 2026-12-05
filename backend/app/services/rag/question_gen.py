@@ -23,6 +23,7 @@ from app.evaluation.capture import candidate_snapshot, capture_enabled, chunk_ma
 from app.evaluation.schema import Material, Nomination, NominationOutcome
 from app.schemas.question import (
     Difficulty,
+    ExistingQuestion,
     GenerateParams,
     OptionItem,
     OriginalAvailability,
@@ -40,7 +41,7 @@ from app.services.generation_cancellation import (
     check_cancellation,
     run_checked,
 )
-from app.services.question_dedup import normalize_stem, question_key
+from app.services.question_dedup import QuestionKey, normalize_stem, question_key
 from app.services.rag import llm, retrieval, sdk_runtime
 from app.services.rag.chat_attachment_context import attachment_reference_section
 from app.services.rag.original_source import (
@@ -347,6 +348,12 @@ def _split_counts(total: int, size: int) -> list[int]:
     return out
 
 
+def refill_candidate_key(question: Question | ExistingQuestion) -> QuestionKey:
+    """Identify an exact candidate even before its choice options are generated."""
+    return question_key(question) or (question.type, normalize_stem(question.stem), ())
+
+
+MIXED_DIFFICULTY_FEEDBACK = "mixed_difficulty_feedback"
 REFILL_GUIDANCE = {
     "题面缺陷": "核对题干是否包含全部已知量和明确的问题。",
     "题设不足": "补齐推导所需的定义域、边界及命题前提。",
@@ -362,7 +369,20 @@ REFILL_GUIDANCE = {
     "补全结论与答案冲突": "核对推导结论、答案及各选项一致。",
     "解析补全失败": "选择能写出完整解析并核对结论的题目。",
     "解析方法超出范围": "优先选择可用指定范围内定理完整求解的题目。",
-    "难度不符": "按目标难度调整最短合理解法所需的实际推理步骤。",
+    "难度偏低": (
+        "在指定知识点内增加最短合理解法必需的推理，例如加入决定解法的参数讨论或连接两个考点。"
+        "检查能否直接套公式或用短路解法绕过新增推理。"
+    ),
+    "难度偏高": (
+        "简化最短合理解法，例如给出关键中间关系或去掉非必要的分情形讨论。"
+        "保留目标档需要的核心推理。"
+    ),
+    "难度待复核": (
+        "对难度待复核的题，可换用解题路径和关键步骤更明确的候选，按原目标档设计。"
+    ),
+    MIXED_DIFFICULTY_FEEDBACK: (
+        "上一轮同组题目有偏低也有偏高。换用能明确核对最短合理解法的候选，依目标档命题。"
+    ),
     "重复题目": "换用数学条件、所求结论或考查内容有实质差异的题。",
 }
 
@@ -792,9 +812,9 @@ def _gen_for_type(
     collected: list[Question] = []
     blocked = {normalize_stem(stem) for stem in existing_stems}
     seen_keys = set()
-    recent = existing_stems + [
-        question.stem for question in params.existing_questions if question.type == tc.type
-    ]
+    existing = [question for question in params.existing_questions if question.type == tc.type]
+    excluded_keys = {refill_candidate_key(question) for question in existing}
+    recent = existing_stems + [question.stem for question in existing]
     errors: list[Exception] = []
     batch_completed = False
     for round_no in range(1 if allow_partial else MAX_FILL_ROUNDS):
@@ -842,8 +862,10 @@ def _gen_for_type(
                 batch_completed = True
                 for q in batch:
                     identity = question_key(q)
-                    if normalize_stem(q.stem) in blocked or (
-                        identity is not None and identity in seen_keys
+                    if (
+                        normalize_stem(q.stem) in blocked
+                        or refill_candidate_key(q) in excluded_keys
+                        or identity in seen_keys
                     ):
                         trace.question_decision(
                             "generation", "skipped", "duplicate", candidate_id=q.id,
@@ -930,7 +952,7 @@ def _original_questions(
 ) -> OriginalCandidates:
     has_source, exercises = _read_exercises(params, scope, retrieve_fn, cancel_check)
     excluded_stems = {normalize_stem(stem) for stem in existing_stems}
-    excluded_questions = {question_key(question) for question in params.existing_questions}
+    excluded_questions = {refill_candidate_key(q) for q in params.existing_questions}
     quotas: Counter[tuple[QuestionType, Difficulty]] = Counter()
     for tc in params.types:
         quotas[tc.type, tc.difficulty or params.difficulty] += tc.count
@@ -952,7 +974,7 @@ def _original_questions(
         )
         questions.source_ids.add(identity)
         if (normalize_stem(candidate.stem) in excluded_stems
-                or question_key(candidate) in excluded_questions):
+                or refill_candidate_key(candidate) in excluded_questions):
             partial = exercise.item.model_copy(update={"reason": "原题重复或已使用"})
             questions.partials.append(SourceExercise(kind, exercise.stem, exercise.options, partial))
         else:

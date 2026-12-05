@@ -10,22 +10,30 @@ from app.schemas.question import (
 )
 from app.services import run_events as trace
 from app.services.generation_cancellation import check_cancellation
-from app.services.question_dedup import QuestionDeduper
+from app.services.question_dedup import QuestionDeduper, QuestionKey
 from app.services.question_review import ReviewStats
 from app.services.rag import llm
 from app.services.rag.original_source import original_candidate_id, original_source_version, source_text
 from app.services.rag.question_gen import (
+    MIXED_DIFFICULTY_FEEDBACK,
     NO_USABLE_CANDIDATES,
     REFILL_GUIDANCE,
     FailureCB,
     NeedConfirmError,
     OriginalCandidates,
     QuestionOutputError,
+    refill_candidate_key,
 )
 
 MAX_REFILL_ROUNDS = 3
+_DIFFICULTY_REJECTIONS = frozenset({"难度不符", "难度偏低", "难度偏高", "难度待复核"})
+_REPLACE_CANDIDATE_REASONS = _DIFFICULTY_REJECTIONS | {
+    "题面缺陷", "题设不足", "条件矛盾", "命题为假", "超出范围", "重复题目",
+    "原题选项缺失", "变式与原题相同", "无法核对题目出处",
+}
 Progress = Callable[[int, str], None]
 GroupKey = tuple[QuestionType, Difficulty]
+SourceKey = tuple[GroupKey, str]
 
 
 class Reviewer(Protocol):
@@ -53,6 +61,20 @@ def _valid_preapproved(
         )
         and (inventory is None or question.id in inventory.source_ids)
     )
+
+
+def _can_retry(reason: str | None) -> bool:
+    return reason is not None and reason not in _REPLACE_CANDIDATE_REASONS
+
+
+def _refill_guidance(rejections: Counter[str]) -> tuple[str, ...]:
+    if rejections["难度偏低"] and rejections["难度偏高"]:
+        rejections = rejections.copy()
+        rejections[MIXED_DIFFICULTY_FEEDBACK] = (
+            rejections.pop("难度偏低") + rejections.pop("难度偏高")
+        )
+    ranked = sorted(rejections, key=lambda name: (-rejections[name], name))
+    return tuple(name for name in ranked if name in REFILL_GUIDANCE)[:2]
 
 
 def review_with_refill(
@@ -89,18 +111,25 @@ def review_with_refill(
         and preapproved_originals is not None
     )
     variant_provider_error: llm.LLMError | None = None
-    attempted_sources: dict[str, Question] = {}
+    attempted_sources: dict[SourceKey, Question] = {}
+    source_rejections: dict[SourceKey, str] = {}
+    source_attempts: Counter[SourceKey] = Counter()
+    rejected_candidates: dict[QuestionKey, Question] = {}
+    difficulty_rejections: dict[GroupKey, dict[QuestionKey, Question]] = {}
+    last_review_guidance: dict[GroupKey, tuple[str, ...]] = {}
     if resuming:
+        preapproved_ids: set[str] = set()
         for question in preapproved_originals or []:
             check_cancellation(cancel_check)
             key = question.type, question.difficulty
             if (
                 delivered[key] < quota[key] and len(accepted) < requested
-                and question.id not in attempted_sources
+                and question.id not in preapproved_ids
                 and _valid_preapproved(question, params, inventory)
             ):
                 accepted.append(question)
-                attempted_sources[question.id] = question
+                preapproved_ids.add(question.id)
+                attempted_sources[key, question.id] = question
                 delivered[key] += 1
                 stats.solved += 1
                 deduper.remember(question)
@@ -121,12 +150,13 @@ def review_with_refill(
 
     def round_params(
         types: list[TypeCount], reasons: tuple[str, ...] = (),
+        *, avoid: list[Question] | None = None,
     ) -> GenerateParams:
         return params.model_copy(update={
             "types": types, "existing_stems": exclusions, "refill_reasons": reasons,
             "existing_questions": params.existing_questions + [
                 ExistingQuestion.model_construct(type=q.type, stem=q.stem, options=q.options)
-                for q in accepted[-12:]
+                for q in (accepted[-12:] if avoid is None else avoid)
             ],
         })
 
@@ -159,28 +189,45 @@ def review_with_refill(
         deficits = remaining()
         types = [item for key, count in deficits.items() for item in type_counts(key, count)]
         previous_rejections: dict[GroupKey, Counter[str]] = {}
+        prefiltered_groups: set[GroupKey] = set()
         if pool:
             with trace.question_round(round_no):
                 pending = []
+                seen_sources: set[str] = set()
                 for index, question in enumerate(pool):
+                    check_cancellation(cancel_check)
+                    key = question.type, question.difficulty
                     if original_mode and question.classification == "original":
                         identity = question.id or f"{round_no}:{index}"
-                        if identity in attempted_sources:
+                        source_key = key, identity
+                        if identity in seen_sources or (
+                            source_key in attempted_sources
+                            and not _can_retry(source_rejections.get(source_key))
+                        ):
                             continue
-                        attempted_sources[identity] = question
-                    exact = deduper.check_exact(question)
-                    if not exact.duplicate:
+                        seen_sources.add(identity)
+                        attempted_sources[source_key] = question
+                    candidate_key = refill_candidate_key(question)
+                    duplicate = (
+                        "previously_rejected" if (
+                            candidate_key in rejected_candidates
+                            or candidate_key in difficulty_rejections.get(key, {})
+                        ) else deduper.check_exact(question).reason
+                    )
+                    if duplicate is None:
                         pending.append(question)
                         continue
                     trace.question_decision(
-                        "corpus_dedup", "rejected", exact.code, candidate_id=question.id,
+                        "corpus_dedup", "rejected", duplicate, candidate_id=question.id,
                         kind=question.type.value, difficulty=question.difficulty.value, revision=0,
                     )
-                    key = (question.type, question.difficulty)
                     stats.duplicates += 1
                     stats.rejections.setdefault(key, Counter())["重复题目"] += 1
-                    previous_rejections.setdefault(key, Counter())["重复题目"] += 1
-                    if question.id:
+                    prefiltered_groups.add(key)
+                    if (key, question.id) in attempted_sources:
+                        source_rejections[key, question.id] = "重复题目"
+                    prior_reason = candidate_rejections.get(question.id)
+                    if question.id and prior_reason not in _REPLACE_CANDIDATE_REASONS:
                         candidate_rejections[question.id] = "重复题目"
                 passed, current = (
                     review_fn(pending, round_params(types), list(exclusions))
@@ -192,16 +239,37 @@ def review_with_refill(
             stats.regenerated += current.regenerated
             stats.solved += current.solved
             candidate_rejections.update(current.candidate_rejections)
+            nominees = {q.id: q for q in pending if q.id}
+            for candidate_id, reason in current.candidate_rejections.items():
+                nominee = nominees.get(candidate_id)
+                if nominee is None:
+                    continue
+                key = nominee.type, nominee.difficulty
+                source_key = key, candidate_id
+                if source_key in attempted_sources:
+                    source_rejections[source_key] = reason
+                if reason in _DIFFICULTY_REJECTIONS:
+                    difficulty_rejections.setdefault(key, {})[refill_candidate_key(nominee)] = nominee
+                elif reason in _REPLACE_CANDIDATE_REASONS:
+                    rejected_candidates[refill_candidate_key(nominee)] = nominee
             for key, reasons in current.rejections.items():
                 stats.rejections.setdefault(key, Counter()).update(reasons)
                 previous_rejections.setdefault(key, Counter()).update(reasons)
             for question in passed:
-                key = (question.type, question.difficulty)
+                key = question.type, question.difficulty
+                source_key = key, question.id
+                if source_key in attempted_sources:
+                    source_rejections.pop(source_key, None)
+                    candidate_rejections.pop(question.id, None)
+                elif _can_retry(candidate_rejections.get(question.id)):
+                    candidate_rejections.pop(question.id)
                 if original_mode and question.classification not in (
                     ("original", "variant") if params.original_shortage_choice == "fill_with_variants"
                     else ("original",)
                 ):
                     reason = "无法核对题目出处"
+                    nominee = nominees.get(question.id, question)
+                    rejected_candidates[refill_candidate_key(nominee)] = nominee
                     record_selection(question, round_no, "rejected", reason)
                     stats.rejections.setdefault(key, Counter())[reason] += 1
                     previous_rejections.setdefault(key, Counter())[reason] += 1
@@ -224,6 +292,8 @@ def review_with_refill(
                             "passed", duplicate.code if duplicate.code != "unique" else None,
                         )
                 if duplicate.duplicate:
+                    nominee = nominees.get(question.id, question)
+                    rejected_candidates[refill_candidate_key(nominee)] = nominee
                     record_selection(question, round_no, "rejected", "duplicate")
                     stats.duplicates += 1
                     stats.solved = max(0, stats.solved - 1)
@@ -231,6 +301,8 @@ def review_with_refill(
                     previous_rejections.setdefault(key, Counter())["重复题目"] += 1
                     if question.id:
                         candidate_rejections[question.id] = "重复题目"
+                        if source_key in attempted_sources:
+                            source_rejections[source_key] = "重复题目"
                     continue
                 record_selection(question, round_no, "selected")
                 delivered[key] += 1
@@ -273,20 +345,28 @@ def review_with_refill(
                         events[key][failure] += 1
                         return []
 
-                    ranked = sorted(
-                        previous_rejections.get(key, {}).items(),
-                        key=lambda entry: (-entry[1], entry[0]),
-                    )
-                    guidance = tuple(name for name, _ in ranked if name in REFILL_GUIDANCE)[:2]
-                    refill_params = round_params([item], guidance)
+                    guidance = _refill_guidance(previous_rejections.get(key, Counter()))
+                    if guidance:
+                        last_review_guidance[key] = guidance
+                    else:
+                        guidance = last_review_guidance.get(key, ())
+                        if not guidance and key in prefiltered_groups:
+                            guidance = ("重复题目",)
+                    prior = accepted if original_mode else accepted[-12:]
+                    avoid = {refill_candidate_key(q): q for q in prior}
                     if original_mode:
-                        refill_params = refill_params.model_copy(update={
-                            "original_refill": True,
-                            "existing_questions": params.existing_questions + [
-                                ExistingQuestion.model_construct(type=q.type, stem=q.stem, options=q.options)
-                                for q in attempted_sources.values()
-                            ],
-                        })
+                        for source_key, q in attempted_sources.items():
+                            if (source_key[0] == key or
+                                    source_rejections.get(source_key) not in _DIFFICULTY_REJECTIONS):
+                                avoid[refill_candidate_key(q)] = q
+                        for q in pool:
+                            if q.classification == "original":
+                                avoid[refill_candidate_key(q)] = q
+                    avoid.update(rejected_candidates)
+                    avoid.update(difficulty_rejections.get(key, {}))
+                    refill_params = round_params([item], guidance, avoid=list(avoid.values()))
+                    if original_mode:
+                        refill_params = refill_params.model_copy(update={"original_refill": True})
                     fresh = [] if resuming else generate(refill_params, list(exclusions))
                     if inventory is None and isinstance(fresh, OriginalCandidates):
                         inventory = fresh
@@ -304,11 +384,24 @@ def review_with_refill(
                         variants = generate(variant_params, list(exclusions))
                         pool.extend(variants)
                         fresh_count += len(variants)
+                        missing -= len(variants)
+                    if missing > 0 and original_mode and not resuming:
+                        retry_keys = [
+                            source_key for source_key, q in attempted_sources.items()
+                            if source_key[0] == key
+                            and _can_retry(source_rejections.get(source_key))
+                            and q not in pool
+                        ]
+                        retry_keys.sort(key=source_attempts.__getitem__)
+                        for source_key in retry_keys[:missing]:
+                            pool.append(attempted_sources[source_key])
+                            source_attempts[source_key] += 1
+                            missing -= 1
                     check_cancellation(cancel_check)
                     stats.regenerated += fresh_count
                     if failure:
                         observation.decision("failed", failure)
-                    elif fresh_count < item.count:
+                    elif missing > 0:
                         events[key]["生成未返回候选题"] += 1
                         observation.decision("failed", "生成未返回候选题")
                     else:
@@ -337,12 +430,12 @@ def review_with_refill(
         for group in groups:
             items: list[OriginalPartialItem] = []
             reasons: Counter[str] = Counter(group.rejections)
-            for q in attempted_sources.values():
-                if (q.type, q.difficulty) != (group.type, group.difficulty):
+            for source_key, q in attempted_sources.items():
+                if source_key[0] != (group.type, group.difficulty):
                     continue
-                reason = None
-                if q.id not in selected_ids and q not in accepted:
-                    reason = candidate_rejections.get(q.id, "未通过交付审核")
+                reason = source_rejections.get(source_key)
+                if reason is None and q.id not in selected_ids and q not in accepted:
+                    reason = "未通过交付审核"
                 items.append(OriginalPartialItem(
                     question_number=q.provenance.question_number if q.provenance else None,
                     excerpt=q.stem[:160], provenance=q.provenance, reason=reason,

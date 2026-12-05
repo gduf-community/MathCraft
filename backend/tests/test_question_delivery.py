@@ -2,10 +2,13 @@
 
 from collections import Counter
 
+import pytest
+
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType, TypeCount
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats
+from app.services.rag import question_gen
 from app.services.rag.question_gen import NeedConfirmError
 
 
@@ -198,3 +201,202 @@ def test_partial_refill_reports_failure_and_keeps_candidate():
     group, = groups
     assert group.missing == 1
     assert group.generation_events[failure] == 3
+
+
+@pytest.mark.parametrize(
+    ("reasons", "guidance"),
+    [
+        (("难度偏低",), ("难度偏低",)),
+        (("难度偏高",), ("难度偏高",)),
+        (("难度待复核",), ("难度待复核",)),
+        (("难度偏低", "难度偏高", "题设不足"), ("mixed_difficulty_feedback", "题设不足")),
+    ],
+)
+def test_refill_uses_difficulty_feedback_and_skips_reissued_candidates(reasons, guidance):
+    kind, difficulty = QuestionType.single, Difficulty.high
+    key = kind, difficulty
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", difficulty=difficulty,
+        types=[TypeCount(type=kind, count=1)],
+    )
+    first_pool = [
+        _candidate(f"首轮候选 {index}", kind, difficulty).model_copy(
+            update={"id": f"candidate-{index}", "options": []},
+        )
+        for index, _ in enumerate(reasons)
+    ]
+    replacement = _candidate("补充新题", kind, difficulty)
+    review_calls = []
+    refill_calls = []
+
+    def review(pool, pending, stems):
+        review_calls.append(pool)
+        if len(review_calls) > 1:
+            return _accept(pool, pending, stems)
+        return [], ReviewStats(
+            rejections={key: Counter(reasons)},
+            candidate_rejections=dict(zip((q.id for q in pool), reasons, strict=True)),
+        )
+
+    def generate(pending, _stems, _progress, _failure):
+        refill_calls.append(pending)
+        if len(refill_calls) < 3:
+            return [first_pool[0].model_copy(update={
+                "id": f"new-id-{len(refill_calls)}", "stem": f"{first_pool[0].stem}？",
+            })]
+        return [replacement]
+
+    accepted, _, groups = review_with_refill(first_pool, params, 1, [], review, generate)
+
+    assert accepted == [replacement]
+    assert review_calls == [first_pool, [replacement]]
+    assert [pending.refill_reasons for pending in refill_calls] == [guidance] * 3
+    assert {q.stem for q in refill_calls[0].existing_questions} == {q.stem for q in first_pool}
+    assert groups[0].rejections == {**Counter(reasons), "重复题目": 2}
+
+
+@pytest.mark.parametrize("retry_reason", ["无法验证", "解析公式格式错误", "解析补全失败"])
+def test_original_refill_retries_temporary_failures_after_trying_unused_sources(retry_reason):
+    kind, difficulty = QuestionType.blank, Difficulty.mid
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", source_mode="original",
+        original_shortage_choice="original_only", types=[TypeCount(type=kind, count=2)],
+    )
+    transient, rejected, fresh = [
+        _candidate(stem, kind, difficulty).model_copy(update={"id": stem, "classification": "original"})
+        for stem in ("审核暂时失败的原题", "难度待复核的原题", "未审核的原题")
+    ]
+    reviewed = []
+
+    def review(pool, pending, stems):
+        reviewed.append(pool)
+        if len(reviewed) > 1:
+            return _accept(pool, pending, stems)
+        return [], ReviewStats(
+            rejections={(kind, difficulty): Counter({retry_reason: 1, "难度待复核": 1})},
+            candidate_rejections={transient.id: retry_reason, rejected.id: "难度待复核"},
+        )
+
+    def generate(pending, _stems, _progress, _failure):
+        assert {q.stem for q in pending.existing_questions} == {transient.stem, rejected.stem}
+        return [fresh]
+
+    accepted, stats, groups = review_with_refill(
+        [transient, rejected], params, 2, [], review, generate,
+    )
+
+    assert reviewed == [[transient, rejected], [fresh, transient]]
+    assert accepted == [fresh, transient]
+    assert stats.candidate_rejections == {rejected.id: "难度待复核"}
+    assert groups[0].missing == 0
+
+
+@pytest.mark.parametrize("source_mode", ["new", "original"])
+def test_difficulty_rejection_only_excludes_candidate_from_its_target_tier(source_mode):
+    kind = QuestionType.blank
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", source_mode=source_mode,
+        original_shortage_choice="original_only" if source_mode == "original" else None,
+        types=[
+            TypeCount(type=kind, count=1, difficulty=Difficulty.high),
+            TypeCount(type=kind, count=1, difficulty=Difficulty.mid),
+        ],
+    )
+    too_easy = _candidate("适合中档的题目", kind, Difficulty.high).model_copy(update={
+        "id": "first", "classification": "original" if source_mode == "original" else "innovative",
+    })
+    medium = too_easy.model_copy(update={
+        "difficulty": Difficulty.mid, "id": too_easy.id if source_mode == "original" else "mid",
+    })
+    hard = too_easy.model_copy(update={"id": "hard", "stem": "适合高档的题目"})
+
+    def review(pool, pending, stems):
+        if pool == [too_easy]:
+            return [], ReviewStats(
+                rejections={(kind, Difficulty.high): Counter({"难度偏低": 1})},
+                candidate_rejections={too_easy.id: "难度偏低"},
+            )
+        return _accept(pool, pending, stems)
+
+    def generate(pending, _stems, _progress, _failure):
+        group, = pending.types
+        blocked = {q.stem for q in pending.existing_questions}
+        if group.difficulty == Difficulty.high:
+            assert too_easy.stem in blocked
+            return [hard]
+        assert too_easy.stem not in blocked
+        return [medium]
+
+    accepted, _, groups = review_with_refill([too_easy], params, 2, [], review, generate)
+
+    assert accepted == [hard, medium]
+    assert all(group.missing == 0 for group in groups)
+
+
+def test_original_refill_retries_untried_source_before_repeating_failed_retry():
+    kind, difficulty = QuestionType.blank, Difficulty.mid
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", source_mode="original",
+        original_shortage_choice="original_only", types=[TypeCount(type=kind, count=2)],
+    )
+    first, second, fresh = [
+        _candidate(stem, kind, difficulty).model_copy(update={"id": stem, "classification": "original"})
+        for stem in ("持续无法验证的题目", "再次审核可通过的题目", "未审核的题目")
+    ]
+    reviewed = Counter()
+
+    def review(pool, _pending, _stems):
+        reviewed.update(q.id for q in pool)
+        rejected = {
+            q.id: "无法验证" for q in pool if q == first or (q == second and reviewed[q.id] == 1)
+        }
+        return [q for q in pool if q.id not in rejected], ReviewStats(
+            rejections={(kind, difficulty): Counter(rejected.values())},
+            candidate_rejections=rejected,
+        )
+
+    def generate(pending, _stems, _progress, _failure):
+        return [] if fresh.stem in {q.stem for q in pending.existing_questions} else [fresh]
+
+    accepted, _, groups = review_with_refill([first, second], params, 2, [], review, generate)
+
+    assert accepted == [fresh, second]
+    assert reviewed == Counter({first.id: 2, second.id: 2, fresh.id: 1})
+    assert groups[0].missing == 0
+
+
+def test_generation_filters_rejected_candidate_before_refill_quota(monkeypatch):
+    kind, difficulty = QuestionType.single, Difficulty.high
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-doc", difficulty=difficulty,
+        source_mode="new", allow_knowledge_only=True, types=[TypeCount(type=kind, count=1)],
+    )
+    original = Question(id="first", type=kind, difficulty=difficulty, stem="已退回的候选")
+    repeat = original.model_copy(update={"id": "repeat", "stem": f"{original.stem}？"})
+    fresh = _candidate("新的候选", kind, difficulty)
+    reviewed = []
+
+    def review(pool, pending, stems):
+        reviewed.append(pool)
+        if pool == [original]:
+            return [], ReviewStats(
+                rejections={(kind, difficulty): Counter({"难度偏低": 1})},
+                candidate_rejections={original.id: "难度偏低"},
+            )
+        return _accept(pool, pending, stems)
+
+    def generate(pending, stems, progress, failure):
+        return question_gen.generate_questions(
+            pending, "fake.pdf", existing_stems=stems, progress_cb=progress,
+            on_failure=failure, allow_partial=True,
+            retrieve_fn=lambda _query: [{"text": "fixture context"}],
+        )
+
+    monkeypatch.setattr(question_gen, "_plan_points", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(question_gen, "_gen_batch", lambda *_args, **_kwargs: [repeat, fresh])
+
+    accepted, _, groups = review_with_refill([original], params, 1, [], review, generate)
+
+    assert accepted == [fresh]
+    assert reviewed == [[original], [fresh]]
+    assert groups[0].missing == 0

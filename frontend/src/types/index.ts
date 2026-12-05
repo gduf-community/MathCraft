@@ -42,6 +42,21 @@ export interface OptionItem {
   text: string
 }
 
+export interface QuestionDifficultyReview {
+  total?: number
+  tier?: string
+  scores?: Record<string, number>
+  defectCodes?: string[]
+  suggestion?: string
+  passed?: boolean
+  judgeTotals?: number[]
+  shadow?: {
+    version: string
+    tier: Difficulty | '待复核' | '不可用'
+    evidence: string
+  }
+}
+
 export interface Question {
   id: string
   /** 接口返回的原始更新时间，用于校验手动编辑版本。 */
@@ -52,17 +67,10 @@ export interface Question {
   /** 分值 */
   score: number
   difficulty: Difficulty
-  /** 盲评加权总分 1~5，0 表示未评估 */
+  /** 四维加权总分 1~5，0 表示未评估 */
   difficultyScore?: number
-  /** 盲评明细：各维分、判定档与缺陷码 */
-  difficultyReview?: {
-    total?: number
-    tier?: string
-    scores?: Record<string, number>
-    defectCodes?: string[]
-    suggestion?: string
-    passed?: boolean
-  }
+  /** 四维评分与试行盲评明细 */
+  difficultyReview?: QuestionDifficultyReview
   /** 题干，内联 LaTeX 用 $...$ 包裹 */
   stem: string
   /** 客观题选项；主观题为空数组 */

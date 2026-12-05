@@ -163,23 +163,58 @@ def test_duplicate_stem_is_dropped(db):
     assert "定积分" in kept[0].stem
 
 
-def test_arbitration_when_judges_disagree(db, monkeypatch):
-    low = question_review.parse_review({"scores": LOW_SCORES, "passed": True}, Difficulty.high)
-    good = question_review.parse_review({"scores": GOOD_SCORES, "passed": True}, Difficulty.high)
-    sequence = [low, good, good]
-    calls = {"n": 0}
+@pytest.mark.parametrize("third_score, expected, passed", [
+    (3.07, "高", True),
+    (2.93, "中", False),
+    (1.00, "", False),
+    (None, "", False),
+])
+def test_cross_tier_reviews_require_a_majority(monkeypatch, third_score, expected, passed):
+    below = {**GOOD_SCORES, "steps": 2, "abstraction": 3, "computation": 3, "trap": 4}
+    above = {**below, "steps": 4, "trap": 2}
+    lowest = {**dict.fromkeys(GOOD_SCORES, 1), "unique": 5}
+    results = {
+        score: question_review.parse_review({"scores": scores, "passed": True}, Difficulty.high)
+        for score, scores in [(2.93, below), (3.07, above), (1.00, lowest)]
+    }
+    sequence = iter([results[2.93], results[3.07], results.get(third_score)])
+    monkeypatch.setattr(question_review, "_judge_once", lambda *_a, **_k: next(sequence))
 
-    def fake_judge(question, target, scope, api_key):
-        item = sequence[min(calls["n"], len(sequence) - 1)]
-        calls["n"] += 1
-        return dict(item)
+    review = question_review.evaluate(_q("题目"), Difficulty.high, "导数", None)
 
-    monkeypatch.setattr(question_review, "_judge_once", fake_judge)
-    review = question_review.evaluate(_q("题目"), Difficulty.high, "导数", "sk-test")
-
-    assert calls["n"] == 3
     assert review["arbitrated"] is True
-    assert review["passed"] is True
+    assert sorted(review["judgeTotals"][:2]) == [2.93, 3.07]
+    assert review["judgeTotals"][2:] == ([] if third_score is None else [third_score])
+    assert review["tier"] == expected
+    assert review["passed"] is passed
+    assert bool(review.get("needsReview")) is (not expected)
+
+
+@pytest.mark.parametrize("shadow_tier", ["低", "不可用"])
+def test_trial_difficulty_only_sees_exam_content_and_cannot_reject(monkeypatch, shadow_tier):
+    question = _q("求导。", QuestionType.compute)
+    question.analysis = "成品解析。"
+    independent = question_review._SolveResult(
+        question_review.SolveStatus.SOLVED, evidence="独立求解证据。", answer="A",
+    )
+    old = question_review.parse_review({"scores": GOOD_SCORES, "passed": True}, Difficulty.high)
+    monkeypatch.setattr(question_review, "evaluate", lambda *_a, **_k: {
+        **old, "unknown": False, "judgeTotals": [3.57, 3.57],
+    })
+    inputs = []
+
+    def blind_reply(messages, *_a, **_k):
+        inputs.append(json.loads(messages[-1]["content"]))
+        if shadow_tier == "不可用":
+            raise ValueError("模拟试行评审失败")
+        return {"tier": shadow_tier, "evidence": "直接应用求导公式。"}
+
+    monkeypatch.setattr(question_review, "_chat_json_low", blind_reply)
+
+    assert question_review._accept_candidate(question, independent, "导数", None, None) is None
+    assert inputs == [{"type": "compute", "stem": "求导。", "options": [], "scope": "导数"}]
+    assert question.difficultyScore == 3.57
+    assert question.difficultyReview["shadow"]["tier"] == shadow_tier
 
 
 def test_repair_then_accept(db, monkeypatch):
@@ -823,7 +858,7 @@ def test_counterexample_repair_restarts_complete_review(db, monkeypatch, outcome
 
     assert len(repair_calls) == 1
     assert len(solve_calls) == (1 if original else 2)
-    assert len(joint_calls) == (2 if original else 1)
+    assert len(joint_calls) == 2
     assert question.stem != repaired.stem
     if outcome == "pass":
         assert result[0].stem == repaired.stem
@@ -919,7 +954,7 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
     else:
         reason = {
             "undefined_option": "选项不合格", "missing_evidence": "无法验证",
-            "wrong_tier": "难度不符",
+            "wrong_tier": "难度偏高",
         }[outcome]
         assert not result
         assert stats.rejections == {(question.type, question.difficulty): {reason: 1}}
@@ -1055,7 +1090,7 @@ def test_explanation_only_repair_keeps_original_content_and_rechecks(
 
     assert len(repair_calls) == 1
     assert len(solve_calls) == (1 if outcome == "changed_answer" else 2)
-    assert len(revision_judgments) == (0 if outcome == "changed_answer" else 1)
+    assert len(revision_judgments) == (0 if outcome == "changed_answer" else 2)
     assert question.analysis == "用生成函数求得 1。"
     if outcome == "accepted":
         fixed, = result
@@ -1157,10 +1192,11 @@ def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
         assert payload["analysis"] == revised_analysis
         assert payload["answer"] == confirmed_answer
         report = json.loads(_review_json(scores))
-        if events.count("acceptance") == 1 or outcome == "invalid_review":
-            del report["answerValid"]
-        if events.count("acceptance") == 2:
+        retry = len(messages) > 1
+        if retry:
             assert "answerValid" in messages[-1]["content"]
+        if not retry or outcome == "invalid_review":
+            del report["answerValid"]
         return json.dumps(report, ensure_ascii=False)
 
     monkeypatch.setattr(question_review.llm, "chat_json", solve_or_explain)
@@ -1172,7 +1208,7 @@ def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
     if outcome == "conflict":
         assert not result and "acceptance" not in events
         return
-    assert events[-3:] == ["repair", "acceptance", "acceptance"]
+    assert events[-5:] == ["repair"] + ["acceptance"] * 4
     if outcome == "invalid_review":
         assert not result and stats.rejections == {key: {"无法验证": 1}}
         return

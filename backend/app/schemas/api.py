@@ -288,7 +288,9 @@ class ChatSavedQuestion(BaseModel):
     score: int
     difficulty: Difficulty
     difficulty_score: float
-    difficulty_review: dict[str, object] | None
+    difficulty_review: dict[str, object] | None = Field(
+        description="四维审核明细，可含 judgeTotals 和 shadow 试行盲评。",
+    )
     stem: str
     options: list[dict[str, object]]
     answer: str

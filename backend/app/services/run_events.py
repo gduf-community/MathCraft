@@ -35,12 +35,13 @@ T = TypeVar("T")
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_.:-]{1,100}\Z")
 _EVENT_NAME = "mathcraft.run_stage"
 _Error = str | None
-_Value = str | int | float | list[str] | dict[str, int] | None
+_Value = str | int | float | list[str] | list[float] | dict[str, int] | None
 
 _STAGES = frozenset({
     "planning", "nomination", "generation", "refill", "candidate_review", "independent_solve",
     "solution_completion", "repair", "re_review", "final_acceptance", "corpus_dedup",
     "finished_dedup", "delivery", "summary", "symbolic_solve", "retrieval", "answer",
+    "difficulty_shadow",
 })
 _QUESTION_DECISIONS = frozenset({
     "formed", "passed", "rejected", "repaired", "failed", "selected", "skipped", "committed",
@@ -62,6 +63,9 @@ _REASON_CODES = {
     "选项不合格": "invalid_options",
     "超出范围": "out_of_scope",
     "难度不符": "difficulty_mismatch",
+    "难度偏低": "difficulty_too_low",
+    "难度偏高": "difficulty_too_high",
+    "难度待复核": "difficulty_unresolved",
     "原题选项缺失": "original_options_missing",
     "原题被改动": "original_changed",
     "重复题目": "duplicate",
@@ -73,7 +77,7 @@ _REASON_CODES = {
 }
 _SAFE_REASON_CODES = frozenset(_REASON_CODES.values()) | {
     "wrong_type", "quota_filled", "invalid_output", "generation_underproduced",
-    "legacy_stem", "exact_duplicate", "semantic_duplicate",
+    "legacy_stem", "exact_duplicate", "semantic_duplicate", "previously_rejected",
     "embedding_unavailable", "verdict_unavailable", "verdict_uncertain",
     "rerank_fallback", "rerank_skipped", "no_candidates",
     "no_context", "model_error", "refused",
@@ -357,6 +361,29 @@ def question_stage(
             if observation._failures:
                 event.fields["failure_codes"] = sorted(observation._failures)
         event.finish(error)
+
+
+def record_difficulty_comparison(
+    *, legacy_tier: str, legacy_total: float | None, shadow_tier: str, version: str,
+    judge_totals: Sequence[float],
+) -> None:
+    """保存最终验收阶段的新旧档位及四维评分元数据。"""
+    stage = _current_stage.get()
+    if stage is None or stage.event is None or stage.event.fields["stage"] != "final_acceptance":
+        return
+    if (
+        legacy_tier not in _DIFFICULTIES | {"待复核"}
+        or shadow_tier not in _DIFFICULTIES | {"待复核", "不可用"}
+        or not _IDENTIFIER.fullmatch(version)
+    ):
+        return
+    stage.event.fields.update(
+        legacy_difficulty=legacy_tier,
+        legacy_difficulty_score=legacy_total,
+        legacy_judge_totals=list(judge_totals),
+        shadow_difficulty=shadow_tier,
+        shadow_difficulty_version=version,
+    )
 
 
 def record_question_failure(code: str) -> None:
