@@ -117,6 +117,7 @@ chore(deps): 升级 fastapi 至 0.115
 - 新功能的设计文档统一放在 `docs/design/`；新增功能设计文档完成后，应同步归档到该目录。
 - 后端目录遵循第 4 节；题库与文档业务沿用现有 banks/documents 模块，检索与出题编排位于 `backend/app/services/rag/`。`apps/desktop/` 与 `packages/contracts/` 是预留目录，不视为已实现客户端或契约生成机制。
 - 依赖变更同步对应 `pyproject.toml` 和锁文件；后端独立 uv 工作流与仓库根安装配置都受影响时同步维护。可选能力使用明确的可选依赖分组，不默认加入核心依赖。
+- 修改依赖时，同步更新受影响的 CI 工作流中的依赖安装项、依赖组或系统包，并核对 CI 使用的清单与锁文件对应。
 - 测试放 `backend/tests/`，文件名 `test_*.py`，通过 `conftest.py` 的 fixture 获取客户端、临时数据与模型替身；Redis 测试隔离要求见第 2 节。
 - `frontend/` 为教师与学生共用的 React 19 + Vite 前端，`node_modules/` 与构建产物 `dist/` 不提交；API 请求、响应与前端映射同时维护，不能把历史设计或残留 mock 当作当前功能证据。
 

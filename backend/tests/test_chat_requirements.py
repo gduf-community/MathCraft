@@ -332,10 +332,10 @@ def test_missing_parent_requires_attachment_with_question_or_changed_scope(monke
     state = blocked["slot_state"]
     attached = turn(state, "已补充母题", {}, "例1 已知半径为 3，求圆的面积。")
     question, = attached["questions"]
-    assert question["classification"] == "innovative" and question["provenance"] is None
+    assert question.classification == "innovative" and question.provenance is None
     rescoped = turn(state, "改成第二章", {"scope": "第二章"})
     question, = rescoped["questions"]
-    assert question["provenance"]["page"] == 7
+    assert question.provenance is not None and question.provenance.page == 7
 
 
 @pytest.mark.parametrize(("previous", "extracted", "button", "expected"), [

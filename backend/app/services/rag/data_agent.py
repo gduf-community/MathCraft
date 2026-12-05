@@ -24,10 +24,7 @@ from app.schemas.api import ChatConfirmResponse
 from app.schemas.question import normalize_difficulty
 from app.services import papers
 from app.services.rag import data_approvals
-from app.services.generation_cancellation import GenerationCanceled
 from app.services.paper_state import lock_paper
-from app.services.rag.llm import chat_json
-from app.services.rag.prompts import DATA_SYSTEM
 
 ENTITY_LABELS = {"favorites": "题目收藏", "questions": "我出的题", "papers": "我的试卷",
                  "spaces": "学习空间", "attempts": "学生做题记录"}
@@ -228,30 +225,6 @@ def _preview(db: Session, user: User, entity: str, dsl: dict) -> tuple[list[str]
     return [row["id"] for row in rows], [
         "；".join(f"{k}：{v}" for k, v in row["cells"].items()) for row in rows[:5]
     ]
-
-
-def run_data_request(
-    db: Session, user: User, message: str, api_key: str | None,
-    *, session_id: str | None = None,
-) -> dict:
-    """数据管理入口：LLM 转 DSL 后执行或生成确认预览。返回 chat 响应片段。"""
-    try:
-        dsl = chat_json(
-            [
-                {"role": "system", "content": DATA_SYSTEM},
-                {"role": "user", "content": message},
-            ],
-            api_key=api_key,
-            thinking_off=True,
-        )
-    except GenerationCanceled:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        from app.services.rag.llm import LLMError, friendly_error
-
-        return {"reply": friendly_error(exc) if isinstance(exc, LLMError) else "数据查询服务暂时不可用，请稍后再试。",
-                "questions": [], "done": True}
-    return execute_data_plan(db, user, dsl, session_id=session_id)
 
 
 def execute_data_plan(

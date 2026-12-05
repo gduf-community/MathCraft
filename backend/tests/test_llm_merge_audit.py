@@ -178,7 +178,7 @@ def test_invalidation_prevents_inflight_old_read_from_republishing_cache(monkeyp
 
 def _ctx(canceled):
     return SimpleNamespace(
-        session=SimpleNamespace(bank_id="fake-bank", document_id="fake-doc"),
+        user=None, session=SimpleNamespace(bank_id="fake-bank", document_id="fake-doc"),
         message="解释定义", history=[], api_key="fake-personal-key", doc_name="fake.pdf",
         progress_cb=lambda *_: None, cancel_check=canceled.is_set,
         images=None, attachment_context="", qa_source="simplified", has_original=False,
@@ -192,7 +192,9 @@ def test_qa_skill_cancel_after_invalid_json_stops_sdk_retry(runtime_sdk, monkeyp
     monkeypatch.setattr(qa, "answer_with_sdk", lambda msgs, **kw: REAL_JSON(
         msgs, api_key=kw["api_key"], cancel_check=kw["cancel_check"],
     ))
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **k: [{"text": "fixture"}])
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        qa.material_retrieval.MaterialHits("test-version", [{"text": "fixture"}]), None,
+    ))
 
     def respond(request):
         calls.append(request)
@@ -219,14 +221,17 @@ def test_qa_skill_cancellation_never_becomes_fallback_reply(monkeypatch, stage):
         calls.append("retrieve")
         if stage == "retrieval":
             canceled.set()
-            return []
-        return [{"text": "fixture"}]
+            return qa.material_retrieval.MaterialHits("test-version", [])
+        return qa.material_retrieval.MaterialHits("test-version", [{"text": "fixture"}])
 
     def model(*args, **kwargs):
         calls.append("model")
         raise GenerationCanceled("fixture direct cancel")
 
-    monkeypatch.setattr(qa, "retrieve_for_generation", retrieve)
+    monkeypatch.setattr(qa.material_retrieval, "pin_material", lambda *a, **kw: (
+        qa.material_retrieval.MaterialScope("fake-bank", "fake-doc", simplified_version="test-v1")
+    ))
+    monkeypatch.setattr(qa.material_retrieval, "search_pinned", retrieve)
     monkeypatch.setattr(qa, "answer_with_sdk", model)
     with pytest.raises(ChatCanceled):
         skills.run_qa(_ctx(canceled))

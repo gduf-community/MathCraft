@@ -1,5 +1,6 @@
 """模型配置接口测试：读取、保存、掩码、清除、测试连接。"""
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -359,7 +360,24 @@ def test_test_deepseek_without_key(client, teacher):
     assert resp.json()["detail"]["code"] == "DEEPSEEK_KEY_MISSING"
 
 
-def test_test_deepseek_with_key(client, teacher):
+@pytest.fixture
+def deepseek_requests(monkeypatch: pytest.MonkeyPatch) -> list[llm.LlmRuntime]:
+    """替换连接客户端，记录本次探测使用的配置快照。"""
+    requests: list[llm.LlmRuntime] = []
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Pong"))])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=lambda **kwargs: completion,
+    )))
+
+    def get_client(*, runtime: llm.LlmRuntime) -> SimpleNamespace:
+        requests.append(runtime)
+        return client
+
+    monkeypatch.setattr(llm, "get_client", get_client)
+    return requests
+
+
+def test_test_deepseek_with_key(client, teacher, deepseek_requests):
     client.put(
         "/api/users/me/model-settings",
         json={"deepseek_api_key": "sk-test-deepseek-1234"},
@@ -367,31 +385,26 @@ def test_test_deepseek_with_key(client, teacher):
     )
     resp = client.post("/api/users/me/model-settings/test-deepseek", headers=teacher)
     assert resp.status_code == 200
-    assert resp.json()["ok"] is True
+    assert resp.json() == {"ok": True, "model": "DeepSeek Flash", "reply": "Pong"}
+    assert len(deepseek_requests) == 1
 
 
 def test_personal_deepseek_url_probe_requires_personal_key(
     client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    deepseek_requests: list[llm.LlmRuntime],
 ) -> None:
     """个人地址只能接收当前用户提供或保存的密钥。"""
     monkeypatch.setattr(
         llm, "get_platform_llm",
         lambda: ("fake-platform-key", "https://platform.example.test/v1", "fake-model"),
     )
-    requests: list[tuple[str, str, str]] = []
-
-    def fake_chat_text(messages, *, api_key, temperature, max_tokens):
-        requests.append(llm.resolve_runtime(api_key))
-        return "Pong"
-
-    monkeypatch.setattr(llm, "chat_text", fake_chat_text)
     settings_path = "/api/users/me/model-settings"
     probe_path = f"{settings_path}/test-deepseek"
     base_url = "https://personal.example.test/v1"
     denied = client.post(probe_path, headers=teacher, json={"deepseek_base_url": base_url})
     assert denied.status_code == 400
     assert denied.json()["detail"]["code"] == "DEEPSEEK_KEY_MISSING"
-    assert requests == []
+    assert deepseek_requests == []
 
     saved = client.put(settings_path, headers=teacher, json={
         "deepseek_api_key": "fake-personal-key",
@@ -400,18 +413,13 @@ def test_personal_deepseek_url_probe_requires_personal_key(
     assert saved.status_code == 200
     assert client.get(settings_path, headers=teacher).json()["deepseek_base_url"] == base_url
     assert client.post(probe_path, headers=teacher).status_code == 200
-    assert requests == [("fake-personal-key", base_url, "fake-model")]
+    assert [runtime.credentials for runtime in deepseek_requests] == [
+        ("fake-personal-key", base_url, "fake-model"),
+    ]
 
 
-def test_test_deepseek_prefers_provided_key(client, teacher, monkeypatch):
+def test_test_deepseek_prefers_provided_key(client, teacher, deepseek_requests):
     """body 提供输入值时连接测试优先使用该值，不落库。"""
-    captured: dict[str, str] = {}
-
-    def fake_chat_text(messages, *, api_key, temperature, max_tokens):
-        captured["api_key"] = api_key
-        return "Pong"
-
-    monkeypatch.setattr(llm, "chat_text", fake_chat_text)
     client.put(
         "/api/users/me/model-settings",
         json={"deepseek_api_key": "sk-saved-key-0001"},
@@ -423,7 +431,7 @@ def test_test_deepseek_prefers_provided_key(client, teacher, monkeypatch):
         json={"deepseek_api_key": "sk-input-key-0002"},
     )
     assert resp.status_code == 200
-    assert captured["api_key"] == "sk-input-key-0002"
+    assert [runtime.api_key for runtime in deepseek_requests] == ["sk-input-key-0002"]
     data = client.get("/api/users/me/model-settings", headers=teacher).json()
     assert data["deepseek_key_masked"] == "sk-****0001"
 
@@ -468,7 +476,7 @@ def test_deepseek_rejects_untrusted_exception_messages(
     def fail(*args, **kwargs) -> str:
         raise error_type(marker)
 
-    monkeypatch.setattr(llm, "chat_text", fail)
+    monkeypatch.setattr(llm, "get_client", fail)
     assert client.put(
         "/api/users/me/model-settings", headers=teacher,
         json={"deepseek_api_key": "fake-api-key-for-exception-test-only"},

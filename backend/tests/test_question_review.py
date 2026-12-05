@@ -11,7 +11,7 @@ from app.db import SessionLocal, Base, engine
 from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType, TypeCount
 from app.services.generation_cancellation import GenerationCanceled
 from app.services import latex_utils, question_review
-from app.services.rag import question_gen
+from app.services.rag import question_gen, sdk_runtime, sdk_validation_tools
 from app.services.question_review import review_questions as real_review
 
 _REAL_EMBED_TEXTS = question_review.embeddings.embed_texts
@@ -1185,7 +1185,22 @@ def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
     assert not stats.rejections
 
 
-def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_options(db, monkeypatch):
+@pytest.mark.usefixtures("symbolic_result_budget")
+@pytest.mark.parametrize("tool_available", [True, False])
+def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_options(
+    db, monkeypatch, sdk_model, tool_available,
+):
+    run_agent = sdk_runtime.run_agent
+    tool_requests = []
+
+    def run_symbolic_agent(name, *args, **kwargs):
+        if name == "question_symbolic_verification":
+            tool_requests.append(name)
+            if not tool_available:
+                raise question_review.llm.LLMError("Provider rejected the requested tool")
+        return run_agent(name, *args, **kwargs)
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", run_symbolic_agent)
     computation = Question(
         type=QuestionType.compute, difficulty=Difficulty.low, stem="计算 $0.1+0.2$ 的值。",
     )
@@ -1227,6 +1242,40 @@ def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_option
     )
     assert stats.solved == 1
     assert stats.rejections == {choice_key: {"选项不合格": 1}}
+    assert 2 <= len(tool_requests) <= 3  # A rejected candidate may be repaired once.
+    symbol_calls = [call for call in sdk_model.calls if call.tools == ("verify_question_symbolically",)]
+    assert len(symbol_calls) == (len(tool_requests) if tool_available else 0)
+
+
+@pytest.mark.parametrize("canceled", [False, True])
+def test_symbolic_tool_refusal_falls_back_once_unless_canceled(monkeypatch, canceled):
+    sdk_attempted = False
+    calculations = []
+
+    def refuse(*args, **kwargs):
+        nonlocal sdk_attempted
+        sdk_attempted = True
+        raise question_review.llm.LLMError("Provider refused the tool")
+
+    def check():
+        if sdk_attempted and canceled:
+            raise GenerationCanceled
+
+    def exact(stem, kind, cancel_check):
+        calculations.append((stem, kind))
+        return sdk_validation_tools.SymbolicResult("solved", "3")
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", refuse)
+    monkeypatch.setattr(sdk_validation_tools, "solve_symbolic", exact)
+    stem = "计算 $1+2$ 的值。"
+    if canceled:
+        with pytest.raises(GenerationCanceled):
+            sdk_validation_tools.solve_with_symbolic_tool(stem, "compute", None, check)
+        assert calculations == []
+    else:
+        evidence = sdk_validation_tools.solve_with_symbolic_tool(stem, "compute", None, check)
+        assert evidence.answer == "3"
+        assert calculations == [(stem, "compute")]
 
 
 @pytest.mark.parametrize("has_defect", [True, False])

@@ -14,8 +14,8 @@ from sqlalchemy.orm import aliased
 
 from app.db import SessionLocal
 from app.models.chat import ChatAttachment, ChatMessage, ChatSession
-from app.services.generation_cancellation import cancellation_kwargs, check_cancellation, run_checked
-from app.services.rag import llm
+from app.services.generation_cancellation import check_cancellation, run_checked
+from app.services.rag import llm, sdk_runtime
 
 logger = logging.getLogger(__name__)
 MAX_CONTEXT_CHARS = 12_000
@@ -182,6 +182,20 @@ def _excluded_attachment_ids(message: str, catalog: Sequence[_Attachment]) -> se
     return excluded
 
 
+def _run_selector(
+    messages: list[dict[str, str]], api_key: str | None,
+    cancel_check: Callable[[], None] | None,
+) -> dict:
+    """Run attachment selection through the shared Agents SDK runtime."""
+    instructions = messages[0]["content"]
+    input_items = [sdk_runtime.user_input(messages[1]["content"], None)]
+    return sdk_runtime.run_json_agent(
+        "chat_attachment_selector", instructions, input_items, api_key,
+        max_output_tokens=600, temperature=0, thinking=False, retries=0,
+        budget_escalations=0, cancel_check=cancel_check,
+    )
+
+
 def _select_reads(
     message: str,
     current: list[_Attachment],
@@ -198,14 +212,12 @@ def _select_reads(
     }
     catalog = current + history
     try:
+        messages = [
+            {"role": "system", "content": _SELECT_SYSTEM},
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+        ]
         result = run_checked(
-            cancel_check, llm.chat_json,
-            [
-                {"role": "system", "content": _SELECT_SYSTEM},
-                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
-            ],
-            api_key=api_key, retries=0, max_tokens=600, thinking_off=True, temperature=0,
-            budget_escalations=0, **cancellation_kwargs(cancel_check),
+            cancel_check, _run_selector, messages, api_key=api_key, cancel_check=cancel_check,
         )
     except llm.LLMError:
         logger.info("Attachment reference selection failed; using explicitly named attachments")

@@ -23,8 +23,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = Path(__file__).with_name("question_timing_scenario.py")
 # This fixture was checked for FakeRedis, network denial and disabled secret sources.
-FIXTURE_REF = "2058d2ad93cf9fec2dfa2769277bf0fea8599910"
-SDK_FIXTURE_REF = "0551621"
+FIXTURE_REF = "0551621"
 STAGES = ("model", "retrieval", "review", "persistence")
 
 
@@ -137,12 +136,14 @@ def prepare_browser(revision: str, sandbox: Path, env: dict[str, str]) -> None:
     env["MATHCRAFT_TIMING_CHROME"] = chrome
 
 
-def measure(ref: str, repeats: int, entry: str = "parameter", case: str = "standard") -> dict:
+def measure(ref: str, repeats: int, entry: str = "chat", case: str = "standard") -> dict:
     """Run the same isolated HTTP scenario against one trusted project revision."""
+    if entry != "chat":
+        raise ValueError("only the chat entry point can be measured")
     if repeats < 1:
         raise ValueError("repeats must be positive")
     revision = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
-    frontend_tree = git("rev-parse", f"{revision}:frontend").decode().strip() if entry == "chat" else None
+    frontend_tree = git("rev-parse", f"{revision}:frontend").decode().strip()
     app_tree = git("rev-parse", f"{revision}:backend/app").decode().strip()
     with tempfile.TemporaryDirectory(prefix="mathcraft-timing-") as dirname:
         sandbox = Path(dirname)
@@ -153,10 +154,9 @@ def measure(ref: str, repeats: int, entry: str = "parameter", case: str = "stand
         tests = sandbox / "backend/tests"
         tests.mkdir()
         (tests / "conftest.py").write_bytes(git("show", f"{FIXTURE_REF}:backend/tests/conftest.py"))
-        if entry == "chat":
-            (tests / "sdk_model_support.py").write_bytes(
-                git("show", f"{SDK_FIXTURE_REF}:backend/tests/sdk_model_support.py")
-            )
+        (tests / "sdk_model_support.py").write_bytes(
+            git("show", f"{FIXTURE_REF}:backend/tests/sdk_model_support.py")
+        )
         scenario_file = tests / "test_scenario.py"
         shutil.copyfile(SCENARIO, scenario_file)
         scenario_hash = hashlib.sha256(scenario_file.read_text(encoding="utf-8").encode()).hexdigest()
@@ -167,13 +167,13 @@ def measure(ref: str, repeats: int, entry: str = "parameter", case: str = "stand
                                   "TMPDIR"), dirname))
         env.update(PYTHONUTF8="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", ANONYMIZED_TELEMETRY="False",
                    HF_HUB_OFFLINE="1", MATHCRAFT_TIMING_REPEATS=str(repeats),
-                   MATHCRAFT_TIMING_ENTRY=entry, MATHCRAFT_TIMING_CASE=case)
+                   MATHCRAFT_TIMING_CASE=case)
         expected = repeats * (2 if case == "standard" else 1)
-        samples, collection = collect_batch(revision, sandbox, env, entry, repeats, expected)
-    return {"evidence": "isolated_browser" if entry == "chat" else "isolated_http",
+        samples, collection = collect_batch(revision, sandbox, env, repeats, expected)
+    return {"evidence": "isolated_browser",
             "frontend_tree": frontend_tree, "revision": revision, "fixture_revision": FIXTURE_REF,
             "scenario_sha256": scenario_hash, "entry": entry, "case": case,
-            "sdk_fixture_revision": SDK_FIXTURE_REF if entry == "chat" else None,
+            "sdk_fixture_revision": FIXTURE_REF,
             "app_tree": app_tree,
             "python": platform.python_version(), "platform": platform.platform(),
             "packages": {name: version(name) for name in ("sqlalchemy", "fastapi", "chromadb",
@@ -211,7 +211,7 @@ def collect_chat_samples(command: list[str], sandbox: Path, env: dict[str, str],
     return recovered, faults
 
 
-def collect_batch(revision: str, sandbox: Path, env: dict[str, str], entry: str,
+def collect_batch(revision: str, sandbox: Path, env: dict[str, str],
                   repeats: int, expected: int) -> tuple[list[dict], dict]:
     """Recover fully written samples and submission evidence even if the collector stops."""
     error = None
@@ -222,13 +222,9 @@ def collect_batch(revision: str, sandbox: Path, env: dict[str, str], entry: str,
     recovered: dict[str, dict] = {}
     faults: list[dict] = []
     try:
-        if entry == "chat":
-            prepare_browser(revision, sandbox, env)
-            recovered, faults = collect_chat_samples(command, sandbox, env, repeats)
-        else:
-            phase = "pytest"
-            run_process([*command, str(sandbox / "backend/tests")],
-                        cwd=sandbox, env=env, timeout=680 * repeats + 120)
+        prepare_browser(revision, sandbox, env)
+        phase = "pytest"
+        recovered, faults = collect_chat_samples(command, sandbox, env, repeats)
     except ProcessTimeout as exc:
         error = f"{phase}_timeout"
         expired_at = exc.observed_s
@@ -300,7 +296,7 @@ def main() -> None:
     bench = commands.add_parser("bench")
     bench.add_argument("--ref", required=True)
     bench.add_argument("--repeats", type=int, default=5)
-    bench.add_argument("--entry", choices=("parameter", "chat"), default="parameter")
+    bench.add_argument("--entry", choices=("chat",), default="chat")
     bench.add_argument("--case", choices=("standard", "shortfall"), default="standard")
     bench.add_argument("--output", type=Path, required=True)
     report = commands.add_parser("report")

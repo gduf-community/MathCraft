@@ -66,9 +66,10 @@ class Settings(BaseSettings):
                   self.auth_code_ttl_seconds, self.auth_code_max_attempts,
                   self.auth_code_retry_seconds, self.auth_code_email_hour_limit,
                   self.auth_code_ip_hour_limit, self.smtp_timeout_seconds,
-                  self.turnstile_timeout_seconds, self.max_avatar_mb)
+                  self.turnstile_timeout_seconds, self.max_avatar_mb,
+                  self.agent_model_concurrency)
         if any(value <= 0 for value in limits):
-            raise ValueError("认证有效期、限额及超时必须为正数")
+            raise ValueError("认证有效期、限额、超时及模型并发上限必须为正数")
         if self.smtp_tls_mode not in {"tls", "starttls"}:
             raise ValueError("SMTP_TLS_MODE 必须为 tls/starttls")
         if not 1 <= self.smtp_port <= 65535:
@@ -108,6 +109,8 @@ class Settings(BaseSettings):
     deepseek_display_name: str = "DeepSeek Flash"
     # 单次模型调用超时；SDK 内部重试已关闭，避免超时被放大成十几分钟
     llm_timeout_seconds: int = 300
+    # 单进程内所有模型 Agent 共用的准入上限，防止题型、批次和审核线程叠加放大
+    agent_model_concurrency: int = 8
 
     # 硅基流动（向量与重排，密钥在 app/local_secrets.py，不提供配置入口）
     siliconflow_base_url: str = "https://api.siliconflow.cn/v1"

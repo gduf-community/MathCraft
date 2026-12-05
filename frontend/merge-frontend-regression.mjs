@@ -1,7 +1,7 @@
 /* global URL, console, process, window, document, File, Response, AbortSignal, DataTransfer, DragEvent, ClipboardEvent */
 /** 主线整合风险回归：真实 React/题库适配层，内存假服务，浏览器所有网络均阻断。 */
 import assert from 'node:assert/strict'
-import { runChatHistoryCases, runGenerationTaskCases } from './merge-session-cases.mjs'
+import { runChatHistoryCases } from './merge-session-cases.mjs'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -33,7 +33,7 @@ const stubs = {
 }
 const bundle = await build({
   stdin: { contents: `
-    import React, {useCallback, useEffect, useRef, useState} from 'react';
+    import React, {useEffect} from 'react';
     import {createRoot} from 'react-dom/client';
     import {AppProvider, useApp} from './src/store/AppContext';
     import {ApiError} from './src/api/backend';
@@ -50,23 +50,8 @@ const bundle = await build({
     window.mergeChatTransport = {downloadChatAttachment, sendChatMessage};
     import TabBar from './src/components/layout/TabBar';
     import HistorySidebar from './src/components/layout/HistorySidebar';
-    import ConfirmDialog from './src/components/ui/ConfirmDialog';
-    import {useGenerationTask} from './src/store/useGenerationTask';
-    function TaskHarness() {
-      const h = window.mergeHarness;
-      const initialGeneration = useRef(h.generation);
-      const mounted = useRef(true);
-      const isCurrent = useCallback(() => mounted.current && initialGeneration.current === h.generation, [h]);
-      const onDeleted = useCallback(ids => { h.deletedIds.push(...ids); }, [h]);
-      const task = useGenerationTask(h.user.userId, isCurrent, onDeleted);
-      const [confirmReset, setConfirmReset] = useState(false);
-      useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-      useEffect(() => { window.generationTask = task; }, [task]);
-      return <>{task.generationRecoveryError && <button onClick={() => setConfirmReset(true)}>重置恢复记录</button>}
-        {confirmReset && <ConfirmDialog title="重置恢复记录" message="确认重置合成恢复记录"
-          onConfirm={task.resetGenerationRecovery} onClose={() => setConfirmReset(false)}/>}</>;
-    }
     import RecordsTab from './src/components/tabs/RecordsTab';
+    import PreviewTab from './src/components/tabs/PreviewTab';
     function Harness() {
       const app = useApp(), h = window.mergeHarness;
       useEffect(() => { window.mergeApp = app; }, [app]);
@@ -86,6 +71,7 @@ const bundle = await build({
         {h.mode === 'edit' && <BankEditModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'view' && <BankViewModal bank={h.bank} {...callbacks}/>}
         {h.mode === 'records' && <RecordsTab/>}
+        {h.mode === 'preview-delete' && <PreviewTab/>}
         {h.mode === 'revision' || h.mode === 'attachments' ? <GenerateTab/> : <ChatInput/>}
         <output data-testid="kbs">{JSON.stringify(app.kbs)}</output>
         <output data-testid="selection">{JSON.stringify({bank:app.selectedKbId, document:app.selectedDocId})}</output>
@@ -96,7 +82,7 @@ const bundle = await build({
     const root = createRoot(document.getElementById('root'));
     window.mergeApiError = ApiError;
     window.unmountMerge = () => root.unmount();
-    window.remountMerge = () => root.render(<ToastProvider key={window.mergeHarness.generation}>{window.mergeHarness.mode === 'task' ? <TaskHarness/> : <AppProvider><Harness/></AppProvider>}<Toast/></ToastProvider>);
+    window.remountMerge = () => root.render(<ToastProvider key={window.mergeHarness.generation}><AppProvider><Harness/></AppProvider><Toast/></ToastProvider>);
     window.remountMerge();
   `, resolveDir: fileURLToPath(new URL('.', import.meta.url)), loader: 'jsx' },
   bundle: true, write: false, format: 'iife', jsx: 'automatic', define: {'import.meta.env': '{}'},
@@ -127,7 +113,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
   await page.addInitScript(({ mode, role, memberRole, format, documentStatus }) => {
     const h = window.mergeHarness = { mode, generation: 0, closed: 0, changed: 0,
       changedDocumentIds: [], changeRefreshesFinished: 0,
-      deletedIds: [], calls: [], timers: new Map(), timerId: 0, listeners:new Set(),
+      calls: [], timers: new Map(), timerId: 0, listeners:new Set(),
       user: {userId:'A', username:'fake-A', displayName:'合成用户', role, emailVerified:false},
       notifications: [], held: {}, pending: {}, documents: {}, preview: '# 远端文档预览\n\n**原样文本** $x$',
     }
@@ -203,12 +189,6 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       deleteChatSession: () => {}, batchDeleteQuestions: () => {},
       getChatProgress: () => ({active:true, percent:20, stage:'合成进度'}),
       cancelChat: () => ({status:'canceled', execution_finished:true, batch_id:null, result:null}),
-      startGeneration: () => ({task_id:'fake-task'}),
-      findGenerationRequest: () => ({task_id:'fake-task'}),
-      cancelGeneration: () => ({done:true, execution_finished:true, status:'canceled', progress:0,
-        stage:'已取消', questions:[], question_ids:[], batch_id:null, error:null}),
-      getGenerationProgress: () => ({done:false, execution_finished:false, status:'running',
-        progress:10, stage:'生成中', questions:[], batch_id:null, error:null}),
       clearUrgeBadge: () => {}, markNotificationsRead: () => {},
     }
     h.backend = new Proxy({}, {get: (target, name) => (...args) => {
@@ -227,7 +207,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
     }
   }, {mode, role, memberRole, format, documentStatus})
   await page.goto('http://localhost/')
-  await page.waitForFunction(() => window.mergeHarness.mode === 'task' ? !!window.generationTask : window.mergeApp && window.mergeHarness.calls.some(call => call.name === 'listSpaces'))
+  await page.waitForFunction(() => window.mergeApp && window.mergeHarness.calls.some(call => call.name === 'listSpaces'))
   return page
 }
 async function attachFiles(page) {
@@ -235,7 +215,9 @@ async function attachFiles(page) {
   // 原组件一次选择一个文件，使用两次选择验证后台队列。
   await page.locator('input[type=file]:not([aria-label="选择对话附件"])').setInputFiles({name:'two.txt', mimeType:'text/plain', buffer:Buffer.from('synthetic document')})
 }
+const caseFilter = process.argv.find(arg => arg.startsWith('--case='))?.slice('--case='.length)
 async function providerCase(name, run, mode = 'context') {
+  if (caseFilter && !name.includes(caseFilter)) return
   const page = await mount(mode)
   try { await run(page); pass(name) }
   catch (error) { failures.push({name, message:error.message}); console.error('FAIL:', name, '\n ', error.message) }
@@ -441,13 +423,34 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await page.getByText('范围：旧范围').waitFor()
     await page.getByText('合成稍后回复', {exact:true}).waitFor()
     assert.equal(await confirm.count(), 1)
+    await page.evaluate(shortage => {
+      const h = window.mergeHarness
+      const detail = h.backend.getChatSession()
+      h.backend.getChatSession = () => ({...detail, pending_original_shortage_message_id:'latest-shortage',
+        messages:[...detail.messages, {id:'latest-shortage', role:'assistant', text:'另一标签页的新卡片', original_shortage:shortage}]})
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.payloads = []
+      h.backend.request = (_path, options) => {
+        const payload = JSON.parse(options.body)
+        h.payloads.push(payload)
+        if (h.payloads.length === 1) throw new window.mergeApiError('缺额卡片已更新', 'CHAT_ORIGINAL_SHORTAGE_STALE', 409)
+        return h.chatReply({reply:'合成交付完成', assistant_message_id:'confirmed',
+          user_message:{id:'confirmation-user', role:'user', text:'只交付可用原题'}})
+      }
+    }, shortage)
+    await confirm.click()
+    await page.getByText('另一标签页的新卡片', {exact:true}).waitFor()
+    assert.equal(await confirm.count(), 1)
     await confirm.click()
     await page.getByText('合成交付完成', {exact:true}).waitFor()
     assert.equal(await confirm.count(), 0)
-    const calls = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage'))
-    assert.equal(calls[1].args[1], '只交付可用原题')
-    assert.equal(calls[1].args[8].sourceMode, 'original')
-    assert.notEqual(calls[0].args[7], calls[1].args[7])
+    const payloads = await page.evaluate(() => window.mergeHarness.payloads)
+    assert.deepEqual(payloads.map(payload => payload.original_shortage_confirmation), [
+      {message_id:'pending-shortage', choice:'original_only'},
+      {message_id:'latest-shortage', choice:'original_only'},
+    ])
+    assert.ok(payloads.every(payload => payload.message === '' && !Object.hasOwn(payload, 'source_mode')))
+    assert.notEqual(payloads[0].request_id, payloads[1].request_id)
   }, 'attachments')
 
   await providerCase('late send only clears the committed snapshot in its bound session', async page => {
@@ -1212,6 +1215,61 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   }
   pass('edit/view dispatch MD to rich preview, PDF to authenticated Blob helper, DOCX/XLSX to download guidance')
 
+  for (const mode of ['edit', 'view']) {
+    const modal = await mount(mode, 'teacher', mode === 'edit' ? 'creator' : 'editor', 'TXT', 'parsing')
+    try {
+      await modal.getByText('正在解析 25%', {exact:true}).waitFor()
+      await modal.evaluate(() => {
+        const h = window.mergeHarness
+        const processing = {...h.bank.docs[0], id:'doc-bank-A', status:'parsing', progress:25}
+        const deletable = {...h.bank.docs[0], id:'doc-delete', name:'delete.txt', status:'ready', progress:100}
+        h.bank = {...h.bank, docs:[processing, deletable]}
+        h.generation++
+        h.documents['bank-A'] = [
+          {...h.doc('bank-A'), id:'doc-bank-A', status:'ready'},
+          {...h.doc('bank-A'), id:'doc-delete', name:'delete.txt'},
+        ]
+        window.remountMerge()
+      })
+      await modal.getByLabel('删除文档 delete.txt').waitFor()
+      await selectBank(modal)
+      await modal.evaluate(() => {
+        const h = window.mergeHarness
+        h.held.getBank = h.held.listDocuments = h.held.listBanks = h.held.deleteDocument = true
+        h.tick(3000)
+      })
+      await modal.waitForFunction(() => window.mergeHarness.pending.getBank?.length === 1)
+      await modal.getByLabel('删除文档 delete.txt').click()
+      await modal.waitForFunction(() => window.mergeHarness.pending.deleteDocument?.length === 1)
+      await modal.evaluate(() => {
+        const h = window.mergeHarness
+        h.staleDocuments = h.documents['bank-A'].map(doc => ({...doc}))
+        h.documents['bank-A'] = []
+        h.finish('deleteDocument')
+      })
+      await modal.waitForFunction(() => window.mergeHarness.changed === 1)
+      await modal.evaluate(() => window.mergeHarness.finish('getBank', window.mergeHarness.apiBank))
+      await modal.waitForFunction(() => window.mergeHarness.pending.listDocuments?.length === 1)
+      await modal.evaluate(() => {
+        const h = window.mergeHarness
+        h.finish('listDocuments', h.staleDocuments)
+      })
+      await settleRender(modal)
+      assert.equal(await modal.getByLabel('删除文档 delete.txt').count(), 0, '删除后的旧轮询响应不能恢复文档')
+      assert.deepEqual(await modal.evaluate(() => window.mergeApp.docs.map(doc => doc.id)), ['doc-bank-A'],
+        '删除后的旧轮询响应不能恢复上下文文档')
+      await modal.evaluate(() => {
+        const h = window.mergeHarness
+        h.held.getBank = h.held.listDocuments = h.held.listBanks = false
+        h.finish('listBanks', [h.apiBank])
+      })
+      pass(`${mode} modal ignores a pre-delete polling response after deletion`)
+    } catch (error) {
+      failures.push({name:`${mode} modal stale polling after deletion`, message:error.message})
+      console.error('FAIL:', mode, 'modal stale polling after deletion\n ', error.message)
+    } finally { await modal.close() }
+  }
+
   await providerCase('invalidateDocument clears selection/cache while listBanks is held and keeps deleted rows absent after refresh', async page => {
     await page.evaluate(() => {
       const h = window.mergeHarness
@@ -1968,7 +2026,6 @@ async function prepareConfirmation(page, entity, action = 'delete') {
 
   }
   await runChatHistoryCases({providerCase, selectBank, settleRender})
-  await runGenerationTaskCases({providerCase, settleRender})
 
   if (!(process.argv.includes('--chat-only') || process.argv.includes('--generation-only'))) {
   const chat = await mount('context')
@@ -1996,6 +2053,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   pass('paused chat keeps newer results/ownership and unmount removes all polling')
   }
   assert.deepEqual(errors, [])
+  if (caseFilter) assert.ok(passed || failures.length, '没有匹配的回归用例')
   console.log(`主线整合回归：${passed} 组通过，${failures.length} 组失败`)
   assert.deepEqual(failures, [], '整合回归发现产品行为与约定不符；保留失败断言，不修改产品代码')
 }

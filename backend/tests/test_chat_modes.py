@@ -11,7 +11,6 @@ import pytest
 from pydantic import ValidationError
 
 from app.api import chat
-from approval_helpers import stub_data_model
 from app.models import BankMember, ChatApproval, ChatRequest, Document, Paper, User
 from app.models.chat import ChatSession
 from app.models.base import new_id
@@ -148,7 +147,7 @@ def test_new_normal_message_discards_old_pending_delete(
     monkeypatch.setattr(chat, "detect_intent", detect)
     monkeypatch.setattr(slots, "chat_json", Mock(return_value={}))
     data_service = Mock(return_value={"reply": "不应执行旧删除", "questions": [], "done": True})
-    monkeypatch.setattr(data_agent, "run_data_request", data_service)
+    monkeypatch.setattr(data_agent, "execute_data_plan", data_service)
     endpoint = f"/api/chat/sessions/{session_id}/messages"
     first = client.post(endpoint, headers=teacher,
                         json={"message": "删除我的试卷", "images": [PNG]})
@@ -395,7 +394,7 @@ def test_exact_parent_consent_bypasses_intent_and_sdk_planning(
         return []
 
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    monkeypatch.setattr(chat.question_gen, "generate_questions", generate)
+    monkeypatch.setattr(chat.question_turn.question_gen, "generate_questions", generate)
     first = client.post(url, headers=teacher, json={"message": "换背景出两道中等导数计算题"})
     assert first.status_code == 200, first.text
     assert first.json()["slot_state"]["parent_confirmation_pending"]
@@ -443,28 +442,27 @@ def test_generation_alias_continues_saved_slots(client, teacher, chat_context, d
     assert skill.run.call_args.args[0].slot_state["scope"] == "定积分"
 
 
-def _data_preview(client, headers, session_id, monkeypatch):
-    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
-        "intent": "data", "confidence": "high",
-    })
-    stub_data_model(monkeypatch, {
-        "entity": "papers", "action": "delete",
+def _data_preview(client, headers, session_id, sdk_model):
+    sdk_model.on_tool("preview_data_change", lambda _: {
+        "operation": "remove_record", "selection": {}, "new_name": None,
     })
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=headers,
                            json={"message": "删除我的试卷", "mode": "data",
                                  "request_id": str(uuid4())})
     assert response.status_code == 200, response.text
-    return response.json()["confirm"]["id"]
+    confirm = response.json()["confirm"]
+    assert confirm is not None, response.text
+    return confirm["id"]
 
 
 def test_confirmation_is_bound_to_original_session(
-    client, teacher, chat_context, db, monkeypatch,
+    client, teacher, chat_context, db, sdk_model,
 ):
     bank, doc, session_id, owner = chat_context
     paper_id = new_id("p")
     db.add(Paper(id=paper_id, owner_id=owner.id, name="待确认试卷", closed=True))
     db.commit()
-    confirm_id = _data_preview(client, teacher, session_id, monkeypatch)
+    confirm_id = _data_preview(client, teacher, session_id, sdk_model)
     other = client.post("/api/chat/sessions", headers=teacher,
                         json={"bank_id": bank["id"], "document_id": doc.id}).json()["session_id"]
     body = {"confirm_id": confirm_id, "accepted": True}
@@ -484,7 +482,7 @@ def test_confirmation_is_bound_to_original_session(
 
 
 def test_revoked_bank_membership_blocks_messages_and_confirmations(
-    client, teacher, student, chat_context, db, monkeypatch,
+    client, teacher, student, chat_context, db, sdk_model,
 ):
     bank, doc, _, _ = chat_context
     assert client.post(f"/api/banks/{bank['id']}/members", headers=teacher,
@@ -497,7 +495,7 @@ def test_revoked_bank_membership_blocks_messages_and_confirmations(
     db.commit()
     session_id = client.post("/api/chat/sessions", headers=student,
                              json={"bank_id": bank["id"], "document_id": doc.id}).json()["session_id"]
-    confirm_id = _data_preview(client, student, session_id, monkeypatch)
+    confirm_id = _data_preview(client, student, session_id, sdk_model)
     db.query(BankMember).filter_by(bank_id=bank["id"], user_id=owner.id).delete()
     db.commit()
     assert client.get(f"/api/chat/sessions/{session_id}", headers=student).status_code == 404

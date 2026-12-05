@@ -63,6 +63,7 @@ def test_unsupported_stems_fail_closed(stem: str) -> None:
     assert _process(stem, None, []) == {"status": "unsupported"}
 
 
+@pytest.mark.usefixtures("symbolic_result_budget")
 def test_public_verification_compares_whole_solution_sets() -> None:
     result = symbolic.solve_symbolic("求方程 $x^2=4$ 的实数解。", "single")
     assert result.status == "solved"
@@ -93,6 +94,7 @@ def test_completed_option_comparison_is_reused_only_for_identical_inputs(monkeyp
     assert calls == [(None, ()), ("2", options), ("2", options[::-1]), ("4", options)]
 
 
+@pytest.mark.usefixtures("symbolic_result_budget")
 def test_explicit_selection_compares_individual_roots() -> None:
     stem = "下列哪些是方程 $x^2=4$ 的实数解？"
     result = symbolic.solve_symbolic(stem, "multiple")

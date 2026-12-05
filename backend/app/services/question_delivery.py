@@ -88,6 +88,7 @@ def review_with_refill(
         original_mode and params.original_shortage_choice is not None
         and preapproved_originals is not None
     )
+    variant_provider_error: llm.LLMError | None = None
     attempted_sources: dict[str, Question] = {}
     if resuming:
         for question in preapproved_originals or []:
@@ -257,13 +258,15 @@ def review_with_refill(
                     failure: str | None = None
 
                     def generate(pending: GenerateParams, stems: list[str]) -> list[Question]:
-                        nonlocal failure
+                        nonlocal failure, variant_provider_error
                         try:
                             return gen_fn(pending, stems, refill_progress, record_failure)
                         except NeedConfirmError:
                             failure = "可用原题不足"
                         except llm.LLMError as exc:
                             failure = llm.friendly_error(exc)
+                            if resuming and pending.variants_only and variant_provider_error is None:
+                                variant_provider_error = exc
                         except (ValueError, QuestionOutputError):
                             failure = NO_USABLE_CANDIDATES
                         check_cancellation(cancel_check)
@@ -310,6 +313,10 @@ def review_with_refill(
                         observation.decision("failed", "生成未返回候选题")
                     else:
                         observation.decision("passed")
+
+    if not accepted and variant_provider_error is not None:
+        check_cancellation(cancel_check)
+        raise variant_provider_error
 
     report(98, "题目审核结束")
     groups = [

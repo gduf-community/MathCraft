@@ -31,21 +31,20 @@ def _papers(db, owner_id, count):
     return [paper.id for paper in papers]
 
 
-def _preview(db, owner, monkeypatch, **overrides):
+def _preview(db, owner, **overrides):
     dsl = {"entity": "papers", "action": "delete", **overrides}
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: dsl)
-    return published_preview(db, owner, "管理我的数据", "fake-model-key")["confirm"]
+    return published_preview(db, owner, dsl)["confirm"]
 
 
 @pytest.mark.parametrize("action,limit", [("delete", None), ("update", 2)])
 def test_confirmation_uses_preview_ids_including_limit_and_later_inserts(
-    owner, db, monkeypatch, action, limit,
+    owner, db, action, limit,
 ):
     ids = _papers(db, owner.id, 55 if limit is None else 5)
     dsl = {"action": action, "set_name": "新名称"}
     if limit is not None:
         dsl["limit"] = limit
-    confirm = _preview(db, owner, monkeypatch, **dsl)
+    confirm = _preview(db, owner, **dsl)
     expected = limit or 50
     assert confirm["affected"] == expected
     late_id = _papers(db, owner.id, 1)[0]
@@ -62,13 +61,13 @@ def test_confirmation_uses_preview_ids_including_limit_and_later_inserts(
         assert sum(p.name == "新名称" for p in remaining) == expected
 
 
-def test_confirmation_preserves_filter_operator(owner, db, monkeypatch):
+def test_confirmation_preserves_filter_operator(owner, db):
     ids = _papers(db, owner.id, 4)
     # like/eq 的含义必须与预览完全一致，不能执行时改成 SQL LIKE。
     db.get(Paper, ids[0]).name = "目标"
     db.get(Paper, ids[1]).name = "目标副本"
     db.commit()
-    confirm = _preview(db, owner, monkeypatch,
+    confirm = _preview(db, owner,
                        filters=[{"field": "name", "op": "eq", "value": "目标"}])
     assert confirm["affected"] == 1
     data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
@@ -78,9 +77,9 @@ def test_confirmation_preserves_filter_operator(owner, db, monkeypatch):
     assert db.query(Paper).count() == 4
 
 
-def test_confirmation_preserves_preview_sort_selection(owner, db, monkeypatch):
+def test_confirmation_preserves_preview_sort_selection(owner, db):
     ids = _papers(db, owner.id, 3)
-    confirm = _preview(db, owner, monkeypatch, order_by="-name", limit=1)
+    confirm = _preview(db, owner, order_by="-name", limit=1)
     assert "试卷 2" in confirm["samples"][0]
     data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
     db.expire_all()
@@ -89,7 +88,7 @@ def test_confirmation_preserves_preview_sort_selection(owner, db, monkeypatch):
     assert not db.get(Paper, ids[1]).deleted
 
 
-def test_hardest_favorite_confirmation_selects_older_hard_question(owner, db, monkeypatch):
+def test_hardest_favorite_confirmation_selects_older_hard_question(owner, db):
     qids = make_questions(db, owner.id, [("single", "A", 5)] * 2)
     group = FavoriteGroup(id=new_id("fg"), user_id=owner.id, name="难度排序")
     db.add(group)
@@ -106,7 +105,7 @@ def test_hardest_favorite_confirmation_selects_older_hard_question(owner, db, mo
     db.add_all([fav_hard, fav_easy])
     db.commit()
     hard_id, easy_id = fav_hard.id, fav_easy.id
-    confirm = _preview(db, owner, monkeypatch, entity="favorites",
+    confirm = _preview(db, owner, entity="favorites",
                        order_by="-difficulty_score", limit=1)
     assert "较旧高难题" in confirm["samples"][0]
     data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
@@ -115,10 +114,10 @@ def test_hardest_favorite_confirmation_selects_older_hard_question(owner, db, mo
     assert db.get(Favorite, easy_id) is not None
 
 
-def test_unknown_sort_field_is_rejected_before_confirmation(owner, db, monkeypatch):
+def test_unknown_sort_field_is_rejected_before_confirmation(owner, db):
     _papers(db, owner.id, 2)
     with pytest.raises(AppError) as error:
-        _preview(db, owner, monkeypatch, order_by="-unknown_column", limit=1)
+        _preview(db, owner, order_by="-unknown_column", limit=1)
     assert error.value.code == "DATA_ORDER"
 
 
@@ -169,13 +168,12 @@ def _aggregate_dataset(db, owner, entity, count):
                                           ("questions", 405), ("spaces", 105),
                                           ("attempts", 405)])
 @pytest.mark.parametrize("limit", [None, 20])
-def test_count_uses_all_owned_rows_beyond_orm_caps(owner, db, monkeypatch, entity, count, limit):
+def test_count_uses_all_owned_rows_beyond_orm_caps(owner, db, entity, count, limit):
     _aggregate_dataset(db, owner, entity, count)
     dsl = {"entity": entity, "action": "select", "aggregate": "count"}
     if limit is not None:
         dsl["limit"] = limit
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: dsl)
-    result = data_agent.run_data_request(db, owner, "统计所有数据", "fake-key")
+    result = data_agent.execute_data_plan(db, owner, dsl)
     assert result["reply"].startswith(f"共 {count} 条记录。")
 
 
@@ -184,47 +182,46 @@ def test_count_uses_all_owned_rows_beyond_orm_caps(owner, db, monkeypatch, entit
     ("questions", "difficulty_score", "1.01"), ("attempts", "score", "0.25"),
 ])
 def test_numeric_aggregates_include_old_rows_beyond_orm_caps(
-    owner, db, monkeypatch, entity, field, expected,
+    owner, db, entity, field, expected,
 ):
     _aggregate_dataset(db, owner, entity, 405)
     for aggregate, summary in [(f"avg:{field}", f"平均 {expected}"),
                                (f"max:{field}", "100.0" if field == "score" else "5.0"),
                                (f"min:{field}", "0.0" if field == "score" else "1.0")]:
-        monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: {
-            "entity": entity, "action": "select", "aggregate": aggregate, "limit": 1,
-        })
-        result = data_agent.run_data_request(db, owner, "统计数据", "fake-key")
+        plan = {"entity": entity, "aggregate": aggregate, "limit": 1}
+        result = data_agent.execute_data_plan(db, owner, plan)
         assert summary in result["reply"].splitlines()[0]
 
 
-def test_filtered_and_multi_entity_counts_use_complete_sets(owner, db, monkeypatch):
+def test_filtered_and_multi_entity_counts_use_complete_sets(owner, db):
     _aggregate_dataset(db, owner, "papers", 205)
     ids = [paper.id for paper in db.query(Paper).filter_by(owner_id=owner.id).all()]
     db.query(Paper).filter(Paper.id.in_(ids[:60])).update({"name": "目标试卷"})
     db.commit()
     query = {"entity": "papers", "aggregate": "count", "limit": 1,
              "filters": [{"field": "name", "op": "eq", "value": "目标试卷"}]}
-    for dsl in (query, {"entities": [query]}):
-        monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: dsl)
-        result = data_agent.run_data_request(db, owner, "统计目标", "fake-key")
-        assert "共 60 条记录。" in result["reply"]
+    result = data_agent.execute_data_plan(db, owner, query)
+    assert "共 60 条记录。" in result["reply"]
+
+    multi = {"entities": [query, {"entity": "spaces", "aggregate": "count"}]}
+    result = data_agent.execute_data_plan(db, owner, multi)
+    assert "我的试卷：共 60 条记录。" in result["reply"]
+    assert "学习空间：共 0 条记录。" in result["reply"]
 
 
-def test_student_space_count_includes_all_memberships(owner, db, monkeypatch):
+def test_student_space_count_includes_all_memberships(owner, db):
     _aggregate_dataset(db, owner, "spaces", 105)
     student = db.query(User).filter_by(account="student").one()
     spaces = db.query(StudySpace).filter_by(creator_id=owner.id).all()
     db.add_all([SpaceMember(id=new_id("sm"), space_id=space.id, user_id=student.id,
                             role="member") for space in spaces])
     db.commit()
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: {
-        "entity": "spaces", "aggregate": "count", "limit": 20,
-    })
-    result = data_agent.run_data_request(db, student, "我的空间数量", "fake-key")
+    plan = {"entity": "spaces", "aggregate": "count", "limit": 20}
+    result = data_agent.execute_data_plan(db, student, plan)
     assert result["reply"].startswith("共 105 条记录。")
 
 
-def test_favorite_confirmation_uses_preview_order_and_limit(owner, db, monkeypatch):
+def test_favorite_confirmation_uses_preview_order_and_limit(owner, db):
     question_ids = make_questions(db, owner.id, [("single", "A", 5)] * 4)
     group = FavoriteGroup(id=new_id("fg"), user_id=owner.id, name="预览组")
     db.add(group)
@@ -233,17 +230,17 @@ def test_favorite_confirmation_uses_preview_order_and_limit(owner, db, monkeypat
                           group_id=group.id) for qid in question_ids]
     db.add_all(favorites)
     db.commit()
-    confirm = _preview(db, owner, monkeypatch, entity="favorites", limit=2,
+    confirm = _preview(db, owner, entity="favorites", limit=2,
                        filters=[{"field": "group", "op": "like", "value": "预览"}])
     assert confirm["affected"] == 2
     data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
     assert db.query(Favorite).count() == 2
 
 
-def test_foreign_account_does_not_consume_confirmation(owner, db, monkeypatch, isolated_redis):
+def test_foreign_account_does_not_consume_confirmation(owner, db, isolated_redis):
     paper_id = _papers(db, owner.id, 1)[0]
     other = db.query(User).filter_by(account="student").one()
-    confirm = _preview(db, owner, monkeypatch)
+    confirm = _preview(db, owner)
     with pytest.raises(AppError) as error:
         data_agent.execute_confirmed(db, other, confirm["id"], True, session_id=SESSION_ID)
     assert error.value.code == "CONFIRM_FORBIDDEN"
@@ -255,9 +252,9 @@ def test_foreign_account_does_not_consume_confirmation(owner, db, monkeypatch, i
     assert db.get(Paper, paper_id).deleted
 
 
-def test_confirmation_rechecks_ownership(owner, db, monkeypatch):
+def test_confirmation_rechecks_ownership(owner, db):
     paper_id = _papers(db, owner.id, 1)[0]
-    confirm = _preview(db, owner, monkeypatch)
+    confirm = _preview(db, owner)
     other = db.query(User).filter_by(account="student").one()
     db.get(Paper, paper_id).owner_id = other.id
     db.commit()
@@ -267,9 +264,9 @@ def test_confirmation_rechecks_ownership(owner, db, monkeypatch):
 
 
 @pytest.mark.parametrize("accepted", [True, False])
-def test_confirmation_is_single_use(owner, db, monkeypatch, accepted):
+def test_confirmation_is_single_use(owner, db, accepted):
     paper_id = _papers(db, owner.id, 1)[0]
-    confirm = _preview(db, owner, monkeypatch)
+    confirm = _preview(db, owner)
     first = data_agent.execute_confirmed(db, owner, confirm["id"], accepted, session_id=SESSION_ID)
     assert data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID) == first
     db.expire_all()
@@ -277,9 +274,9 @@ def test_confirmation_is_single_use(owner, db, monkeypatch, accepted):
     assert db.get(Paper, paper_id).deleted is accepted
 
 
-def test_expired_confirmation_cannot_mutate(owner, db, monkeypatch, isolated_redis):
+def test_expired_confirmation_cannot_mutate(owner, db, isolated_redis):
     paper_id = _papers(db, owner.id, 1)[0]
-    confirm = _preview(db, owner, monkeypatch)
+    confirm = _preview(db, owner)
     approval = db.get(ChatApproval, confirm["id"])
     assert timedelta(seconds=299) < as_utc(approval.expires_at) - utcnow() <= timedelta(minutes=5)
     approval.expires_at = utcnow()
@@ -292,9 +289,9 @@ def test_expired_confirmation_cannot_mutate(owner, db, monkeypatch, isolated_red
     assert not db.get(Paper, paper_id).deleted
 
 
-def test_concurrent_confirmations_execute_only_once(owner, db, monkeypatch, isolated_redis):
+def test_concurrent_confirmations_execute_only_once(owner, db, isolated_redis):
     paper_id = _papers(db, owner.id, 1)[0]
-    confirm = _preview(db, owner, monkeypatch)
+    confirm = _preview(db, owner)
     owner_id = owner.id
     barrier = Barrier(2)
 
@@ -314,11 +311,8 @@ def test_concurrent_confirmations_execute_only_once(owner, db, monkeypatch, isol
 
 
 @pytest.mark.parametrize("action,entity", [("truncate", "papers"), ("delete", "questions")])
-def test_unsupported_mutation_has_no_confirmation(owner, db, monkeypatch, action, entity):
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: {
-        "action": action, "entity": entity,
-    })
-    result = data_agent.run_data_request(db, owner, "操作数据", "fake-model-key")
+def test_unsupported_mutation_has_no_confirmation(owner, db, action, entity):
+    result = data_agent.execute_data_plan(db, owner, {"action": action, "entity": entity})
     assert "confirm" not in result
 
 

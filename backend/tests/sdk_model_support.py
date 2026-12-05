@@ -23,6 +23,14 @@ class SdkCall:
     instructions: str
     input: str | list[TResponseInputItem]
     tools: tuple[str, ...]
+    settings: ModelSettings
+
+    def messages(self) -> list[dict]:
+        """Adapt Responses messages for existing prompt-oriented test fixtures."""
+        result = [{"role": "system", "content": self.instructions}] if self.instructions else []
+        if isinstance(self.input, str):
+            return [*result, {"role": "user", "content": self.input}]
+        return [*result, *[item for item in self.input if "role" in item and "content" in item]]
 
 
 def _question_arguments(call: SdkCall) -> dict:
@@ -53,9 +61,12 @@ class FakeSdkModel(Model):
     def __init__(self) -> None:
         self.calls: list[SdkCall] = []
         self._handlers: dict[str, Callable[[SdkCall], dict]] = {}
+        self._replies: dict[str, Callable[[SdkCall], str]] = {}
+        self.reply_fallback: Callable[[SdkCall], str] = lambda _: "你好。"
         self._defaults: dict[str, Callable[[SdkCall], dict]] = {
             "record_intent": _intent_arguments,
             "request_questions": _question_arguments,
+            "verify_question_symbolically": lambda _: {},
             "answer_from_material": lambda _: {"related": True, "answer": "根据材料可知。", "coverage": ""},
             "query_data": lambda _: {"queries": [{"entity": "favorites", "aggregate": "count",
                                                 "selection": {}}]},
@@ -64,6 +75,10 @@ class FakeSdkModel(Model):
     def on_tool(self, name: str, handler: Callable[[SdkCall], dict]) -> None:
         """Select an offered tool and compute its arguments from the raw model request."""
         self._handlers[name] = handler
+
+    def on_reply(self, instruction: str, handler: Callable[[SdkCall], str]) -> None:
+        """Return a final text response for a task identified by its instructions."""
+        self._replies[instruction] = handler
 
     @asynccontextmanager
     async def open_model(self, runtime: llm.LlmRuntime) -> AsyncIterator[Model]:
@@ -75,13 +90,14 @@ class FakeSdkModel(Model):
         model_settings: ModelSettings, tools: list[Tool], **kwargs,
     ) -> ModelResponse:
         """Let Runner execute the selected tool or deliver a plain conversational response."""
-        call = SdkCall(system_instructions or "", input, tuple(tool.name for tool in tools))
+        call = SdkCall(system_instructions or "", input, tuple(tool.name for tool in tools), model_settings)
         self.calls.append(call)
         call_id = uuid4().hex
         if not tools:
+            reply = next((self._replies[key] for key in self._replies if key in call.instructions), None)
             item = ResponseOutputMessage(
                 id=call_id, role="assistant", type="message", status="completed",
-                content=[ResponseOutputText(type="output_text", text="你好。", annotations=[])],
+                content=[ResponseOutputText(type="output_text", text=(reply or self.reply_fallback)(call), annotations=[])],
             )
         else:
             handlers = self._defaults | self._handlers

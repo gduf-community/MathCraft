@@ -1,6 +1,6 @@
 /** 题库真实 API 适配层：保留题库页原有数据结构，数据全部来自后端。 */
 import type { ApiBank, ApiBankMember, ApiDocument } from './backend'
-import type { DocumentSourceAvailability } from '../types'
+import type { DocumentSourceAvailability, KbDocument, KnowledgeBase } from '../types'
 import { mapDocumentSourceAvailability } from './documentSourceAvailability'
 import { assertCurrentSession, getSessionGeneration } from './session'
 import {
@@ -15,6 +15,8 @@ import {
   joinBank,
   listBankMembers,
   addBankMember,
+  mapBankToKnowledgeBase,
+  mapDocument,
   listBanks,
   listDocuments,
   quitBank,
@@ -81,6 +83,15 @@ export let CURRENT_USER = ''
 
 export function setCurrentUser(name: string) {
   CURRENT_USER = name
+}
+
+export async function listKnowledgeBases(): Promise<KnowledgeBase[]> {
+  const banks = await listBanks('all')
+  return banks.filter((bank) => bank.status === 'active').map(mapBankToKnowledgeBase)
+}
+
+export async function listKnowledgeBaseDocuments(bankId: string): Promise<KbDocument[]> {
+  return (await listDocuments(bankId)).map(mapDocument)
 }
 
 function mapDoc(d: ApiDocument): BankDoc {

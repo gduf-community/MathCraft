@@ -5,6 +5,7 @@
 重排失败降级为融合顺序；稀疏为空只走向量；稠密为空只走稀疏；双空返回空。
 """
 import re
+from collections.abc import Callable
 
 from sqlalchemy import bindparam, text as sql_text
 from sqlalchemy.orm import Session
@@ -14,10 +15,15 @@ from app.db import SessionLocal
 from app.evaluation.capture import capture_enabled, record
 from app.evaluation.schema import RerankOutcome, Retrieval
 from app.models.bank import LEGACY_SOURCE_VERSION, RetrievalSource
-from app.services.run_events import question_stage
-from app.services.rag_runtime import with_snapshot
+from app.services.generation_cancellation import (
+    GenerationCanceled,
+    cancellation_kwargs,
+    check_cancellation,
+)
 from app.services.rag import embeddings, fts, rerank, vectorstore
 from app.services.rag.chunking import ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO
+from app.services.rag_runtime import with_snapshot
+from app.services.run_events import question_stage
 
 _CHUNK_LOOKUP_BATCH_SIZE = 500
 _MARKDOWN_HEADING = re.compile(r"^#{1,6}[ \t]+\S")
@@ -187,16 +193,19 @@ def dense_search(
     source: RetrievalSource = "simplified",
     version: str | None = None,
     source_version: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[dict]:
     """校验 SQL 发布状态并补召回，避免未发布或孤立向量占用 top_k。"""
     version = source_version if source_version is not None else version
     vector_filter = {"source_version": version} if version not in (None, LEGACY_SOURCE_VERSION) else {}
     candidate_k = top_k
     while True:
+        check_cancellation(cancel_check)
         candidates = vectorstore.search(
             bank_id, query_embedding, top_k=candidate_k, doc_id=document_id,
             **vector_filter,
         )
+        check_cancellation(cancel_check)
         visible = _fetch_chunks(
             [hit["chunk_id"] for hit in candidates], bank_id, document_id,
             source=source, version=version,
@@ -224,6 +233,7 @@ def hybrid_retrieve(
     source: RetrievalSource = "simplified",
     version: str | None = None,
     source_version: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """仅召回指定来源的已发布切片；默认执行重排，skip_rerank 显式跳过重排服务调用。"""
     version = source_version if source_version is not None else version
@@ -233,19 +243,22 @@ def hybrid_retrieve(
     rerank_k = rerank_top_k or settings.rerank_top_k
 
     with question_stage("retrieval") as observation:
+        check_cancellation(cancel_check)
         # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
         dense_query = hyde_text or query
         dense_hits: list[dict] = []
         dense_failed = False
         try:
             vec = embeddings.embed_one(dense_query)
+            check_cancellation(cancel_check)
             dense_hits = dense_search(
                 bank_id, vec, top_k=dense_k, document_id=document_id,
-                source=source, version=version,
+                source=source, version=version, **cancellation_kwargs(cancel_check),
             )
         except embeddings.EmbeddingError:
             dense_failed = True
 
+        check_cancellation(cancel_check)
         # 稀疏：BM25，始终用原始查询
         sparse_hits: list[tuple[str, float]] = []
         sparse_failed = False
@@ -254,9 +267,12 @@ def hybrid_retrieve(
                 bank_id, query, top_k=sparse_k, document_id=document_id,
                 source=source, version=version,
             )
+        except GenerationCanceled:
+            raise
         except Exception:
             sparse_failed = True
 
+        check_cancellation(cancel_check)
         # 融合前再次核对全部候选，四段响应都不得保留已失效的 hit。
         chunk_map = _fetch_chunks(
             [hit["chunk_id"] for hit in dense_hits] + [cid for cid, _ in sparse_hits],
@@ -266,6 +282,7 @@ def hybrid_retrieve(
         sparse_hits = [(cid, score) for cid, score in sparse_hits if cid in chunk_map]
         fused = _rrf_fuse(dense_hits, sparse_hits)[:fused_k]
 
+        check_cancellation(cancel_check)
         reranked: list[dict] = []
         rerank_state: RerankOutcome = "skipped" if skip_rerank else "empty"
         if fused and not skip_rerank:
@@ -282,6 +299,7 @@ def hybrid_retrieve(
                 rerank_state = "fallback"
                 reranked = [dict(c) for c in ordered[:rerank_k]]
 
+        check_cancellation(cancel_check)
         observation.retrieval_counts(
             dense=len(dense_hits), sparse=len(sparse_hits), fused=len(fused), reranked=len(reranked),
         )
@@ -307,6 +325,9 @@ def hybrid_retrieve(
             "sparse": [{"chunk_id": cid, "bm25": s, **chunk_map.get(cid, {})} for cid, s in sparse_hits],
             "fused": [{**chunk_map.get(f["chunk_id"], {}), "rrf": f["rrf"]} for f in fused if f["chunk_id"] in chunk_map],
             "reranked": reranked,
+            "recall_incomplete": dense_failed or sparse_failed or bool(
+                fused and not skip_rerank and not reranked
+            ),
         }
 
 

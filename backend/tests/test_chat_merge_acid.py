@@ -1,5 +1,6 @@
 """聊天合并的事务、补齐配额与审批消费回归。"""
 import json
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -8,8 +9,10 @@ from sqlalchemy.orm import Session
 
 from app.api import chat
 from app.db import SessionLocal
-from approval_helpers import stub_data_model
-from app.models import BankMember, ChatApproval, ChatMessage, ChatSession, GenerationBatch, OpsRun, Paper, User
+from app.models import (
+    BankMember, ChatApproval, ChatMessage, ChatRequest, ChatSession, Document, GenerationBatch,
+    OpsRun, Paper, User,
+)
 from app.models import Question as SavedQuestion
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import (
@@ -19,6 +22,7 @@ from app.schemas.question import (
 from app.services import generation, question_review
 from app.services.question_delivery import review_with_refill
 from app.services.rag import chat_flow, question_gen, slots
+from app.services.rag.original_source import original_candidate_id
 from test_generation_runs import post_chat
 from test_generation_runs import resources as resources
 
@@ -137,7 +141,7 @@ def test_smalltalk_sql_failure_rolls_back_messages_and_slot_state(
         assert db.scalar(select(func.count()).select_from(OpsRun)) == 0
 
 
-def _approval(client, teacher, resources, monkeypatch, action, **request):
+def _approval(client, teacher, resources, monkeypatch, sdk_model, action, **request):
     with SessionLocal.begin() as db:
         paper = Paper(id="synthetic-approval-paper", owner_id=resources["owner"],
                       name="审批原名", closed=True)
@@ -145,25 +149,33 @@ def _approval(client, teacher, resources, monkeypatch, action, **request):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
         "intent": "data", "confidence": "high",
     })
-    stub_data_model(monkeypatch, {
-        "action": action, "entity": "papers", "mode": "paper", "set_name": "审批新名",
-        "explanation": "合成审批影响说明",
+    if action == "update":
+        operation, new_name, message = "rename_paper", "审批新名", "试卷改名为审批新名"
+    else:
+        operation, new_name, message = "delete_paper", None, "整卷删除我的试卷"
+    sdk_model.on_tool("preview_data_change", lambda _: {
+        "operation": operation, "selection": {}, "new_name": new_name,
     })
-    response = post_chat(client, teacher, resources, mode="data", message="操作我的试卷", **request)
+    response = post_chat(client, teacher, resources, mode="data", message=message, **request)
     assert response.status_code == 200, response.text
-    return response.json()["confirm"]["id"]
+    confirm = response.json()["confirm"]
+    assert confirm is not None, response.text
+    return confirm["id"]
 
 
 @pytest.mark.parametrize("action", ["update", "delete"])
 def test_approval_business_and_messages_rollback_together_and_retry(
-    client, teacher, resources, monkeypatch, action,
+    client, teacher, resources, monkeypatch, sdk_model, action,
 ):
-    confirm_id = _approval(client, teacher, resources, monkeypatch, action)
+    confirm_id = _approval(client, teacher, resources, monkeypatch, sdk_model, action)
     with SessionLocal() as db:
         approval = db.get(ChatApproval, confirm_id)
         assert approval.session_id == resources["session_id"]
         assert approval.operation["target_ids"] == ["synthetic-approval-paper"]
-        assert approval.operation["samples"] and approval.operation["explanation"]
+        assert approval.operation["action"] == action
+        assert "审批原名" in approval.operation["samples"][0]
+        if action == "delete":
+            assert "整卷删除" in approval.operation["explanation"]
     original_commit = Session.commit
 
     def fail_messages(db):
@@ -201,7 +213,9 @@ def test_chat_with_scope_uses_original_query_and_shares_review_run_identity(
     def forbidden_hyde(*args, **kwargs):
         pytest.fail("对话链路不得调用 HyDE")
 
-    monkeypatch.setattr(generation, "get_cached_hyde", forbidden_hyde)
+    from app.services.rag import hyde
+
+    monkeypatch.setattr(hyde, "generate_hyde", forbidden_hyde)
     observed = []
 
     def review(db, owner, pool, params, doc_name, key, hyde, **kwargs):
@@ -296,7 +310,7 @@ def test_creative_refill_retains_source_scope_image_directive_and_run(
             assert "参考图片的切线构型" in kwargs["directive"]
         else:
             assert kwargs["directive"] == ""
-        assert kwargs["hyde_text"] is None
+        assert kwargs.get("hyde_text") is None
     assert all(params.source_mode == expected_source for params in reviews)
     if expected_source == "original":
         assert question["classification"] == "original" and question["provenance"]["page"] == 2
@@ -341,6 +355,206 @@ def test_initial_original_shortage_keeps_need_confirm_classification(
         ledger = db.scalar(select(OpsRun))
         assert ledger.status == "failed" and ledger.error_code == "NEED_CONFIRM"
         assert db.scalar(select(func.count()).select_from(GenerationBatch)) == 0
+
+
+def test_original_shortage_confirmation_binds_snapshot_and_replays_after_new_card(
+    client, teacher, resources, monkeypatch,
+):
+    session_id = resources["session_id"]
+    document_id = resources["document_id"]
+    history_url = f"/api/chat/sessions/{session_id}"
+
+    def set_version(version):
+        with SessionLocal.begin() as db:
+            db.get(Document, document_id).original_version = version
+
+    def extract(message, *args, **kwargs):
+        return {"types": [{"type": "single", "count": 2}], "scope": message,
+                "source_mode": "original", "difficulty": "中"}
+
+    def insufficient(params, *args, **kwargs):
+        question = _question(f"合成原题：{params.scope}")
+        question.difficulty = Difficulty.mid
+        question.classification = "original"
+        question.knowledgePoint = params.scope
+        question.provenance = QuestionProvenance(
+            source_role="original", document_id=document_id, source_version=params.source_version,
+            chunk_ids=["original-page-1"], page=1,
+        )
+        question.id = original_candidate_id(
+            params.kb_id, params.scope, question.type, question.stem, question.options, question.provenance,
+        )
+        group = OriginalAvailability(
+            type=question.type, difficulty=question.difficulty, requested=2, available=1,
+            reasons={}, items=[],
+        )
+        raise question_gen.NeedConfirmError.from_groups(params.scope, [group], approved_questions=[question])
+
+    monkeypatch.setattr(slots, "extract_slots", extract)
+    monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
+
+    def issue_card(scope):
+        result = post_chat(client, teacher, resources, message=scope, request_id=str(uuid4()))
+        assert result.status_code == 200, result.text
+        assert result.json()["original_shortage"]["scope"] == scope
+        return result.json()["assistant_message_id"]
+
+    def confirm(card_id, request_id):
+        return post_chat(client, teacher, resources, message="", request_id=request_id,
+                         original_shortage_confirmation={"message_id": card_id, "choice": "original_only"})
+
+    set_version("source-old")
+    obsolete = issue_card("导数")
+    set_version("source-confirmed")
+    active = issue_card("积分")
+    set_version("source-current")
+    rejected_ids = []
+    for confirmation_id, message, expected_code in (
+        (obsolete, "", "CHAT_ORIGINAL_SHORTAGE_STALE"),
+        (None, "2", "CHAT_ORIGINAL_SHORTAGE_REQUIRED"),
+        (None, "只交付可用原题", "CHAT_ORIGINAL_SHORTAGE_REQUIRED"),
+        (None, "同意用变式题补齐缺额", "CHAT_ORIGINAL_SHORTAGE_REQUIRED"),
+    ):
+        request_id = str(uuid4())
+        rejected_ids.append(request_id)
+        refused = confirm(confirmation_id, request_id) if confirmation_id else post_chat(
+            client, teacher, resources, message=message, request_id=request_id, source_mode="original",
+        )
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == expected_code, refused.text
+        if confirmation_id is None:
+            assert "刷新页面" in refused.json()["detail"]["message"]
+    detail = client.get(history_url, headers=teacher).json()
+    assert detail["pending_original_shortage_message_id"] == active
+    assert len(detail["messages"]) == 4
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(OpsRun)) == 2
+        assert db.scalar(select(func.count()).select_from(GenerationBatch)) == 0
+        assert all(db.get(ChatRequest, (session_id, request_id)) is None for request_id in rejected_ids)
+
+    request_id = str(uuid4())
+    delivered = confirm(detail["pending_original_shortage_message_id"], request_id)
+    assert delivered.status_code == 200, delivered.text
+    committed = delivered.json()
+    question, = committed["questions"]
+    assert question["stem"] == "合成原题：积分"
+    assert question["provenance"]["source_version"] == "source-confirmed"
+    assert committed["user_message"]["text"] == "只交付可用原题"
+    assert confirm(active, str(uuid4())).status_code == 409
+    later = issue_card("函数")
+    assert confirm(active, request_id).json() == committed
+    legacy = post_chat(client, teacher, resources, message="只交付可用原题", request_id=request_id,
+                       source_mode="original")
+    assert legacy.status_code == 200 and legacy.json() == committed
+    receipt = client.get(f"{history_url}/requests/{request_id}", headers=teacher)
+    assert receipt.status_code == 200 and receipt.json()["result"] == committed
+    assert client.get(history_url, headers=teacher).json()["pending_original_shortage_message_id"] == later
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(GenerationBatch)) == 1
+        ledger = db.scalar(select(OpsRun).where(OpsRun.batch_id == committed["batch_id"]))
+        assert ledger.status == "completed" and ledger.delivered_count == 1
+        assert db.scalar(select(func.count()).select_from(OpsRun)) == 4
+
+
+@pytest.mark.parametrize("has_original", [False, True])
+def test_original_shortage_provider_failure_retries_only_without_delivery(
+    client, teacher, resources, monkeypatch, has_original,
+):
+    session_id = resources["session_id"]
+    document_id = resources["document_id"]
+    url = f"/api/chat/sessions/{session_id}"
+    with SessionLocal.begin() as db:
+        db.get(Document, document_id).original_version = "frozen-source"
+    monkeypatch.setattr(slots, "extract_slots", lambda *_a, **_kw: {
+        "types": [{"type": "single", "count": 2}], "scope": "积分",
+        "source_mode": "original", "difficulty": "中",
+    })
+
+    original = _question("合成原题")
+    original.difficulty = Difficulty.mid
+    original.classification = "original"
+    original.knowledgePoint = "积分"
+    original.provenance = QuestionProvenance(
+        source_role="original", document_id=document_id, source_version="frozen-source",
+        chunk_ids=["original-page-1"], page=1,
+    )
+    original.id = original_candidate_id(
+        resources["bank_id"], "积分", original.type, original.stem, original.options, original.provenance,
+    )
+    group = OriginalAvailability(
+        type=original.type, difficulty=original.difficulty, requested=2, available=int(has_original),
+        reasons={}, items=[],
+    )
+
+    def insufficient(*args, **kwargs):
+        raise question_gen.NeedConfirmError.from_groups(
+            "积分", [group], approved_questions=[original] if has_original else [],
+        )
+
+    recovered = False
+    calls = []
+
+    def refill(params, *_a, **_kw):
+        assert params.variants_only and params.scope == "积分"
+        assert params.original_version == "frozen-source"
+        calls.append(params.types[0].count)
+        if not recovered:
+            raise question_gen.llm.LLMError("synthetic-provider-failure")
+        variant = original.model_copy(update={"id": "synthetic-variant", "stem": "合成变式", "classification": "variant"})
+        return [variant]
+
+    monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
+    monkeypatch.setattr(question_gen, "generate_questions", refill)
+    monkeypatch.setattr(question_review, "review_questions", lambda _db, _user, pool, *_a, **_kw: (
+        pool, question_review.ReviewStats(),
+    ))
+    initial = post_chat(client, teacher, resources, request_id=str(uuid4()))
+    assert initial.status_code == 200, initial.text
+    card_id = initial.json()["assistant_message_id"]
+    request_id = str(uuid4())
+    confirmation = {"message_id": card_id, "choice": "fill_with_variants"}
+    failed = post_chat(client, teacher, resources, message="", request_id=request_id,
+                       original_shortage_confirmation=confirmation)
+    assert failed.status_code == 200, failed.text
+    body = failed.json()
+    receipt = client.get(f"{url}/requests/{request_id}", headers=teacher).json()
+    detail = client.get(url, headers=teacher).json()
+    assert calls
+    if has_original:
+        delivered, = body["questions"]
+        assert delivered["stem"] == original.stem and body["batch_id"]
+        assert receipt["status"] == "done" and not receipt.get("error")
+        assert detail["pending_original_shortage_message_id"] is None
+        assert detail["retryable_requests"] == []
+        return
+
+    assert receipt["status"] == "failed" and receipt["execution_finished"], receipt
+    assert receipt["error"]["code"] == body["error"]["code"] == "MODEL_ERROR"
+    assert body["questions"] == [] and body["batch_id"] is None and body["assistant_message_id"] is None
+    assert detail["pending_original_shortage_message_id"] == card_id
+    assert detail["original_shortage"] == initial.json()["original_shortage"]
+    saved_user = body["user_message"]["id"]
+    assert [(row["request_id"], row["user_message_id"]) for row in detail["retryable_requests"]] == [
+        (request_id, saved_user),
+    ]
+    with SessionLocal.begin() as db:
+        run_id = db.get(ChatRequest, (session_id, request_id)).run_id
+        ledger = db.get(OpsRun, run_id)
+        assert ledger.status == "failed" and ledger.error_code == "MODEL_ERROR"
+        assert db.scalar(select(func.count()).select_from(GenerationBatch)) == 0
+        db.get(Document, document_id).original_version = "new-source"
+
+    calls_before_replay = len(calls)
+    replay = post_chat(client, teacher, resources, message="", request_id=request_id,
+                       original_shortage_confirmation=confirmation)
+    assert replay.json() == body and len(calls) == calls_before_replay
+    recovered = True
+    retried = post_chat(client, teacher, resources, message="", request_id=str(uuid4()), retry_of=request_id)
+    assert retried.status_code == 200, retried.text
+    variant, = retried.json()["questions"]
+    assert variant["stem"] == "合成变式" and retried.json()["user_message"]["id"] == saved_user
+    detail = client.get(url, headers=teacher).json()
+    assert detail["pending_original_shortage_message_id"] is None and detail["retryable_requests"] == []
+    assert sum(msg["id"] == saved_user for msg in detail["messages"]) == 1
 
 
 @pytest.mark.parametrize("punctuation", [".", "?", "。"])

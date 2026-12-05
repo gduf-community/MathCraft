@@ -79,9 +79,9 @@ from app.models import User, UserModelSetting
 from app.models.base import new_id
 from app.services.auth import hash_password
 from app.services import cache
-from app.services import question_review
+from app.services import question_review, question_symbolic
 from app.services.rag import embeddings, llm, question_gen, rerank, sdk_runtime, slots
-from sdk_model_support import FakeSdkModel
+from sdk_model_support import FakeSdkModel, SdkCall
 
 
 # ---------------- 外部模型打桩 ----------------
@@ -218,10 +218,40 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
     return {}
 
 
+@pytest.fixture
+def symbolic_result_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow worker startup on loaded CI hosts in tests of exact results."""
+    monkeypatch.setattr(question_symbolic, "_TIMEOUT_SECONDS", 45.0)
+
+
 @pytest.fixture(autouse=True)
 def sdk_model(monkeypatch) -> FakeSdkModel:
     """替换模型工厂，保留 SDK Runner、工具校验和工具执行。"""
     model = FakeSdkModel()
+
+    def generation_reply(call: SdkCall) -> str:
+        messages = call.messages()
+        if "高等数学教材的编写助手" in call.instructions:
+            return llm.chat_text(
+                messages, max_tokens=call.settings.max_tokens, thinking_off=True,
+            )
+        if "考研数学命题专家" in call.instructions:
+            stream = llm.chat_stream(messages, max_tokens=call.settings.max_tokens, thinking_off=True)
+            try:
+                return "".join(stream)
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+        if "duplicate_index" in call.instructions or "判断候选题是否由指定原题改编" in call.instructions or (
+            messages and "高等数学命题组长" in str(messages[0].get("content"))
+        ):
+            return json.dumps(llm.chat_json(
+                messages, max_tokens=call.settings.max_tokens, thinking_off=True,
+            ), ensure_ascii=False)
+        return "你好。"
+
+    model.reply_fallback = generation_reply
     monkeypatch.setattr(sdk_runtime, "open_model", model.open_model)
     return model
 
@@ -235,6 +265,24 @@ def fake_models(monkeypatch):
     monkeypatch.setattr(rerank, "rerank", fake_rerank)
     monkeypatch.setattr(llm, "chat_text", lambda *a, **k: "假设段落：导数的定义与求导法则。")
     monkeypatch.setattr(llm, "chat_json", fake_llm_chat_json)
+
+    def review_json(messages, api_key=None, **options):
+        if options.get("temperature") != 0.2:
+            return llm.chat_json(messages, api_key=api_key, **options)
+        from app.services import latex_utils
+
+        chat_options = {
+            "temperature": 0.2, "max_tokens": options.get("max_tokens"),
+            "thinking_off": True, "response_format": {"type": "json_object"},
+        }
+        if options.get("cancel_check") is not None:
+            chat_options["cancel_check"] = options["cancel_check"]
+        text = llm.chat_text(messages, api_key=api_key, **chat_options)
+        if text.strip().startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text.strip())
+        return json.loads(latex_utils.escape_bare_commands_in_json(text))
+
+    monkeypatch.setattr(question_review, "_review_json", review_json)
     monkeypatch.setattr(llm, "chat_stream", fake_question_chat_stream)
     monkeypatch.setattr(slots, "chat_json", fake_slot_chat_json)
     def review_with_fake_solver(

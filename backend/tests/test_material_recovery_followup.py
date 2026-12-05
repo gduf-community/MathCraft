@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from app.db import SessionLocal
-from app.models import DeletionOperation, Document, GenerationTask, Question, User
+from app.models import DeletionOperation, Document, Question, User
 from app.services import banks, documents, mineru
 from conftest import make_questions
 from test_deletion_retry_acid import _fail_unlink, material
@@ -74,27 +74,6 @@ def _material_question(db, bank_id, doc_id):
     question.bank_id, question.document_id = bank_id, doc_id
     db.commit()
     return question_id, batch.id, owner.id
-
-
-@pytest.mark.parametrize("scope", ["bank", "document"])
-def test_material_delete_erases_generation_task_result_copies(
-    client, teacher, db, material, scope,
-):
-    bank_id, doc_id, _ = material
-    _, batch_id, owner_id = _material_question(db, bank_id, doc_id)
-    db.add(GenerationTask(id="material_task", user_id=owner_id, bank_id=bank_id,
-                          document_id=doc_id, run_id="test_run", params_json="{}",
-                          status="done", batch_id=batch_id,
-                          result_json='{"questions":[{"stem":"removed"}]}',
-                          review_json='{"review":"removed"}'))
-    db.commit()
-    suffix = "" if scope == "bank" else f"/documents/{doc_id}"
-    assert client.delete(f"/api/banks/{bank_id}{suffix}", headers=teacher).status_code == 204
-    db.expire_all()
-    task = db.get(GenerationTask, "material_task")
-    assert task.result_json is None
-    assert task.review_json is None
-    assert task.batch_id is None
 
 
 @pytest.mark.parametrize("scope", ["bank", "document"])

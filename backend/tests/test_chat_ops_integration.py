@@ -13,7 +13,7 @@ from app.models import ChatMessage, ChatSession, GenerationBatch, OpsRun
 from app.models import Question as SavedQuestion
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.api import chat
-from app.services import generation, run_events
+from app.services import generation, run_events, question_review
 from app.services.generation_lifecycle import GenerationRun
 from app.services.ops_runs import RunConflictError, RunLedger
 from app.services.rag import chat_flow, question_gen
@@ -170,8 +170,8 @@ def test_no_batch_turn_and_failure_become_visible_in_one_commit(
     client, teacher, resources, monkeypatch, outcome, expected,
 ):
     if outcome == "empty":
-        monkeypatch.setattr(generation.question_review, "review_questions", lambda *a, **k: (
-            [], generation.question_review.ReviewStats(),
+        monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
+            [], question_review.ReviewStats(),
         ))
     else:
         def insufficient(*args, **kwargs):
@@ -221,7 +221,7 @@ def test_deleted_active_session_preserves_uncertain_ledger_until_executor_stops(
         run_id = row.run_id
 
         assert client.delete(url, headers=teacher).status_code == 204
-        generation.recover_interrupted_generation()
+        generation.recover_interrupted_chat()
         with SessionLocal() as reader:
             assert reader.get(ChatSession, resources["session_id"]) is None
             row = reader.get(OpsRun, run_id)
@@ -277,8 +277,8 @@ def test_delete_between_accept_and_start_cannot_restart_deleted_run(
 def test_no_batch_uncertain_commit_preserves_confirmed_facts(
     client, teacher, resources, monkeypatch, committed,
 ):
-    monkeypatch.setattr(generation.question_review, "review_questions", lambda *a, **k: (
-        [], generation.question_review.ReviewStats(),
+    monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
+        [], question_review.ReviewStats(),
     ))
     original_commit = Session.commit
     injected = []

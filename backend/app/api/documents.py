@@ -118,13 +118,16 @@ def reprocess_document(
     db: Session = Depends(get_db),
 ):
     doc = _get_document(access.bank.id, document_id, db)
-    doc_service.requeue_document(db, doc, actor=access.user)
     mineru_token = get_effective_mineru_token(db, access.member.user_id)
     deepseek_api_key = get_effective_deepseek_key(db, access.member.user_id)
-    background.add_task(
-        doc_service.run_ingestion, doc.id, mineru_token, deepseek_api_key=deepseek_api_key,
+    queued = doc_service.queue_reprocess(
+        db, background, doc, mineru_token, deepseek_api_key=deepseek_api_key,
+        actor=access.user,
     )
-    return {"document_id": doc.id, "status": doc.status, "stage": doc.stage, "progress": 0}
+    return {
+        "document_id": queued.id, "status": queued.status,
+        "stage": queued.stage, "progress": queued.progress,
+    }
 
 
 @router.get(

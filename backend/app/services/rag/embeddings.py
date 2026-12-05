@@ -2,11 +2,13 @@
 import logging
 import math
 from collections.abc import Iterator
+from contextlib import nullcontext
 from typing import Literal
 
 import httpx
 
 from app import local_secrets
+from app.services.rag import material_http
 from app.services.rag_runtime import current_snapshot
 
 EMBED_MODEL = "BAAI/bge-m3"
@@ -70,10 +72,12 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         return []
     config = current_snapshot().config
     out: list[list[float]] = []
-    with httpx.Client(timeout=60.0) as client:
+    session = nullcontext() if material_http.has_deadline() else httpx.Client(timeout=60.0)
+    with session as client:
+        post = material_http.post if client is None else client.post
         for batch in text_batches(texts):
             try:
-                resp = client.post(
+                resp = post(
                     f"{config.embedding_base_url}/embeddings",
                     headers=_headers(config.embedding_api_key),
                     json={"model": config.embedding_model, "input": batch},

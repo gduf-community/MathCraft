@@ -11,14 +11,16 @@ import pytest
 from app.evaluation.__main__ import main
 from app.evaluation.capture import capture_case
 from app.evaluation.schema import EvaluationCase, EvaluationDataset
-from app.services.rag import qa
+from app.services.rag import material_retrieval, qa
 
 
 @pytest.mark.skipif(find_spec("deepeval") is None, reason="requires uv run --extra eval")
 def test_real_sdk_replays_captured_qa_and_generation(tmp_path, monkeypatch):
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *args, **kwargs: [
-        {"chunk_id": "public-derivative", "text": "The derivative of x squared is 2x."},
-    ])
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        material_retrieval.MaterialHits("test-version", [
+            {"chunk_id": "public-derivative", "text": "The derivative of x squared is 2x."},
+        ]), None,
+    ))
     monkeypatch.setattr(qa, "answer_with_sdk", lambda *args, **kwargs: {
         "related": True, "answer": "The derivative is 2x.",
     })

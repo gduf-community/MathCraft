@@ -74,7 +74,7 @@ export default function ChatInput() {
     selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
     mode, setMode, sessionMode, modeSuggested, modeSuggestionId, modeVisible, messages, confirmBusy, pendingConfirm,
     pendingSourceClarification, sourceChoiceReady,
-    sessionLoading, questionsClearing, generating, generationRecoveryError,
+    sessionLoading, questionsClearing,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
   const fileInput = useRef<HTMLInputElement>(null)
@@ -82,7 +82,7 @@ export default function ChatInput() {
   const revising = questionRevision !== null
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
-    || (!revising && (generating || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null))
+    || (!revising && (confirmBusy || pendingConfirm !== null))
   const showSource = !revising && isGenerationMode(mode) && Boolean(selectedDocId)
   const canSend = (inputDraft.trim().length > 0 || (!revising && (chatAttachments.length > 0
     || (showSource && sourceChoiceReady))))

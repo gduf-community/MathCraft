@@ -74,10 +74,15 @@ def check_health() -> None:
         get_client().heartbeat()
 
 
-def safe_collection(bank_id: str) -> str:
+def _collection_base(bank_id: str) -> str:
     name = re.sub(r"[^a-zA-Z0-9_-]", "_", bank_id)[:50] or "default"
+    return f"kb_{name}"
+
+
+def safe_collection(bank_id: str) -> str:
+    base = _collection_base(bank_id)
     generation = current_snapshot().generation
-    return f"kb_{name}" + (f"_{generation}" if generation else "")
+    return f"{base}_{generation}" if generation else base
 
 
 @overload
@@ -199,24 +204,36 @@ def delete_chunks(bank_id: str, chunk_ids: list[str]) -> None:
                 col.delete(ids=chunk_ids[start:start + batch_size])
 
 
+def _deletion_collections(client: ClientAPI, bank_id: str) -> list[str]:
+    active = safe_collection(bank_id)
+    base = _collection_base(bank_id)
+    # Rebuild IDs are 16 lowercase hex characters; a prefix alone can match another bank.
+    rebuilt = re.compile(rf"{re.escape(base)}_[0-9a-f]{{16}}")
+    names = {collection.name for collection in client.list_collections()
+             if collection.name == base or rebuilt.fullmatch(collection.name)}
+    return [active, *sorted(names - {active})]
+
+
 def delete_document_chunks(bank_id: str, doc_id: str) -> None:
-    """删除文档向量；集合不存在可幂等返回，真实删除失败必须上抛。"""
-    col = get_collection(bank_id, create=False)
-    if col is None:
-        return
+    """Delete the document from every retained generation of its bank's index."""
+    client = get_client()
     with _operation("delete"):
-        col.delete(where={"doc_id": doc_id})
+        for name in _deletion_collections(client, bank_id):
+            try:
+                client.get_collection(name=name).delete(where={"doc_id": doc_id})
+            except NotFoundError:
+                continue
 
 
 def delete_bank_collection(bank_id: str) -> None:
-    """删除整个集合，只有原生 NotFound 可视作幂等成功。"""
+    """Delete the bank's collections across all retained generations."""
     client = get_client()
-    name = safe_collection(bank_id)
     with _operation("delete"):
-        try:
-            client.delete_collection(name=name)
-        except NotFoundError:
-            return
+        for name in _deletion_collections(client, bank_id):
+            try:
+                client.delete_collection(name=name)
+            except NotFoundError:
+                continue
 
 
 def count_question_chunks(bank_id: str, doc_id: str) -> list[dict]:

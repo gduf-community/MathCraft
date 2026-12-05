@@ -92,14 +92,13 @@ def _chat_text(messages: list[dict], max_tokens: int = 8192, max_retries: int = 
                             "max_tokens": max_tokens, "timeout": 600.0, "stream": False}
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
+            create = llm.get_client(api_key=resolved_key).chat.completions.create
             try:
-                resp = llm.get_client(api_key=resolved_key).chat.completions.create(
-                    **kwargs, extra_body={"effort": "low"})
+                resp = llm.run_with_model_slot(lambda: create(**kwargs, extra_body={"effort": "low"}))
             except openai.BadRequestError as exc:
-                if "effort" in str(exc):  # 档位参数不受支持时退回默认档位
-                    resp = llm.get_client(api_key=resolved_key).chat.completions.create(**kwargs)
-                else:
+                if "effort" not in str(exc):
                     raise
+                resp = llm.run_with_model_slot(lambda: create(**kwargs))
             if resp is None or not getattr(resp, "choices", None):
                 last = RuntimeError("DeepSeek 返回空响应")
                 time.sleep(8 * (attempt + 1))

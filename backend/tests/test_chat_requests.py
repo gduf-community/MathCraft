@@ -7,7 +7,7 @@ from uuid import uuid4
 from app.api import chat
 from app.db import SessionLocal
 from app.models import ChatMessage, ChatRequest
-from app.services import generation
+from app.services import generation, question_review
 from test_generation_runs import post_chat
 from test_generation_runs import resources as resources
 
@@ -152,7 +152,7 @@ def test_failed_request_and_restart_have_distinct_terminal_states(
     assert post_chat(client, teacher, resources, request_id=failed).status_code == 400
     with SessionLocal() as db:
         chat._begin_run(db, resources["session_id"], resources["owner"], request_id=interrupted)
-    generation.recover_interrupted_generation()
+    generation.recover_interrupted_chat()
     for request_id, state in ((failed, "failed"), (interrupted, "interrupted")):
         assert client.get(f"{base}/requests/{request_id}", headers=teacher).json() == {
             "status": state, "execution_finished": True, "batch_id": None, "result": None,

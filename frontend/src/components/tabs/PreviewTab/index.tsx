@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Bot, FileDown, ListFilter, Trash2, Users } from 'lucide-react'
 import { useApp } from '../../../store/AppContext'
+import type { PreviewClearTarget } from '../../../store/useQuestionPreview'
 import { DIFFICULTIES, TYPE_LABELS, TYPE_ORDER } from '../../../constants'
 import type { Difficulty } from '../../../types'
 import QuestionCard from './QuestionCard'
@@ -21,12 +22,14 @@ export default function PreviewTab() {
     diffFilter,
     setDiffFilter,
     deleteSelected,
+    previewClearTarget,
+    questionsClearing,
     role,
     openQuestionRevision,
   } = useApp()
   const [assembling, setAssembling] = useState(false)
   const [exporting, setExporting] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState<{ target: PreviewClearTarget; ids: readonly string[] } | null>(null)
 
   const counts = useMemo(() => {
     const map: Record<string, number> = { all: questions.length }
@@ -43,22 +46,28 @@ export default function PreviewTab() {
     [questions, typeFilter, diffFilter],
   )
 
-  if (!questions.length) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 text-ink-3">
-        <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary-light text-primary">
-          <Bot size={30} />
-        </span>
-        <p className="text-sm">暂无题目</p>
-        <p className="text-xs">请先在「智能生成」标签页选择题型并生成题目</p>
-      </div>
-    )
-  }
+  const deleteDialog = confirmDelete && confirmDelete.target === previewClearTarget ? (
+    <ConfirmDialog
+      title="删除题目"
+      message={`确定永久删除已选的 ${confirmDelete.ids.length} 道原题吗？相关修题记录仍可查看，已删除的原题无法继续修改。`}
+      confirmText="确认删除"
+      onConfirm={() => deleteSelected(confirmDelete.target, confirmDelete.ids)}
+      onClose={() => setConfirmDelete(null)}
+    />
+  ) : null
 
   const visibleIds = filtered.map((q) => q.id)
   const allSelected = filtered.length > 0 && filtered.every((q) => selectedIds.includes(q.id))
 
-  return (
+  const content = !questions.length ? (
+    <div className="flex h-full flex-col items-center justify-center gap-3 text-ink-3">
+      <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary-light text-primary">
+        <Bot size={30} />
+      </span>
+      <p className="text-sm">暂无题目</p>
+      <p className="text-xs">请先在「智能生成」标签页选择题型并生成题目</p>
+    </div>
+  ) : (
     <div className="flex h-full min-h-0 flex-col">
       {/* 题型筛选胶囊 */}
       <div className="flex flex-wrap items-center gap-2.5 px-6 pb-3 pt-4">
@@ -86,8 +95,10 @@ export default function PreviewTab() {
         </label>
         <button
           type="button"
-          disabled={!selectedIds.length}
-          onClick={() => setConfirmDelete(true)}
+          disabled={!selectedIds.length || !previewClearTarget || questionsClearing}
+          onClick={() => {
+            if (previewClearTarget) setConfirmDelete({ target: previewClearTarget, ids: [...selectedIds] })
+          }}
           className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors ${
             selectedIds.length
               ? 'border-red-200 bg-red-50 text-red-500 hover:bg-red-100'
@@ -143,17 +154,10 @@ export default function PreviewTab() {
 
       {assembling && <AssembleModal onClose={() => setAssembling(false)} />}
       {exporting && <ExportModal onClose={() => setExporting(false)} />}
-      {confirmDelete && (
-        <ConfirmDialog
-          title="删除题目"
-          message={`确定永久删除已选的 ${selectedIds.length} 道原题吗？相关修题记录仍可查看，已删除的原题无法继续修改。`}
-          confirmText="确认删除"
-          onConfirm={() => void deleteSelected()}
-          onClose={() => setConfirmDelete(false)}
-        />
-      )}
     </div>
   )
+
+  return <>{content}{deleteDialog}</>
 }
 
 function Pill({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {

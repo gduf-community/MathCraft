@@ -1,21 +1,19 @@
-"""三条真实 HTTP 路径的台账验收；模型、缓存与资料均为合成隔离数据。"""
-from fastapi import BackgroundTasks
-import json
+"""对话出题路径的台账验收；模型、缓存与资料均为合成隔离数据。"""
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.api import chat
 from app.db import SessionLocal
 from app.models import Document, GenerationBatch, OpsRun, Question as SavedQuestion
 from app.models.base import new_id
-from app.models.ops_run import RunEntrypoint, RunErrorCode
-from app.schemas.api import GenerateStartBody
+from app.models.ops_run import RunEntrypoint
 from app.schemas.question import Question
-from app.services import cache, generation, run_events
+from app.services import generation, question_review
 from app.services.generation_lifecycle import GenerationRun, mark_active_unknown
 from app.services.ops_runs import RunLedger
 from app.services.rag import chat_flow, llm, question_gen, slots
@@ -52,7 +50,8 @@ def resources(client, teacher, monkeypatch):
 
 def body(resources):
     return dict(bank_id=resources["bank_id"], document_id=resources["document_id"],
-                types=[{"type": "single", "count": 2}], difficulty="中", source_mode="variant_data")
+                types=[{"type": "single", "count": 2}], difficulty="中", scope="导数",
+                source_mode="variant_data")
 
 
 def records():
@@ -65,167 +64,87 @@ def post_chat(client, teacher, resources, **extra):
                        json={"message": "出两道导数选择题，改数据，中等难度", **extra})
 
 
-@pytest.mark.parametrize("path", ["/api/generate", "/api/generate/start"])
-def test_parameterized_persists_actual_run_batch_and_identity(client, teacher, resources, path):
-    response = client.post(path, headers=teacher, json=body(resources))
-    assert response.status_code in (200, 202), response.text
-    row, = records()
-    assert row.status == "completed" and row.entrypoint == "parameterized"
-    assert row.owner_user_id == resources["owner"] and row.bank_id == resources["bank_id"]
-    assert row.document_id == resources["document_id"] and row.session_id is None
-    assert row.requested_count == row.delivered_count == 2
-    assert row.accepted_at <= row.started_at <= row.finished_at <= row.last_observed_at
-    assert row.finished_at.utcoffset().total_seconds() == 0
-    assert row.task_id == (response.json()["task_id"] if path.endswith("start") else None)
-    with SessionLocal() as db:
-        batch = db.get(GenerationBatch, row.batch_id)
-        assert batch.user_id == row.owner_user_id
-        assert db.scalar(select(func.count()).select_from(SavedQuestion)) == row.delivered_count
-
-
-@pytest.mark.parametrize("path", ["/api/generate", "/api/generate/start"])
-def test_unauthorized_and_unready_requests_are_not_accepted(
-    client, teacher, student, resources, path,
-):
-    assert client.post(path, headers=student, json=body(resources)).status_code == 404
-    with SessionLocal.begin() as db:
-        db.get(Document, resources["document_id"]).status = "parsing"
-    assert client.post(path, headers=teacher, json=body(resources)).status_code == 400
-    assert records() == []
-
-
-def test_busy_request_is_not_accepted(client, teacher, resources, monkeypatch):
-    from app.models.generation_task import GenerationTask
-
-    queued = []
-    monkeypatch.setattr(BackgroundTasks, "add_task", lambda self, fn, *a, **kw:
-                        queued.append((fn, a, kw)))
-    first = client.post("/api/generate/start", headers=teacher, json=body(resources))
-    assert first.status_code == 202
-    accepted, = records()
-    assert accepted.status == "accepted" and accepted.task_id == first.json()["task_id"]
-
-    # 模拟缓存丢失：已持久受理的 SQL 任务仍阻止同一用户重复提交。
-    cache.get_redis().delete(cache.PREFIX_GEN_LOCK.format(user_id=resources["owner"]))
-    second = client.post("/api/generate/start", headers=teacher, json=body(resources))
-    assert second.status_code == 409 and second.json()["detail"]["code"] == "GENERATION_BUSY"
-    assert len(queued) == 1
-    assert [row.run_id for row in records()] == [accepted.run_id]
-    with SessionLocal() as db:
-        task = db.get(GenerationTask, first.json()["task_id"])
-        assert task.status == "queued" and task.run_id == accepted.run_id
-
-
-def test_async_accepted_precedes_execution_and_events_reuse_id(
-    client, teacher, resources, monkeypatch,
-):
-    queued = []
-    monkeypatch.setattr(BackgroundTasks, "add_task", lambda self, function, *args, **kwargs:
-                        queued.append((function, args, kwargs)))
-    response = client.post("/api/generate/start", headers=teacher, json=body(resources))
-    accepted, = records()
-    assert response.status_code == 202
-    assert accepted.status == "accepted" and accepted.started_at is None
-    assert accepted.task_id == response.json()["task_id"]
-    lines = []
-    run_events.configure(sink=lines.append)
-    try:
-        function, args, kwargs = queued[0]
-        assert kwargs["run_id"] == accepted.run_id
-        # Exercise worker-side ID recovery when no ID was supplied to the worker.
-        function(*args, **{key: value for key, value in kwargs.items() if key != "run_id"})
-        run_events.shutdown()
-        events = [json.loads(line) for line in lines]
-        root, = (event for event in events if event["stage"] == "run")
-        summary, = (event for event in events if event["stage"] == "summary")
-        assert summary["parent_stage_id"] == root["stage_id"]
-        assert root["run_id"] == summary["run_id"] == accepted.run_id
-        completed, = records()
-        assert completed.run_id == accepted.run_id and completed.status == "completed"
-        assert summary["delivered"] == completed.delivered_count == 2
-    finally:
-        run_events.shutdown()
-
-
-def test_submission_failure_is_durable_and_releases_lock(client, teacher, resources, monkeypatch):
-    def reject(*args, **kwargs):
-        raise RuntimeError("synthetic submission failure")
-
-    monkeypatch.setattr(BackgroundTasks, "add_task", reject)
-    with pytest.raises(RuntimeError):
-        client.post("/api/generate/start", headers=teacher, json=body(resources))
-    row, = records()
-    assert row.status == "failed" and row.error_code == "TASK_SUBMISSION_ERROR"
-    assert row.started_at is None
-    assert not cache.get_redis().exists(cache.PREFIX_GEN_LOCK.format(user_id=resources["owner"]))
-
-
 @pytest.mark.parametrize("exception,code", [
     (llm.LLMError("synthetic-private-error"), "MODEL_ERROR"),
     (question_gen.NeedConfirmError("单选题", 1, 2), "NEED_CONFIRM"),
     (ValueError("synthetic-private-error"), "GENERATION_ERROR"),
     (RuntimeError("synthetic-private-error"), "EXECUTION_ERROR"),
 ])
-@pytest.mark.parametrize("path", ["/api/generate", "/api/generate/start", "chat"])
 def test_confirmed_execution_errors_use_safe_classification(
-    client, teacher, resources, monkeypatch, exception, code, path,
+    client, teacher, resources, monkeypatch, exception, code,
 ):
     def reject(*args, **kwargs):
         raise exception
 
-    monkeypatch.setattr(question_gen, "generate_questions", reject)
     monkeypatch.setattr(chat_flow, "generate_questions", reject)
-    try:
-        if path == "chat":
-            response = post_chat(client, teacher, resources)
-        else:
-            response = client.post(path, headers=teacher, json=body(resources))
-        assert "synthetic-private-error" not in response.text
-    except type(exception):
-        assert path == "/api/generate" or path == "chat"
+    with TestClient(client.app, raise_server_exceptions=False) as http:
+        response = post_chat(http, teacher, resources)
+    assert response.status_code == (500 if code == "EXECUTION_ERROR" else 200)
+    assert "synthetic-private-error" not in response.text
     row, = records()
     assert row.status == "failed" and row.error_code == code
     assert row.delivered_count == 0 and row.batch_id is None
     assert row.started_at is not None and row.finished_at is not None
 
 
-@pytest.mark.parametrize("path", ["/api/generate", "/api/generate/start", "chat"])
+def test_text_generation_model_failure_can_retry_original_message(
+    client, teacher, resources, monkeypatch,
+):
+    failed_id, retry_id = str(uuid4()), str(uuid4())
+    generate = chat_flow.generate_questions
+
+    def reject(*args, **kwargs):
+        raise llm.LLMError("synthetic-private-error")
+
+    monkeypatch.setattr(chat_flow, "generate_questions", reject)
+    failed = post_chat(client, teacher, resources, request_id=failed_id)
+    assert failed.status_code == 200
+    failure = failed.json()
+    assert failure["error"]["code"] == "MODEL_ERROR"
+    assert failure["batch_id"] is None
+    assert "synthetic-private-error" not in failed.text
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    receipt = client.get(f"{base}/requests/{failed_id}", headers=teacher).json()
+    assert receipt["status"] == "failed"
+    retryable, = client.get(base, headers=teacher).json()["retryable_requests"]
+    original_id = failure["user_message"]["id"]
+    assert retryable["user_message_id"] == original_id
+    assert retryable["request_id"] == failed_id
+
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    retried = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": retry_id, "retry_of": failed_id,
+    })
+    assert retried.status_code == 200
+    assert retried.json()["batch_id"]
+    detail = client.get(base, headers=teacher).json()
+    assert detail["retryable_requests"] == []
+    assert [message["id"] for message in detail["messages"] if message["role"] == "user"] == [
+        original_id,
+    ]
+
+
 def test_zero_review_result_keeps_existing_batch_behavior(
-    client, teacher, resources, monkeypatch, path,
+    client, teacher, resources, monkeypatch,
 ):
     from collections import Counter
 
     def reject(_db, _user, candidates, *_args, **_kwargs):
-        stats = generation.question_review.ReviewStats()
+        stats = question_review.ReviewStats()
         for question in candidates:
             key = (question.type, question.difficulty)
             stats.rejections.setdefault(key, Counter())["题设不足"] += 1
         return [], stats
 
-    monkeypatch.setattr(generation.question_review, "review_questions", reject)
-    if path == "chat":
-        response = post_chat(client, teacher, resources)
-        assert response.status_code == 200
-        assert "缺额 2 道" in response.json()["reply"]
-        assert "题设不足" in response.json()["reply"]
-    else:
-        response = client.post(
-            path, headers=teacher, json=body(resources),
-            params={"include_review": "true"} if path == "/api/generate" else {},
-        )
-        assert response.status_code in (200, 202)
-        if path == "/api/generate/start":
-            task_id = response.json()["task_id"]
-            response = client.get(f"/api/generate/progress/{task_id}", headers=teacher)
-        data = response.json()
-        assert data["questions"] == []
-        group, = data["review"]["groups"]
-        assert (group["requested"], group["delivered"], group["missing"]) == (2, 0, 2)
-        assert group["rejections"]["题设不足"] >= 2
+    monkeypatch.setattr(question_review, "review_questions", reject)
+    response = post_chat(client, teacher, resources)
+    assert response.status_code == 200
+    assert "缺额 2 道" in response.json()["reply"]
+    assert "题设不足" in response.json()["reply"]
     row, = records()
     assert row.requested_count == 2 and row.delivered_count == 0
-    assert row.status == ("failed" if path == "chat" else "completed")
-    assert row.error_code == ("NO_PERSISTABLE_QUESTIONS" if path == "chat" else None)
+    assert row.status == "failed"
+    assert row.error_code == "NO_PERSISTABLE_QUESTIONS"
 
 
 @pytest.mark.parametrize("stage,expected", [
@@ -252,7 +171,7 @@ def test_batch_transaction_rollback_and_uncertain_commit(
 
     monkeypatch.setattr(GenerationRun, "complete_in_transaction", prepare)
     monkeypatch.setattr(Session, "commit", commit)
-    response = client.post("/api/generate", headers=teacher, json=body(resources))
+    response = post_chat(client, teacher, resources)
     assert response.status_code == 503
     row, = records()
     assert row.status == expected
@@ -288,22 +207,6 @@ def test_chat_reply_write_failure_rolls_back_batch_and_ledger(client, teacher, r
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 0
 
 
-def test_redis_result_failure_does_not_change_saved_fact(client, teacher, resources, monkeypatch):
-    redis = cache.get_redis()
-    original = redis.hset
-
-    def hset(name, *args, **kwargs):
-        if kwargs.get("mapping", {}).get("status") == "done":
-            raise RedisConnectionError("synthetic progress failure")
-        return original(name, *args, **kwargs)
-
-    monkeypatch.setattr(redis, "hset", hset)
-    assert client.post("/api/generate/start", headers=teacher,
-                       json=body(resources)).status_code == 202
-    row, = records()
-    assert row.status == "completed" and row.delivered_count == 2
-
-
 @pytest.mark.parametrize("phase", ["generation", "review"])
 def test_pause_request_is_not_terminal_until_executor_acknowledges(
     client, teacher, resources, monkeypatch, phase,
@@ -326,9 +229,9 @@ def test_pause_request_is_not_terminal_until_executor_acknowledges(
         def review(db, user_id, questions, *args, **kwargs):
             request_pause()
             kwargs["progress"](80, "synthetic review")
-            return questions, generation.question_review.ReviewStats()
+            return questions, question_review.ReviewStats()
 
-        monkeypatch.setattr(generation.question_review, "review_questions", review)
+        monkeypatch.setattr(question_review, "review_questions", review)
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200
     assert "暂停" in response.json()["reply"]
@@ -400,16 +303,20 @@ def test_same_session_multiple_actual_generations_have_distinct_runs(
 
 
 def test_interrupt_and_shutdown_only_mark_current_process_runs(resources):
-    params = generation.build_params(GenerateStartBody(**body(resources)))
-    run = GenerationRun(RunEntrypoint.PARAMETERIZED, resources["owner"],
-                        resources["bank_id"], resources["document_id"])
+    params = generation.build_params_from_slots(
+        body(resources), resources["bank_id"], resources["document_id"],
+    )
+    run = GenerationRun(RunEntrypoint.CONVERSATION, resources["owner"],
+                        resources["bank_id"], resources["document_id"],
+                        session_id=resources["session_id"])
     with pytest.raises(KeyboardInterrupt), run.observe():
         run.begin(params)
         raise KeyboardInterrupt
     interrupted = records()[0]
     assert interrupted.status == "unknown" and interrupted.error_code == "EXECUTION_INTERRUPTED"
-    pending = GenerationRun(RunEntrypoint.PARAMETERIZED, resources["owner"],
-                            resources["bank_id"], resources["document_id"])
+    pending = GenerationRun(RunEntrypoint.CONVERSATION, resources["owner"],
+                            resources["bank_id"], resources["document_id"],
+                            session_id=resources["session_id"])
     pending.accept(params)
     historical_id = RunLedger().accept(
         entrypoint=RunEntrypoint.PARAMETERIZED, owner_user_id=resources["owner"],

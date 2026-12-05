@@ -150,13 +150,12 @@ def _publish_parent(db, body):
     return chunk.id
 
 
-@pytest.mark.parametrize("route", ["async", "sync", "chat"])
-def test_generation_entrypoints_release_review_transaction_before_models(
-    client, teacher, db, monkeypatch, sdk_model, route,
+def test_chat_generation_releases_review_transaction_before_models(
+    client, teacher, db, monkeypatch, sdk_model,
 ):
     _, body = resources(client, teacher, db)
     chunk_id = _publish_parent(db, body)
-    session_id = session_for(client, teacher, body) if route == "chat" else None
+    session_id = session_for(client, teacher, body)
     options = [{"label": label, "text": text} for label, text in zip("ABCD", ("6", "12", "18", "24"))]
     body["existing_questions"] = [{"type": "single", "stem": "比较两个数的大小。", "options": options}]
 
@@ -218,27 +217,19 @@ def test_generation_entrypoints_release_review_transaction_before_models(
     monkeypatch.setattr(llm, "chat_json", model_json)
     monkeypatch.setattr(llm, "chat_text", model_text)
     monkeypatch.setattr(embeddings, "embed_texts", embed)
-    if route == "chat":
-        response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher, json={
-            "message": "按导数母题改数据，出一道中等单选题", "mode": "generate",
-            "existing_questions": body["existing_questions"],
-        })
-    elif route == "async":
-        started = client.post("/api/generate/start", headers=teacher, json=body)
-        assert started.status_code == 202, started.text
-        response = client.get(f"/api/generate/progress/{started.json()['task_id']}", headers=teacher)
-    else:
-        response = client.post("/api/generate?include_review=true", headers=teacher, json=body)
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher, json={
+        "message": "按导数母题改数据，出一道中等单选题", "mode": "generate",
+        "existing_questions": body["existing_questions"],
+    })
     assert response.status_code == 200, response.text
     payload = response.json()
-    if route in ("async", "chat"):
-        assert payload["done"] and payload["batch_id"], payload
+    assert payload["done"] and payload["batch_id"], payload
     assert len(payload["questions"]) == 1, payload
     question, = payload["questions"]
     assert question["classification"] == "variant" and question["answer"] == "C"
     assert question["provenance"]["chunk_ids"] == [chunk_id]
     corpus.assert_called_once()
     expected = {"generate", "variant", "solve", "explain", "judge", "embed", "dedup"}
-    expected.add("sdk" if route == "chat" else "hyde")
+    expected.add("sdk")
     assert expected <= {stage for stage, _ in observations}
     assert [stage for stage, released in observations if not released] == []

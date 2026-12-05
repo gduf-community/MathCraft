@@ -5,19 +5,88 @@
     "version": "0.2.0"
   },
   "paths": {
+    "/api/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness",
+        "description": "Check that the application can answer an HTTP request.",
+        "operationId": "liveness_api_health_live_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Liveness Api Health Live Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Readiness",
+        "description": "Check the storage dependencies required by the core API and RAG.",
+        "operationId": "readiness_api_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Readiness Api Health Ready Get"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "核心依赖不可用"
+          }
+        }
+      }
+    },
     "/api/health": {
       "get": {
         "tags": [
           "health"
         ],
         "summary": "Health",
+        "description": "Keep the legacy diagnostics payload and HTTP 200 for existing callers.",
         "operationId": "health_api_health_get",
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  },
+                  "type": "object",
+                  "title": "Response Health Api Health Get"
+                }
               }
             }
           }
@@ -1929,7 +1998,7 @@
           "users"
         ],
         "summary": "Upload Avatar",
-        "description": "上传头像：PNG / JPG / WebP，≤5MB，保存后返回可访问 URL。",
+        "description": "上传 PNG、JPG 或 WebP，文件就绪后发布头像地址。",
         "operationId": "upload_avatar_api_users_me_avatar_post",
         "parameters": [
           {
@@ -1964,19 +2033,41 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarUploadResult"
+                }
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Bad Request"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -1987,7 +2078,7 @@
           "users"
         ],
         "summary": "Read Model Settings",
-        "description": "读取脱敏配置；mineru_using_default 仅在无个人 Token 且默认 Token 存在时为真。",
+        "description": "读取有效模型及脱敏个人配置。",
         "operationId": "read_model_settings_api_users_me_model_settings_get",
         "parameters": [
           {
@@ -2012,7 +2103,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsResult"
+                }
               }
             }
           },
@@ -2033,6 +2126,7 @@
           "users"
         ],
         "summary": "Save Model Settings",
+        "description": "保存个人凭据与地址，省略或 null 保留原值。",
         "operationId": "save_model_settings_api_users_me_model_settings_put",
         "parameters": [
           {
@@ -2067,19 +2161,21 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsSaved"
+                }
               }
             }
           },
           "422": {
-            "description": "Validation Error",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Unprocessable Entity"
           }
         }
       }
@@ -2090,7 +2186,7 @@
           "users"
         ],
         "summary": "Test Deepseek",
-        "description": "测试 DeepSeek 连接；body 提供输入值时优先测试该值，不落库。失败仅返回固定脱敏提示。",
+        "description": "测试本次解析的配置，草稿输入仅在本次探测生效。",
         "operationId": "test_deepseek_api_users_me_model_settings_test_deepseek_post",
         "parameters": [
           {
@@ -2132,19 +2228,31 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DeepSeekTestResult"
+                }
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Bad Request"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         }
       }
@@ -2197,19 +2305,31 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MineruTestResult"
+                }
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
-            }
+            },
+            "description": "Bad Request"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           }
         }
       }
@@ -2687,15 +2807,18 @@
         "description": "知识库／题库不再通过编号加入。",
         "operationId": "join_bank_by_code_api_banks_join_post",
         "responses": {
-          "200": {
+          "404": {
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
               }
             }
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/api/banks/{bank_id}": {
@@ -3824,353 +3947,6 @@
         }
       }
     },
-    "/api/generate/start": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Start Generation",
-        "description": "创建异步出题任务。同一用户同时只允许一个进行中任务（409 GENERATION_BUSY）。",
-        "operationId": "start_generation_api_generate_start_post",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GenerateStartBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateTaskResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/requests/{request_id}": {
-      "get": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Find Generation Request",
-        "description": "在当前账号内找回启动响应丢失的原任务。",
-        "operationId": "find_generation_request_api_generate_requests__request_id__get",
-        "parameters": [
-          {
-            "name": "request_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Request Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateTaskResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/cancel/{task_id}": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Cancel Generation Task",
-        "description": "幂等取消指定任务；正在执行时保留忙碌门禁直到全部工作退出。",
-        "operationId": "cancel_generation_task_api_generate_cancel__task_id__post",
-        "parameters": [
-          {
-            "name": "task_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateCancellationResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "取消已受理，等待后台执行退出",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateCancellationResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/progress/{task_id}": {
-      "get": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Get Progress",
-        "description": "查询任务进度；任务完成时携带题目与批次 id。",
-        "operationId": "get_progress_api_generate_progress__task_id__get",
-        "parameters": [
-          {
-            "name": "task_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateProgressResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Generate Sync",
-        "description": "同步出题（脚本与旧前端回退用）。原题缺额、变式或创新缺少母题时返回 422。",
-        "operationId": "generate_sync_api_generate_post",
-        "parameters": [
-          {
-            "name": "include_review",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Include Review"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GenerateStartBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/Question"
-                      }
-                    },
-                    {
-                      "$ref": "#/components/schemas/GenerateSyncResult"
-                    }
-                  ],
-                  "title": "Response Generate Sync Api Generate Post"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "字段验证失败、原题缺额或变式或创新缺少母题（PARENT_REQUIRED）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/ErrorResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/GenerateShortageResponse"
-                    }
-                  ],
-                  "title": "Response 422 Generate Sync Api Generate Post"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "向量存储或嵌入服务暂不可用",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/generate/batches/latest": {
       "get": {
         "tags": [
@@ -4222,7 +3998,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LatestGenerationBatch"
+                }
               }
             }
           },
@@ -5381,8 +5159,8 @@
         "tags": [
           "chat"
         ],
-        "summary": "发送对话消息、确认取材或接受模式建议",
-        "description": "发送消息、回答取材追问或接受模式建议。",
+        "summary": "发送对话消息、确认取材或缺额、接受模式建议",
+        "description": "发送消息、确认取材或缺额、接受模式建议。",
         "operationId": "send_message_api_chat_sessions__session_id__messages_post",
         "parameters": [
           {
@@ -8964,6 +8742,20 @@
         "title": "AuthConfig",
         "description": "公开认证能力与双提交 CSRF 令牌，不包含服务端密钥。"
       },
+      "AvatarUploadResult": {
+        "properties": {
+          "avatar_url": {
+            "type": "string",
+            "title": "Avatar Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "avatar_url"
+        ],
+        "title": "AvatarUploadResult",
+        "description": "已发布头像的访问地址。"
+      },
       "BankCreateBody": {
         "properties": {
           "name": {
@@ -10281,6 +10073,31 @@
         "title": "CurrentUserResult",
         "description": "当前登录用户，保持既有 user 外层对象。"
       },
+      "DeepSeekTestResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "model",
+          "reply"
+        ],
+        "title": "DeepSeekTestResult",
+        "description": "连接验证成功后返回已探测模型的显示名及截断回复。"
+      },
       "Difficulty": {
         "type": "string",
         "enum": [
@@ -10714,34 +10531,6 @@
         "title": "ErrorResponse",
         "type": "object"
       },
-      "ExistingQuestion": {
-        "properties": {
-          "type": {
-            "$ref": "#/components/schemas/QuestionType"
-          },
-          "stem": {
-            "type": "string",
-            "maxLength": 8192,
-            "minLength": 1,
-            "title": "Stem"
-          },
-          "options": {
-            "items": {
-              "$ref": "#/components/schemas/OptionItem"
-            },
-            "type": "array",
-            "maxItems": 8,
-            "title": "Options"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "stem"
-        ],
-        "title": "ExistingQuestion",
-        "description": "Question fields needed to compare an existing preview or saved question."
-      },
       "ExportDocxBody": {
         "properties": {
           "title": {
@@ -10841,619 +10630,6 @@
         ],
         "title": "FavoriteMoveBody"
       },
-      "GenerateCancellationResponse": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "canceling",
-              "canceled",
-              "done",
-              "failed",
-              "interrupted"
-            ],
-            "title": "Status"
-          },
-          "execution_finished": {
-            "type": "boolean",
-            "title": "Execution Finished"
-          },
-          "progress": {
-            "type": "integer",
-            "title": "Progress"
-          },
-          "stage": {
-            "type": "string",
-            "title": "Stage"
-          },
-          "done": {
-            "type": "boolean",
-            "title": "Done"
-          },
-          "batch_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Batch Id"
-          },
-          "questions": {
-            "items": {
-              "$ref": "#/components/schemas/Question"
-            },
-            "type": "array",
-            "title": "Questions"
-          },
-          "review": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationReviewStats"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationConfirmationError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationParentError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationError"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          },
-          "question_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Question Ids"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status",
-          "execution_finished",
-          "progress",
-          "stage",
-          "done",
-          "batch_id",
-          "questions",
-          "review",
-          "error",
-          "question_ids"
-        ],
-        "title": "GenerateCancellationResponse",
-        "description": "取消后仍存在的本任务题目 ID，供清空覆盖部分删除批次。"
-      },
-      "GenerateProgressResponse": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "canceling",
-              "canceled",
-              "done",
-              "failed",
-              "interrupted"
-            ],
-            "title": "Status"
-          },
-          "execution_finished": {
-            "type": "boolean",
-            "title": "Execution Finished"
-          },
-          "progress": {
-            "type": "integer",
-            "title": "Progress"
-          },
-          "stage": {
-            "type": "string",
-            "title": "Stage"
-          },
-          "done": {
-            "type": "boolean",
-            "title": "Done"
-          },
-          "batch_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Batch Id"
-          },
-          "questions": {
-            "items": {
-              "$ref": "#/components/schemas/Question"
-            },
-            "type": "array",
-            "title": "Questions"
-          },
-          "review": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationReviewStats"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationConfirmationError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationParentError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationError"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status",
-          "execution_finished",
-          "progress",
-          "stage",
-          "done",
-          "batch_id",
-          "questions",
-          "review",
-          "error"
-        ],
-        "title": "GenerateProgressResponse",
-        "description": "业务状态和执行退出分别报告，done 代表两者均已结束。"
-      },
-      "GenerateShortageDetail": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          },
-          "kind": {
-            "type": "string",
-            "title": "Kind"
-          },
-          "available": {
-            "type": "integer",
-            "title": "Available"
-          },
-          "requested": {
-            "type": "integer",
-            "title": "Requested"
-          },
-          "original_shortage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/OriginalShortage"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "original_shortage_request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Original Shortage Request Id"
-          },
-          "code": {
-            "type": "string",
-            "const": "NEED_CONFIRM",
-            "title": "Code"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message",
-          "kind",
-          "available",
-          "requested",
-          "code"
-        ],
-        "title": "GenerateShortageDetail",
-        "description": "Synchronous shortage and its confirmation reference."
-      },
-      "GenerateShortageResponse": {
-        "properties": {
-          "detail": {
-            "$ref": "#/components/schemas/GenerateShortageDetail"
-          }
-        },
-        "type": "object",
-        "required": [
-          "detail"
-        ],
-        "title": "GenerateShortageResponse",
-        "description": "Business error returned by synchronous original-question generation."
-      },
-      "GenerateStartBody": {
-        "properties": {
-          "request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Id"
-          },
-          "bank_id": {
-            "type": "string",
-            "maxLength": 40,
-            "title": "Bank Id",
-            "default": ""
-          },
-          "document_id": {
-            "type": "string",
-            "maxLength": 40,
-            "title": "Document Id",
-            "default": ""
-          },
-          "types": {
-            "items": {
-              "$ref": "#/components/schemas/TypeCountBody"
-            },
-            "type": "array",
-            "minItems": 1,
-            "title": "Types"
-          },
-          "difficulty": {
-            "$ref": "#/components/schemas/Difficulty",
-            "default": "中"
-          },
-          "scope": {
-            "type": "string",
-            "maxLength": 512,
-            "title": "Scope",
-            "default": ""
-          },
-          "source_mode": {
-            "type": "string",
-            "enum": [
-              "original",
-              "variant_data",
-              "variant_context",
-              "new"
-            ],
-            "title": "Source Mode"
-          },
-          "allow_knowledge_only": {
-            "type": "boolean",
-            "title": "Allow Knowledge Only",
-            "description": "缺少母题时明确选择仅按知识点创新，可从变式切换为全新命题",
-            "default": false
-          },
-          "original_shortage_choice": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "original_only",
-                  "fill_with_variants"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Original Shortage Choice"
-          },
-          "original_shortage_request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Original Shortage Request Id"
-          },
-          "existing_stems": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Stems",
-            "default": []
-          },
-          "existing_questions": {
-            "items": {
-              "$ref": "#/components/schemas/ExistingQuestion"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Questions"
-          },
-          "doc_name": {
-            "type": "string",
-            "maxLength": 255,
-            "title": "Doc Name",
-            "default": ""
-          },
-          "kb_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Kb Id"
-          },
-          "doc_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Doc Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "types",
-          "source_mode"
-        ],
-        "title": "GenerateStartBody"
-      },
-      "GenerateSyncResult": {
-        "properties": {
-          "questions": {
-            "items": {
-              "$ref": "#/components/schemas/Question"
-            },
-            "type": "array",
-            "title": "Questions"
-          },
-          "review": {
-            "$ref": "#/components/schemas/GenerationReviewStats"
-          }
-        },
-        "type": "object",
-        "required": [
-          "questions",
-          "review"
-        ],
-        "title": "GenerateSyncResult",
-        "description": "Opt-in audited result for the legacy synchronous endpoint."
-      },
-      "GenerateTaskResponse": {
-        "properties": {
-          "task_id": {
-            "type": "string",
-            "title": "Task Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "task_id"
-        ],
-        "title": "GenerateTaskResponse",
-        "description": "可恢复的参数化任务标识。"
-      },
-      "GenerationConfirmationError": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          },
-          "kind": {
-            "type": "string",
-            "title": "Kind"
-          },
-          "available": {
-            "type": "integer",
-            "title": "Available"
-          },
-          "requested": {
-            "type": "integer",
-            "title": "Requested"
-          },
-          "original_shortage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/OriginalShortage"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "original_shortage_request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Original Shortage Request Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message",
-          "kind",
-          "available",
-          "requested"
-        ],
-        "title": "GenerationConfirmationError",
-        "description": "原题数量不足时的结构化确认信息。"
-      },
-      "GenerationError": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "title": "GenerationError",
-        "description": "脱敏任务错误及原题不足提示。"
-      },
-      "GenerationParentError": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          },
-          "kind": {
-            "type": "string",
-            "const": "parent_required",
-            "title": "Kind"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message",
-          "kind"
-        ],
-        "title": "GenerationParentError",
-        "description": "Generation needs a parent or explicit permission to use knowledge points."
-      },
-      "GenerationReviewGroup": {
-        "properties": {
-          "type": {
-            "$ref": "#/components/schemas/QuestionType"
-          },
-          "difficulty": {
-            "$ref": "#/components/schemas/Difficulty"
-          },
-          "requested": {
-            "type": "integer",
-            "title": "Requested"
-          },
-          "delivered": {
-            "type": "integer",
-            "title": "Delivered"
-          },
-          "missing": {
-            "type": "integer",
-            "title": "Missing"
-          },
-          "rejections": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "type": "object",
-            "title": "Rejections"
-          },
-          "generation_events": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "type": "object",
-            "title": "Generation Events"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "difficulty",
-          "requested",
-          "delivered",
-          "missing",
-          "rejections",
-          "generation_events"
-        ],
-        "title": "GenerationReviewGroup",
-        "description": "Delivery and rejection counts for one requested type and tier."
-      },
-      "GenerationReviewStats": {
-        "properties": {
-          "duplicates": {
-            "type": "integer",
-            "title": "Duplicates"
-          },
-          "repaired": {
-            "type": "integer",
-            "title": "Repaired"
-          },
-          "regenerated": {
-            "type": "integer",
-            "title": "Regenerated"
-          },
-          "solved": {
-            "type": "integer",
-            "title": "Solved"
-          },
-          "groups": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/GenerationReviewGroup"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Groups"
-          }
-        },
-        "type": "object",
-        "required": [
-          "duplicates",
-          "repaired",
-          "regenerated",
-          "solved"
-        ],
-        "title": "GenerationReviewStats",
-        "description": "生成审核的计数摘要。"
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -11519,6 +10695,35 @@
         ],
         "title": "HybridSearchResponse",
         "description": "融合检索响应，保留各阶段的候选。"
+      },
+      "LatestGenerationBatch": {
+        "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSavedQuestion"
+            },
+            "type": "array",
+            "title": "Questions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "questions"
+        ],
+        "title": "LatestGenerationBatch",
+        "description": "The latest visible batch and its saved questions, or an empty result."
       },
       "LlmSettingsBody": {
         "properties": {
@@ -11658,6 +10863,44 @@
         ],
         "title": "MemberRoleBody"
       },
+      "MineruLimits": {
+        "properties": {
+          "max_file_mb": {
+            "type": "integer",
+            "title": "Max File Mb"
+          },
+          "max_pages": {
+            "type": "integer",
+            "title": "Max Pages"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_file_mb",
+          "max_pages"
+        ],
+        "title": "MineruLimits",
+        "description": "个人配置页展示的单次 MinerU 探测和上传限制。"
+      },
+      "MineruTestResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/MineruLimits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "limits"
+        ],
+        "title": "MineruTestResult",
+        "description": "连接和鉴权成功后返回 MinerU 限制。"
+      },
       "ModelSettingsBody": {
         "properties": {
           "deepseek_api_key": {
@@ -11699,6 +10942,110 @@
         },
         "type": "object",
         "title": "ModelSettingsBody"
+      },
+      "ModelSettingsResult": {
+        "properties": {
+          "deepseek_model": {
+            "type": "string",
+            "title": "Deepseek Model"
+          },
+          "deepseek_model_id": {
+            "type": "string",
+            "title": "Deepseek Model Id"
+          },
+          "deepseek_key_configured": {
+            "type": "boolean",
+            "title": "Deepseek Key Configured"
+          },
+          "deepseek_key_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deepseek Key Masked"
+          },
+          "deepseek_base_url": {
+            "type": "string",
+            "title": "Deepseek Base Url"
+          },
+          "mineru_token_configured": {
+            "type": "boolean",
+            "title": "Mineru Token Configured"
+          },
+          "mineru_token_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mineru Token Masked"
+          },
+          "mineru_using_default": {
+            "type": "boolean",
+            "title": "Mineru Using Default"
+          },
+          "mineru_limits": {
+            "$ref": "#/components/schemas/MineruLimits"
+          },
+          "embedding_configurable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Embedding Configurable"
+          },
+          "rerank_configurable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Rerank Configurable"
+          },
+          "embedding_model": {
+            "type": "string",
+            "title": "Embedding Model"
+          },
+          "rerank_model": {
+            "type": "string",
+            "title": "Rerank Model"
+          }
+        },
+        "type": "object",
+        "required": [
+          "deepseek_model",
+          "deepseek_model_id",
+          "deepseek_key_configured",
+          "deepseek_key_masked",
+          "deepseek_base_url",
+          "mineru_token_configured",
+          "mineru_token_masked",
+          "mineru_using_default",
+          "mineru_limits",
+          "embedding_configurable",
+          "rerank_configurable",
+          "embedding_model",
+          "rerank_model"
+        ],
+        "title": "ModelSettingsResult",
+        "description": "有效模型与脱敏个人配置。"
+      },
+      "ModelSettingsSaved": {
+        "properties": {
+          "saved": {
+            "type": "boolean",
+            "const": true,
+            "title": "Saved"
+          }
+        },
+        "type": "object",
+        "required": [
+          "saved"
+        ],
+        "title": "ModelSettingsSaved",
+        "description": "个人模型配置保存结果。"
       },
       "ModelTestBody": {
         "properties": {
@@ -14143,37 +13490,6 @@
         ],
         "title": "TransferBody"
       },
-      "TypeCountBody": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "pattern": "^(single|multiple|judge|blank|compute|essay)$",
-            "title": "Type"
-          },
-          "count": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Count"
-          },
-          "difficulty": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Difficulty"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "count"
-        ],
-        "title": "TypeCountBody"
-      },
       "UserNoBody": {
         "properties": {
           "user_no": {
@@ -14455,6 +13771,59 @@
         ],
         "title": "VectorStoreStatus"
       },
+      "ChatOriginalShortageConfirmation": {
+        "description": "绑定到待确认助手消息的原题缺额选择。",
+        "properties": {
+          "message_id": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Message Id",
+            "type": "string"
+          },
+          "choice": {
+            "enum": [
+              "original_only",
+              "fill_with_variants"
+            ],
+            "title": "Choice",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "choice"
+        ],
+        "title": "ChatOriginalShortageConfirmation",
+        "type": "object"
+      },
+      "ExistingQuestion": {
+        "description": "Question fields needed to compare an existing preview or saved question.",
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "stem": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Stem",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/OptionItem"
+            },
+            "maxItems": 8,
+            "title": "Options",
+            "type": "array"
+          }
+        },
+        "required": [
+          "type",
+          "stem"
+        ],
+        "title": "ExistingQuestion",
+        "type": "object"
+      },
       "ChatMessageBody": {
         "description": "旧版 JSON 发送入口所接受的对话消息。",
         "properties": {
@@ -14510,6 +13879,17 @@
             "default": null,
             "title": "Source Clarification Id"
           },
+          "original_shortage_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOriginalShortageConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "mode_suggestion_id": {
             "anyOf": [
               {
@@ -14543,7 +13923,7 @@
           },
           "message": {
             "default": "",
-            "description": "消息文本；发送附件、重试或回答取材追问时可为空",
+            "description": "消息文本；发送附件、重试或提交结构化确认时可为空",
             "maxLength": 2048,
             "title": "Message",
             "type": "string"
@@ -14643,6 +14023,17 @@
             "default": null,
             "title": "Source Clarification Id"
           },
+          "original_shortage_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOriginalShortageConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "mode_suggestion_id": {
             "anyOf": [
               {
@@ -14676,7 +14067,7 @@
           },
           "message": {
             "default": "",
-            "description": "消息文本；发送附件、重试或回答取材追问时可为空",
+            "description": "消息文本；发送附件、重试或提交结构化确认时可为空",
             "maxLength": 2048,
             "title": "Message",
             "type": "string"

@@ -132,7 +132,7 @@ uv run --frozen --no-dev uvicorn app.main:app --host 127.0.0.1 `
 ```
 
 后端命令工作目录必须为 backend/。当前链路使用单实例、单 worker，
-由服务管理器负责常驻与重启。检查 GET /api/health。
+由服务管理器负责常驻与重启。检查 GET /api/health/ready。
 backend/scripts/ 仅包含明确允许的 create_admin.py，不包含其他开发或初始化脚本；
 不要执行 README 中未打包的 scripts 命令。已有部署保留账号。
 
@@ -144,7 +144,7 @@ http://127.0.0.1:8000，保留原始路径、查询串和鉴权头，支持 WebS
 API 和媒体路径应先匹配代理，不能落入 SPA 回退。使用 HTTPS，
 按上传大小调整代理请求体限额与超时，不通过静态站点暴露 backend/ 或持久数据目录。
 前端为 CI 已构建成品，Vite 配置在构建时注入，部署时设置 VITE_* 不会修改这些文件。
-上线验证首页及深层路由、/api/health、登录、/media 资源和相关长请求。
+上线验证首页及深层路由、/api/health/ready、登录、/media 资源和相关长请求。
 """
 
 

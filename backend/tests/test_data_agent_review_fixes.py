@@ -10,16 +10,15 @@ from app.services.rag import data_agent
 from test_attempts import _setup
 
 
-def _preview(db, owner, monkeypatch, mode=None):
+def _preview(db, owner, mode=None):
     dsl = {"entity": "papers", "action": "delete"}
     if mode is not None:
         dsl["mode"] = mode
-    monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    return published_preview(db, owner, "删除我的试卷", None)
+    return published_preview(db, owner, dsl)
 
 
 def test_default_chat_delete_only_hides_published_record(
-    client, teacher, student, db, monkeypatch,
+    client, teacher, student, db,
 ):
     space, paper = _setup(client, teacher, student, db, [("single", "A", 5)])
     started = client.post(f"/api/papers/{paper['id']}/attempts", headers=student,
@@ -30,7 +29,7 @@ def test_default_chat_delete_only_hides_published_record(
                        json={"answers": [{"paper_question_id": question_id,
                                           "choices": ["A"]}]}).status_code == 200
     owner = db.get(User, paper["owner_id"])
-    preview = _preview(db, owner, monkeypatch)
+    preview = _preview(db, owner)
     assert "组卷记录" in preview["reply"]
     assert "已发布" in preview["reply"]
     data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
@@ -50,7 +49,7 @@ def test_default_chat_delete_only_hides_published_record(
     ("grading", "GRADING_BUSY"),
 ])
 def test_explicit_whole_delete_obeys_existing_gates(
-    client, teacher, student, db, monkeypatch, state, expected,
+    client, teacher, student, db, state, expected,
 ):
     space, paper = _setup(client, teacher, student, db, [("single", "A", 5)])
     row = db.get(Paper, paper["id"])
@@ -62,7 +61,7 @@ def test_explicit_whole_delete_obeys_existing_gates(
                             student_id=db.query(User).filter_by(account="student").one().id,
                             status="grading", total_score=5))
     db.commit()
-    preview = _preview(db, owner, monkeypatch, "paper")
+    preview = _preview(db, owner, "paper")
     assert "整卷删除" in preview["reply"]
     assert "所有" in preview["reply"] and "历史" in preview["reply"]
     with pytest.raises(AppError) as error:
@@ -73,7 +72,7 @@ def test_explicit_whole_delete_obeys_existing_gates(
 
 
 def test_whole_chat_delete_retains_questions_and_attempts(
-    client, teacher, student, db, monkeypatch,
+    client, teacher, student, db,
 ):
     space, paper = _setup(client, teacher, student, db, [("single", "A", 5)])
     started = client.post(f"/api/papers/{paper['id']}/attempts", headers=student,
@@ -83,7 +82,7 @@ def test_whole_chat_delete_retains_questions_and_attempts(
     db.query(PaperPublication).filter_by(paper_id=row.id).one().stopped = True
     db.commit()
     owner = db.get(User, row.owner_id)
-    preview = _preview(db, owner, monkeypatch, "paper")
+    preview = _preview(db, owner, "paper")
     data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     db.expire_all()
     assert db.get(Paper, paper["id"]).deleted
@@ -94,14 +93,14 @@ def test_whole_chat_delete_retains_questions_and_attempts(
 
 @pytest.mark.parametrize("mode", [None, "paper"])
 def test_multi_paper_confirmation_rolls_back_earlier_deletes(
-    client, db, monkeypatch, mode,
+    client, db, mode,
 ):
     owner = db.query(User).filter_by(account="teacher").one()
     first = Paper(id="paper_review_a", name="先删除", owner_id=owner.id, closed=True)
     second = Paper(id="paper_review_z", name="未关闭", owner_id=owner.id)
     db.add_all([first, second])
     db.commit()
-    preview = _preview(db, owner, monkeypatch, mode)
+    preview = _preview(db, owner, mode)
     with pytest.raises(AppError) as error:
         data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)
     assert error.value.code == "PAPER_NOT_CLOSED"
@@ -112,7 +111,7 @@ def test_multi_paper_confirmation_rolls_back_earlier_deletes(
         assert not reader.get(Paper, second.id).deleted
 
 
-def test_batch_delete_uses_only_preview_ids_and_preserves_rows(client, db, monkeypatch):
+def test_batch_delete_uses_only_preview_ids_and_preserves_rows(client, db):
     owner = db.query(User).filter_by(account="teacher").one()
     rows = [Paper(id=new_id("paper"), name=f"批量试卷 {i}", owner_id=owner.id, closed=True)
             for i in range(3)]
@@ -120,8 +119,7 @@ def test_batch_delete_uses_only_preview_ids_and_preserves_rows(client, db, monke
     db.commit()
     dsl = {"entity": "papers", "action": "delete", "mode": "paper",
            "order_by": "name", "limit": 2}
-    monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    preview = published_preview(db, owner, "整卷删除前两份试卷", None)
+    preview = published_preview(db, owner, dsl)
     late = Paper(id=new_id("paper"), name="后加入", owner_id=owner.id, closed=True)
     db.add(late)
     db.commit()
@@ -141,7 +139,7 @@ def test_batch_commit_failure_rolls_back_all_selected_papers(client, db, monkeyp
             for i in range(2)]
     db.add_all(rows)
     db.commit()
-    preview = _preview(db, owner, monkeypatch, "paper")
+    preview = _preview(db, owner, "paper")
     original_commit = db.commit
 
     def fail_commit():
@@ -155,12 +153,12 @@ def test_batch_commit_failure_rolls_back_all_selected_papers(client, db, monkeyp
         assert all(not reader.get(Paper, row.id).deleted for row in rows)
 
 
-def test_default_draft_delete_requires_close(client, db, monkeypatch):
+def test_default_draft_delete_requires_close(client, db):
     owner = db.query(User).filter_by(account="teacher").one()
     row = Paper(id=new_id("paper"), name="草稿", owner_id=owner.id)
     db.add(row)
     db.commit()
-    preview = _preview(db, owner, monkeypatch)
+    preview = _preview(db, owner)
     assert "草稿" in preview["reply"] and "关闭" in preview["reply"]
     with pytest.raises(AppError) as error:
         data_agent.execute_confirmed(db, owner, preview["confirm"]["id"], True, session_id=SESSION_ID)

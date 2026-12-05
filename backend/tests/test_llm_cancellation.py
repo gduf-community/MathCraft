@@ -2,16 +2,17 @@
 
 import json
 from collections.abc import Iterator
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Event
 
 import httpx
 import pytest
 from openai import OpenAI
 
-from app.schemas.api import GenerateStartBody, TypeCountBody
-from app.services import generation
 from app.services.generation_cancellation import GenerationCanceled
-from app.services.rag import hyde, llm, question_gen
+from app.services.rag import hyde, llm, question_gen, sdk_runtime
+from app.services.rag.sdk_runtime import open_model
+from app.services.run_events import AgentMetadataClient
 
 REAL_JSON = llm.chat_json
 REAL_TEXT = llm.chat_text
@@ -94,7 +95,7 @@ def test_json_cancellation_stops_budget_retry(sdk):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_planning_preserves_json_retry_and_propagates_cancellation(sdk, cancel):
+def test_planning_preserves_json_retry_and_propagates_cancellation(monkeypatch, cancel):
     canceled = Event()
     calls = []
 
@@ -106,18 +107,27 @@ def test_planning_preserves_json_retry_and_propagates_cancellation(sdk, cancel):
             return _response('{"points":')
         return _response('{"points": ["first", "second"]}')
 
-    sdk(respond)
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(sdk_runtime, "open_model", open_model)
+    monkeypatch.setattr(llm, "_thinking_off_cache", {})
+    monkeypatch.setattr(sdk_runtime, "AgentMetadataClient", lambda model: AgentMetadataClient(
+        model, transport=transport,
+    ))
+    key = llm.ResolvedApiKey(llm.LlmRuntime(
+        FAKE_KEY, "https://model.example.test/v1", "fixture-model", "personal",
+    ))
     if cancel:
         with pytest.raises(GenerationCanceled):
             question_gen._plan_points(
-                "", "填空题", "中", 2, [], FAKE_KEY, cancel_check=_check(canceled),
+                "", "填空题", "中", 2, [], key, cancel_check=_check(canceled),
             )
         assert len(calls) == 1
     else:
         assert question_gen._plan_points(
-            "", "填空题", "中", 2, [], FAKE_KEY, cancel_check=_check(canceled),
+            "", "填空题", "中", 2, [], key, cancel_check=_check(canceled),
         ) == ["first", "second"]
         assert [call["max_tokens"] for call in calls] == [800, 1280]
+    assert all(call["response_format"] == {"type": "json_object"} for call in calls)
 
 
 @pytest.mark.parametrize("mode", ["json", "text", "stream"])
@@ -144,47 +154,29 @@ def test_thinking_fallback_checks_cancellation_before_second_request(sdk, mode):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("entry", ["direct", "generation"])
 @pytest.mark.parametrize("cancel", [False, True])
-def test_hyde_thinking_fallback_stops_on_cancellation(sdk, isolated_redis, entry, cancel):
+def test_hyde_uses_sdk_runtime_and_propagates_cancellation(monkeypatch, cancel):
     canceled = Event()
     calls = []
 
-    def respond(request):
-        calls.append(json.loads(request.content))
-        if len(calls) == 1:
-            if cancel:
-                canceled.set()
-            return httpx.Response(400, json={"error": {"message": "unsupported thinking field"}})
-        return _response("  fake HyDE passage  ")
+    def run_agent(*args, **kwargs):
+        calls.append((args, kwargs))
+        if cancel:
+            canceled.set()
+        kwargs["cancel_check"]()
+        return "  fake HyDE passage  "
 
-    sdk(respond)
-    body = GenerateStartBody(
-        bank_id="fake-bank", document_id="fake-document", scope="导数",
-        types=[TypeCountBody(type="blank", count=1)],
-    )
+    monkeypatch.setattr(sdk_runtime, "run_agent", run_agent)
 
     def invoke():
-        if entry == "direct":
-            return hyde.generate_hyde(body.scope, FAKE_KEY, cancel_check=_check(canceled))
-        return generation.get_hyde(
-            generation.build_params(body), body, FAKE_KEY, cancel_check=_check(canceled),
-        )
+        return hyde.generate_hyde("导数", FAKE_KEY, cancel_check=_check(canceled))
 
     if cancel:
         with pytest.raises(GenerationCanceled):
             invoke()
-        assert len(calls) == 1
-        assert isolated_redis.dbsize() == 0
     else:
         assert invoke() == "fake HyDE passage"
-        assert len(calls) == 2
-        assert calls[0]["thinking"] == {"type": "disabled"}
-        assert "thinking" not in calls[1]
-        assert calls[1]["chat_template_kwargs"] == {"thinking": False}
-        if entry == "generation":
-            assert invoke() == "fake HyDE passage"
-            assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_stream_drains_and_closes_before_cancellation_propagates(sdk):
@@ -213,30 +205,49 @@ def test_stream_drains_and_closes_before_cancellation_propagates(sdk):
     assert drained.is_set() and closed.is_set()
 
 
+def test_stream_keeps_model_slot_until_consumer_closes(sdk, monkeypatch):
+    """流式消费者尚未关闭时，后续模型请求继续等待同一个进程槽位。"""
+    monkeypatch.setattr(llm, "_model_call_slots", BoundedSemaphore(1))
+    requests = []
+    closed = Event()
+    second_started = Event()
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            chunk = {"choices": [{"index": 0, "delta": {"content": "first"}}]}
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        def close(self) -> None:
+            closed.set()
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Stream(),
+            )
+        second_started.set()
+        return _response("second")
+
+    sdk(respond)
+    stream = llm.chat_stream(MESSAGES, api_key=FAKE_KEY)
+    assert next(stream) == "first"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(llm.chat_text, MESSAGES, FAKE_KEY)
+        assert not second_started.wait(0.2)
+        stream.close()
+        assert closed.wait(5)
+        assert second.result(timeout=5) == "second"
+
+    assert len(requests) == 2
+
+
 def test_hyde_does_not_swallow_cancellation_without_callback(monkeypatch):
-    def chat(*args, **kwargs):
+    def run_agent(*args, **kwargs):
         raise GenerationCanceled("fake cancellation")
 
-    monkeypatch.setattr(llm, "chat_text", chat)
+    monkeypatch.setattr(sdk_runtime, "run_agent", run_agent)
     with pytest.raises(GenerationCanceled):
         hyde.generate_hyde("导数", FAKE_KEY)
-
-
-def test_hyde_without_cancellation_preserves_legacy_model_mock(monkeypatch):
-    def chat(messages, api_key, temperature, max_tokens, thinking_off):
-        return "  fake HyDE passage  "
-
-    monkeypatch.setattr(llm, "chat_text", chat)
-    assert generation.get_cached_hyde(
-        "fake-bank", "fake-document", "导数", "中", FAKE_KEY,
-    ) == "fake HyDE passage"
-
-
-def test_hyde_model_failure_still_degrades_to_original_query(monkeypatch):
-    def chat(*args, **kwargs):
-        raise llm.LLMError("fake model failure")
-
-    monkeypatch.setattr(llm, "chat_text", chat)
-    assert generation.get_cached_hyde(
-        "fake-bank", "fake-document", "导数", "中", FAKE_KEY, cancel_check=lambda: None,
-    ) is None

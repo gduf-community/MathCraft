@@ -74,7 +74,7 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 | 简化知识点 LLM | 在请求受理时解析本次操作者的个人 DeepSeek Key，无个人值取服务端 settings.deepseek_api_key；显式传入 run_ingestion 及 knowledge_simplify 各阶段 |
 | 简化模型和地址 | settings.deepseek_model/deepseek_base_url，默认 deepseek-flash；不是逐用户模型选择 |
 | 简化后嵌入与检索重排 | 管理员维护的平台活动配置优先于部署默认模型、地址与凭据；沿用活动／待应用配置及索引重建切换规则 |
-| 后续参数出题/HyDE | 使用出题者个人 DeepSeek Key 优先、服务端 Key 兜底；本轮将扫描简化对齐到本次操作者个人 Key 优先的规则 |
+| 后续对话出题 | 按发起对话的账号解析模型配置。凭据优先级见[模型配置来源](模型配置来源与普通知识库流程.md) |
 
 修复前，简化调用未传操作者 Key，只使用服务端 DeepSeek Key；该缺陷已修复。最新要求已替代先前访谈 Q2 的“取消服务端兜底”决策：个人 DeepSeek／MinerU 配置优先、部署默认兜底，管理员嵌入／重排活动配置优先、部署默认兜底。个人连接测试成功仍不能代替扫描入库的完整行为验收。
 

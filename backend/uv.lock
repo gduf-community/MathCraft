@@ -3857,7 +3857,7 @@ requires-dist = [
     { name = "latex2mathml", specifier = ">=3.81.1" },
     { name = "mathml2omml", specifier = ">=0.0.2" },
     { name = "openai", specifier = ">=1.55.0,<3" },
-    { name = "openai-agents", specifier = ">=0.10,<0.27" },
+    { name = "openai-agents", specifier = ">=0.20,<0.21" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },

@@ -6,7 +6,7 @@ def _me(client, headers):
     return client.get("/api/auth/me", headers=headers).json()["user"]
 
 
-def test_full_teacher_student_flow(client, teacher, student):
+def test_full_teacher_student_flow(client, teacher, student, sdk_model):
     # 1. 教师建库、上传文档、配置 DeepSeek 密钥
     bank = create_bank(client, teacher, "全流程题库")
     doc = upload_markdown(client, teacher, bank["id"])
@@ -16,28 +16,27 @@ def test_full_teacher_student_flow(client, teacher, student):
         headers=teacher,
     )
 
-    # 2. 生成题目
-    gen = client.post(
-        "/api/generate/start",
-        json={
-            "bank_id": bank["id"],
-            "document_id": doc["document_id"],
-            "types": [{"type": "single", "count": 2}],
-            "difficulty": "中",
-            "scope": "导数",
-            "source_mode": "new",
-            "allow_knowledge_only": True,
-            "existing_stems": [],
-        },
-        headers=teacher,
-    )
-    assert gen.status_code == 202, gen.text
-    task_id = gen.json()["task_id"]
-    progress = client.get(f"/api/generate/progress/{task_id}", headers=teacher).json()
-    assert progress["done"] is True
-    assert len(progress["questions"]) == 2
-    question_ids = [q["id"] for q in progress["questions"]]
-    generated_answers = {q["id"]: q["answer"] for q in progress["questions"]}
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "single", "count": 2}],
+        "scope": "导数", "difficulty": "中", "source_mode": "variant_data",
+    }})
+    session = client.post("/api/chat/sessions", headers=teacher, json={
+        "bank_id": bank["id"], "document_id": doc["document_id"],
+    })
+    assert session.status_code == 201, session.text
+    session_id = session.json()["session_id"]
+    url = f"/api/chat/sessions/{session_id}/messages"
+    clarification = client.post(url, headers=teacher, json={
+        "message": "改数据出两道中等难度的导数单选题", "mode": "generate",
+    })
+    assert clarification.status_code == 200, clarification.text
+    assert clarification.json()["slot_state"]["parent_confirmation_pending"]
+    response = client.post(url, headers=teacher, json={"message": "同意只按知识点创新。"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["done"] and len(result["questions"]) == 2, result
+    question_ids = [q["id"] for q in result["questions"]]
+    generated_answers = {q["id"]: q["answer"] for q in result["questions"]}
 
     # 3. 建空间，学生加入
     space_resp = client.post("/api/spaces", json={"name": "全流程班级", "capacity": 50}, headers=teacher)

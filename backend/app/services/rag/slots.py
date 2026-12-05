@@ -3,18 +3,76 @@
 抽取交给模型（JSON 输出），只做结构化信息提取；缺槽时先让模型生成自然追问，
 失败再回退固定模板。缺槽一律追问，不用默认值补齐。
 """
+from collections.abc import Callable
 import logging
 import math
 import re
+
+from agents.items import TResponseInputItem
 
 from app.schemas.question import (
     LEGACY_HIGH_DIFFICULTY, Difficulty, GenerateParams, QuestionType, TypeCount,
     normalize_difficulty,
 )
-from app.services.rag.llm import chat_json, chat_text
+from app.services.generation_cancellation import (
+    GenerationCanceled, cancellation_kwargs, check_cancellation,
+)
+from app.services.rag import sdk_runtime
 from app.services.rag.prompts import FOLLOWUP_SYSTEM, SLOT_EXTRACT_SYSTEM
 
 logger = logging.getLogger("app.rag.slots")
+
+
+def _message_input(messages: list[dict[str, object]]) -> tuple[str, TResponseInputItem]:
+    """将槽位模块的旧消息形状转换为 SDK runtime 输入。"""
+    instructions = str(messages[0].get("content", "")) if messages else ""
+    content = messages[-1].get("content", "") if messages else ""
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        images: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                text_parts.append(str(part.get("text", "")))
+            elif part.get("type") == "image_url":
+                image = part.get("image_url")
+                if isinstance(image, dict) and isinstance(image.get("url"), str):
+                    images.append(image["url"])
+        text = "\n".join(text_parts)
+    else:
+        text, images = str(content), []
+    return instructions, sdk_runtime.user_input(text, images)
+
+
+def chat_json(
+    messages: list[dict[str, object]], api_key: str | None = None, retries: int = 1,
+    max_tokens: int | None = None, thinking_off: bool = False,
+    cancel_check: Callable[[], None] | None = None, **_options: object,
+) -> dict:
+    """保留槽位测试接缝，实际模型调用统一经过 Agents SDK。"""
+    instructions, input_item = _message_input(messages)
+    result = sdk_runtime.run_json_agent(
+        "slot_extraction", instructions, [input_item], api_key,
+        max_output_tokens=max_tokens, thinking=False if thinking_off else None,
+        cancel_check=cancel_check, retries=retries, budget_escalations=2,
+    )
+    return result
+
+
+def chat_text(
+    messages: list[dict[str, object]], api_key: str | None = None, temperature: float = 0.7,
+    max_tokens: int | None = None, thinking_off: bool = False, cancel_check: Callable[[], None] | None = None,
+    **_options: object,
+) -> str:
+    """保留追问测试接缝，实际模型调用统一经过 Agents SDK。"""
+    instructions, input_item = _message_input(messages)
+    result = sdk_runtime.run_agent(
+        "slot_followup", instructions, [input_item], api_key, [],
+        max_output_tokens=max_tokens, temperature=temperature, cancel_check=cancel_check,
+    )
+    return result if isinstance(result, str) else ""
+
 
 # 题型条件补齐后由聊天入口确认命题来源。
 SLOT_ORDER = ["types", "count", "difficulty", "scope"]
@@ -352,10 +410,11 @@ def _describe_state(state: dict) -> str:
 
 def build_natural_followup(
     message: str, state: dict, missing: list[str], api_key: str | None = None,
+    *, cancel_check: Callable[[], None] | None = None,
 ) -> str | None:
-    """让模型结合上下文生成自然追问；未配 key、失败或输出为空时返回 None，
-    由调用方回退固定模板。"""
+    """生成自然追问，未配置模型或生成失败时交由调用方回退，取消时传播异常。"""
     if not api_key:
+        check_cancellation(cancel_check)
         return None
     need = "；".join(
         _count_line(state) if key == "count" else FOLLOWUP_LINES[key]
@@ -372,8 +431,12 @@ def build_natural_followup(
                 {"role": "user", "content": prompt},
             ],
             api_key=api_key, temperature=0.4, max_tokens=200, thinking_off=True,
+            **cancellation_kwargs(cancel_check),
         )
+    except GenerationCanceled:
+        raise
     except Exception as exc:  # 追问是辅助路径，失败回退模板并记日志
+        check_cancellation(cancel_check)
         logger.warning("自然追问生成失败，回退模板：%s", exc)
         return None
     return (text or "").replace(LEGACY_HIGH_DIFFICULTY, Difficulty.high.value).strip() or None

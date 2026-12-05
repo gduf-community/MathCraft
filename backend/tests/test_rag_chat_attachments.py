@@ -84,7 +84,7 @@ def test_current_previews_and_scoped_on_demand_page_read(client, db, monkeypatch
             {"attachment_id": historic_id, "start_page": 2, "end_page": 2},
         ]}
 
-    monkeypatch.setattr(llm, "chat_json", select_page)
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", select_page)
     build = chat_attachment_context.build_attachment_context
     context = build("active", teacher_id, "current", "请参考之前上传的 PDF 第 2 页")
     assert [item["id"] for item in calls[0]["history"]] == [historic_id]
@@ -140,7 +140,7 @@ def test_explicit_historical_reference_beyond_recent_catalog(client, db, monkeyp
             return {"read_chat_attachment": [{"attachment_id": target_id, "start_page": 2}]}
         return {"read_chat_attachment": []}
 
-    monkeypatch.setattr(llm, "chat_json", select_archive)
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", select_archive)
     build = chat_attachment_context.build_attachment_context
     assert build("history", teacher_id, "message-27", "请解释导数") == ""
     assert target_id not in {item["id"] for item in catalogs[-1]}
@@ -186,7 +186,7 @@ def test_attachment_exclusions_survive_selector_outage(client, db, monkeypatch, 
         } - excluded
         raise llm.LLMError("test selector outage")
 
-    monkeypatch.setattr(llm, "chat_json", unavailable)
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", unavailable)
     context = chat_attachment_context.build_attachment_context(
         session_id, teacher_id, None, message,
     )
@@ -204,7 +204,9 @@ def test_qa_sends_documents_with_images_and_reports_answer_model_failure(monkeyp
         progress_cb=lambda *args: None, cancel_check=lambda: False,
         attachment_context="附件中的公式 grounding marker",
     )
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        qa.material_retrieval.MaterialHits(None, []), None,
+    ))
 
     def answer(messages, **kwargs):
         content = messages[-1]["content"]
@@ -357,7 +359,7 @@ def test_attachment_scope_survives_clarification_with_validated_references(
         return []
 
     monkeypatch.setattr(slots, "chat_json", slot_model)
-    monkeypatch.setattr(llm, "chat_json", lambda *args, **kwargs: {"read_chat_attachment": []})
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {"read_chat_attachment": []})
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
     resolve = chat_attachment_context.resolve_attachment_context
     first_context = resolve("clarify", teacher_id, "request", first_message)
@@ -453,7 +455,7 @@ def test_attachment_scope_reaches_shortage_refill(
     monkeypatch.setattr(slots, "chat_json", slot_model)
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", refill)
-    monkeypatch.setattr(llm, "chat_json", lambda *args, **kwargs: {"read_chat_attachment": []})
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {"read_chat_attachment": []})
 
     first = client.post(
         endpoint, headers=teacher,
@@ -480,7 +482,7 @@ def test_attachment_scope_reaches_shortage_refill(
         return {"read_chat_attachment": [{"attachment_id": id_} for id_ in (note_id, other_id)]}
 
     if selector:
-        monkeypatch.setattr(llm, "chat_json", select_attachments)
+        monkeypatch.setattr(chat_attachment_context, "_run_selector", select_attachments)
 
     followup_body = {
         "request_id": str(uuid4()), "mode": mode, "message": followup,

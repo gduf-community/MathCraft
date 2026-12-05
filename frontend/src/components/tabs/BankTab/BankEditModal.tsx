@@ -1,5 +1,6 @@
 /** 题库信息编辑弹窗：基本信息、创建者管理成员、文档预览与入库进度 */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { SetStateAction } from 'react'
 import {
   Download,
   Eye,
@@ -39,18 +40,30 @@ export default function BankEditModal({
   const [memberAccount, setMemberAccount] = useState('')
   const [memberRole, setMemberRole] = useState<'editor' | 'readonly'>('readonly')
   const [docs, setDocs] = useState(bank.docs)
-  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocs, onChanged)
+  const documentVersion = useRef(0)
+  const setDocsWithVersion = useCallback((next: SetStateAction<BankDoc[]>) => {
+    documentVersion.current += 1
+    setDocs(next)
+  }, [])
+  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, onChanged)
   const [members, setMembers] = useState(bank.members)
   const [preview, setPreview] = useState<BankDoc | null>(null)
   const [saving, setSaving] = useState(false)
   const session = useRef(getSessionGeneration())
+  const refreshDocs = useCallback(async () => {
+    const version = documentVersion.current
+    try {
+      const fresh = await bankApi.getBankDetail(bank.id)
+      assertCurrentSession(session.current)
+      if (version !== documentVersion.current) return
+      setDocsWithVersion(fresh.docs)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
+    }
+  }, [bank.id, setDocsWithVersion, showToast])
   const { start, busy: uploading } = useDocUpload(bank.id, () => {
     onChanged()
-    void bankApi.getBankDetail(bank.id).then((fresh) => {
-      assertCurrentSession(session.current)
-      setDocs(fresh.docs)
-    })
-      .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+    void refreshDocs()
   }, showToast)
 
   const iconBtn = 'flex h-7 w-7 items-center justify-center rounded-md transition-colors'
@@ -61,16 +74,10 @@ export default function BankEditModal({
     if (!processing) return
     const timer = window.setInterval(() => {
       if (session.current !== getSessionGeneration()) return
-      void bankApi
-        .getBankDetail(bank.id)
-        .then((fresh) => {
-          assertCurrentSession(session.current)
-          setDocs(fresh.docs)
-        })
-        .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+      void refreshDocs()
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [processing, bank.id, showToast])
+  }, [processing, refreshDocs])
 
   const close = () => {
     if (uploading || saveLock.current) {
@@ -101,7 +108,7 @@ export default function BankEditModal({
       const fresh = await bankApi.getBankDetail(bank.id)
       assertCurrentSession(session.current)
       setName(fresh.name)
-      setDocs(fresh.docs)
+      setDocsWithVersion(fresh.docs)
       setMembers(fresh.members)
       onChanged()
       showToast('题库信息已保存', 'success')
@@ -346,13 +353,15 @@ export default function BankEditModal({
                       try {
                         const queued = await bankApi.reprocessDoc(bank.id, d.id)
                         assertCurrentSession(session.current)
-                        setDocs(previous => previous.map(doc => doc.id === d.id
+                        setDocsWithVersion(previous => previous.map(doc => doc.id === d.id
                           ? { ...doc, ...queued, errorMessage: null, ocrStatus: null } : doc))
                         onChanged()
                         showToast(`「${d.name}」已重新排队解析`, 'success')
+                        const version = documentVersion.current
                         const fresh = await bankApi.getBankDetail(bank.id)
                         assertCurrentSession(session.current)
-                        setDocs(fresh.docs)
+                        if (version !== documentVersion.current) return
+                        setDocsWithVersion(fresh.docs)
                       } catch (err) {
                         showToast(err instanceof Error ? err.message : '重新解析失败', 'error')
                       }

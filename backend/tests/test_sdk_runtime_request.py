@@ -1,7 +1,8 @@
 """Verify Chat Completions policies against the actual SDK HTTP payload."""
 
 import json
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Event
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ _ANSWER = {"related": True, "answer": "The answer is 4.", "coverage": "Arithmeti
 def wire(monkeypatch):
     monkeypatch.setattr(sdk_runtime, "open_model", open_model)
     monkeypatch.setattr(llm, "_thinking_off_cache", {})
+    monkeypatch.setattr(llm, "_thinking_variant_cache", {})
 
     def install(handler):
         def intercept(request):
@@ -110,6 +112,69 @@ def test_uncapped_sdk_mode_only_applies_store_policy(wire, url):
     assert sdk_runtime.run_agent("fixture", "Reply", "Test", _user_key(url), []) == "OK"
 
 
+def test_sdk_model_calls_share_process_slot(wire, monkeypatch):
+    monkeypatch.setattr(llm, "_model_call_slots", BoundedSemaphore(1))
+    first_started, release_first, second_started = Event(), Event(), Event()
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        if len(calls) == 1:
+            first_started.set()
+            assert release_first.wait(5)
+        else:
+            second_started.set()
+        return _completion(body["model"], text="OK")
+
+    wire(handler)
+    args = ("fixture", "Reply", "Hello", _user_key(_OFFICIAL), [])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(sdk_runtime.run_agent, *args)
+        assert first_started.wait(5)
+        second = pool.submit(sdk_runtime.run_agent, *args)
+        assert not second_started.wait(0.2)
+        release_first.set()
+        assert first.result(timeout=5) == "OK"
+        assert second.result(timeout=5) == "OK"
+
+    assert len(calls) == 2
+
+
+def test_sdk_releases_model_slot_while_tool_waits_for_retrieval(wire, monkeypatch):
+    """A retrieval worker can request a rewrite while an SDK tool waits for it."""
+    monkeypatch.setattr(llm, "_model_call_slots", BoundedSemaphore(1))
+    tool_waiting, retrieval_done = Event(), Event()
+
+    @function_tool(failure_error_function=None)
+    def read_material() -> str:
+        """Read a fixture excerpt after retrieval completes."""
+        tool_waiting.set()
+        assert retrieval_done.wait(3), "model rewrite could not finish while the tool waited"
+        return "fixture excerpt"
+
+    def handler(request, body):
+        if body["messages"][-1]["content"] == "Rewrite query":
+            return _completion(body["model"], text='{"query":"algebra"}')
+        return _completion(body["model"], tool=("read_material", {}))
+
+    def rewrite_in_retrieval_worker():
+        result = sdk_runtime.run_json_agent("rewrite", "Rewrite", "Rewrite query", key)
+        retrieval_done.set()
+        return result
+
+    wire(handler)
+    key = _user_key(_OFFICIAL)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        turn = pool.submit(
+            sdk_runtime.run_agent, "answer", "Read material", "Explain algebra", key,
+            [read_material], terminal_tools=["read_material"],
+        )
+        assert tool_waiting.wait(3)
+        rewrite = pool.submit(rewrite_in_retrieval_worker)
+        assert rewrite.result(timeout=3) == {"query": "algebra"}
+        assert turn.result(timeout=3) == "fixture excerpt"
+
+
 def test_official_qa_sends_completion_token_budget(wire):
     def handler(request, body):
         assert body["store"] is False
@@ -185,4 +250,142 @@ def test_cancellation_stops_a_compatibility_probe(wire):
     with pytest.raises(GenerationCanceled):
         memory.answer_casually("qa", "Fixture", [], "Hello", _user_key(_COMPATIBLE),
                                cancel_check=check)
+    assert len(calls) == 1
+
+
+def test_missing_compatible_model_does_not_retry_thinking_options(wire):
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        return httpx.Response(404, json={
+            "error": {"code": "model_not_found", "message": "Unknown fixture model"},
+        })
+
+    wire(handler)
+    with pytest.raises(llm.LLMError):
+        sdk_runtime.run_agent("fixture", "Reply", "Hello", _user_key(_COMPATIBLE), [], max_output_tokens=600)
+    assert len(calls) == 1
+
+
+def test_compatible_model_retries_when_404_names_the_rejected_thinking_parameter(wire):
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        if "thinking" in body:
+            return httpx.Response(404, json={
+                "error": {"param": "thinking", "message": "Unsupported thinking option"},
+            })
+        assert body["chat_template_kwargs"] == {"thinking": False}
+        return _completion(body["model"], text="OK")
+
+    wire(handler)
+    assert sdk_runtime.run_agent(
+        "fixture", "Reply", "Hello", _user_key(_COMPATIBLE), [], max_output_tokens=600,
+    ) == "OK"
+    assert len(calls) == 2
+
+
+
+@pytest.mark.parametrize("thinking", [True, False, None])
+def test_json_agent_requests_object_mode_and_explicit_thinking(wire, thinking):
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        if body.get("chat_template_kwargs") == {"thinking": True}:
+            return httpx.Response(422, json={"error": {"message": "Unsupported option"}})
+        text = r'{"answer":"x \neq \frac{1}{2}"}'
+        if len([call for call in calls if "chat_template_kwargs" not in call]) > 1:
+            text = f"```json\n{text}\n```"
+        return _completion(body["model"], text=text)
+
+    wire(handler)
+    for _ in range(2):
+        assert sdk_runtime.run_json_agent(
+            "fixture", "Return JSON", "Solve", _user_key(_COMPATIBLE),
+            max_output_tokens=500, temperature=0.2, thinking=thinking,
+        ) == {"answer": r"x \neq \frac{1}{2}"}
+
+    assert len(calls) == (3 if thinking else 2)
+    for body in calls:
+        assert body["response_format"] == {"type": "json_object"}
+        assert body["temperature"] == 0.2
+        assert body["max_tokens"] == 500
+        assert "store" not in body and "max_completion_tokens" not in body
+    for body in calls[-2:]:
+        if thinking is None:
+            assert "thinking" not in body
+        else:
+            assert body["thinking"] == {"type": "enabled" if thinking else "disabled"}
+        assert "chat_template_kwargs" not in body
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal-tool", "json-agent"])
+def test_sdk_forces_the_first_tool_and_continues_only_for_json(wire, terminal):
+    calls = []
+    tool_calls = []
+
+    @function_tool(failure_error_function=None)
+    def verify(value: int) -> dict[str, int]:
+        """Verify the fixture value."""
+        tool_calls.append(value)
+        return {"answer": value}
+
+    def handler(request, body):
+        calls.append(body)
+        assert body["parallel_tool_calls"] is False
+        if len(calls) == 1:
+            assert body["tool_choice"] == {"type": "function", "function": {"name": "verify"}}
+            return _completion(body["model"], tool=("verify", {"value": 4}))
+        assert body.get("tool_choice") in (None, "auto")
+        assert body["response_format"] == {"type": "json_object"}
+        assert body["messages"][-1]["role"] == "tool"
+        return _completion(body["model"], text='{"answer":4}')
+
+    wire(handler)
+    args = ("fixture", "Verify and return JSON", "Solve", _user_key(_OFFICIAL))
+    if terminal:
+        result = sdk_runtime.run_agent(
+            *args, [verify], first_tool="verify", terminal_tools=["verify"],
+        )
+    else:
+        result = sdk_runtime.run_json_agent(*args, tools=[verify], first_tool="verify")
+    assert result == {"answer": 4}
+    assert tool_calls == [4]
+    assert len(calls) == (1 if terminal else 2)
+
+
+def test_json_agent_escalates_budget_before_adding_format_feedback(wire):
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        text = '{"answer":4}' if len(calls) == 3 else '{"answer":'
+        return _completion(body["model"], text=text)
+
+    wire(handler)
+    assert sdk_runtime.run_json_agent(
+        "fixture", "Return JSON", "Solve", _user_key(_OFFICIAL),
+        max_output_tokens=100, budget_escalations=1, retries=1,
+    ) == {"answer": 4}
+    assert [body["max_completion_tokens"] for body in calls] == [100, 160, 160]
+    assert [body["temperature"] for body in calls] == [0.7, 0.3, 0.3]
+    assert calls[0]["messages"] == calls[1]["messages"] == calls[2]["messages"][:-2]
+    assert calls[2]["messages"][-2] == {"role": "assistant", "content": '{"answer":'}
+    assert "JSON" in calls[2]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("text", ["[]", "{"])
+def test_json_agent_rejects_invalid_output_without_implicit_retry(wire, text):
+    calls = []
+
+    def handler(request, body):
+        calls.append(body)
+        return _completion(body["model"], text=text)
+
+    wire(handler)
+    with pytest.raises(llm.LLMError, match=llm._INVALID_JSON):
+        sdk_runtime.run_json_agent("fixture", "Return JSON", "Solve", _user_key(_COMPATIBLE))
     assert len(calls) == 1

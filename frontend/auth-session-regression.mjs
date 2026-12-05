@@ -50,9 +50,16 @@ const documentSourcesCompiled = ts.transpileModule(documentSources, { compilerOp
   module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020,
 } }).outputText
 const documentSourcesUrl = 'data:text/javascript;base64,' + Buffer.from(documentSourcesCompiled).toString('base64')
+const chatSource = (await readFile(new URL('./src/api/chat.ts', import.meta.url), 'utf8'))
+  .replaceAll("from './session'", `from '${sessionModuleUrl}'`)
+const chatCompiled = ts.transpileModule(chatSource, { compilerOptions: {
+  module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020,
+} }).outputText
+const chatModuleUrl = 'data:text/javascript;base64,' + Buffer.from(chatCompiled).toString('base64')
 const backendSource = (await readFile(new URL('./src/api/backend.ts', import.meta.url), 'utf8'))
   .replace("import { apiUrl } from './urls'", 'const apiUrl = path => path')
   .replaceAll("from './session'", `from '${sessionModuleUrl}'`)
+  .replaceAll("from './chat'", `from '${chatModuleUrl}'`)
   .replaceAll("from './documentPreview'", `from '${previewModuleUrl}'`)
   .replaceAll("from './documentSourceAvailability'", `from '${documentSourcesUrl}'`)
 const backendCompiled = ts.transpileModule(backendSource, { compilerOptions: {

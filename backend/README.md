@@ -29,8 +29,11 @@ backend/
 │           ├── sdk_runtime.py # Agents SDK 运行器和模型快照
 │           ├── sdk_tools.py   # 教材、附件、出题条件工具
 │           ├── sdk_data_tools.py # 受限数据查询与写预览工具
+│           ├── sdk_validation_tools.py # Agents SDK 数学验算工具
+│           ├── material_retrieval.py # 预检与 SDK 共用的授权检索服务
+│           ├── slots.py # 出题条件抽取与追问
 │           ├── data_approvals.py # SQL 确认快照、期限与回执
-│           └── question_gen.py # 模型流式接收、滚动解析与题目校验
+│           └── question_gen.py # SDK 命题、草稿解析与题目校验
 ├── alembic/             # 数据库迁移
 │   └── versions/n9a0b1c23456_add_ops_runs.py # 最小运行台账增量迁移
 ├── scripts/             # 认证密钥、管理员及迁移审计工具；旧冒烟脚本已归档到 tools/archive
@@ -70,7 +73,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 
 `uv sync` 同时安装 `json-repair`（生成及审核 JSON 修复）、`python-docx`、`latex2mathml`、`mathml2omml`（Word 与公式转换）。它们是当前后端运行依赖，升级后需重新同步；仓库根测试环境使用根目录自己的 `pyproject.toml` 和 `uv.lock`。Word 导出无需模型服务或 Microsoft Word。
 
-`uv sync` 安装 `openai-agents` 和兼容 `httpx` 的 `openai<3` 客户端。`sdk_runtime.py` 使用 `OpenAIChatCompletionsModel`，沿用 `model_settings.py` 解析的凭据、服务地址和模型。个人凭据返回 401 或 403 且有不同的平台凭据时，可用完整的平台配置重试一次。[模型配置说明](../docs/design/模型配置来源与普通知识库流程.md)
+`uv sync` 安装 `openai-agents` 0.20.x 和兼容 `httpx` 的 `openai<3` 客户端。`sdk_runtime.py` 使用 `OpenAIChatCompletionsModel`，沿用 `model_settings.py` 解析的凭据、服务地址和模型。个人凭据返回 401 或 403 且有不同的平台凭据时，可用完整的平台配置重试一次。[模型配置说明](../docs/design/模型配置来源与普通知识库流程.md)
 
 认证初始化脚本在缺少 `.env` 时从 [.env.example](.env.example) 创建，补齐 `AUTH_JWT_SECRET` 和 `AUTH_CODE_SECRET`，保留已有合法值且不打印。占位模型配置只在文件缺失时复制；账号密码登录无需真实模型凭据。
 
@@ -82,6 +85,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 | `DATABASE_URL` | 默认 `sqlite:///./data/mathcraft.db` |
 | `REDIS_URL` | 默认 `redis://127.0.0.1:6379/0` |
 | `DEEPSEEK_API_KEY` | 可选部署默认 Key；用户也可登录后保存个人配置 |
+| `AGENT_MODEL_CONCURRENCY` | 单进程内 Agents SDK 与普通对话模型客户端共享的请求并发上限，默认 `8`。修改后需重启后端 |
 | `SMTP_*` | 使用邮箱验证码、找回密码或绑定邮箱时填写 |
 | `CHROMA_DIR`、`UPLOAD_DIR`、`OCR_DIR`、`AVATAR_DIR` | 默认位于 `backend/data/`，可改为持久化绝对路径 |
 
@@ -116,7 +120,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 保持终端运行，按 `Ctrl+C` 停止。上述临时目录覆盖仅影响当前终端及后端子进程，避免 Windows 默认临时目录不可写导致 Chroma 初始化或写入失败；正式索引仍保存在 `CHROMA_DIR`。Chroma 为进程内本地持久存储，无需单独启动服务。
 
-- 健康检查：`http://127.0.0.1:8000/api/health`
+- 后端就绪检查：`http://127.0.0.1:8000/api/health/ready`
 - Swagger：`http://127.0.0.1:8000/docs`
 - OpenAPI：`http://127.0.0.1:8000/openapi.json`
 
@@ -124,7 +128,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 ## 运行事件与离线评估
 
-默认后端安装通过 `app.services.run_events` 将出题阶段元数据按 JSON 行写入标准错误流。对话、同步和异步参数化出题使用业务运行 ID 关联事件与 SQL 台账。管理接口继续读取 SQL 台账。
+默认后端安装通过 `app.services.run_events` 将出题阶段元数据按 JSON 行写入标准错误流。对话出题使用业务运行 ID 关联事件与 SQL 台账。管理接口继续读取 SQL 台账。
 
 在 `backend/` 下执行以下命令以使用锁定的 DeepEval 4.3.7。
 
@@ -141,15 +145,19 @@ uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judg
 
 运维台账迁移 `n9a0b1c23456` 接在主线汇合节点 `m8f9a0b12345` 后，按现有备份与副本验证流程升级后创建空表，不回填旧批次。非空台账拒绝降级，以免静默丢失历史。
 
-`RunLedger.accept` 默认使用自己的短事务，也可参加调用方事务，让持久任务与台账同时受理；`start/fail/cancel/unknown` 使用短事务，`complete_in_transaction` 只参加调用方已有事务。`persist_batch` 在提交前 flush 业务行并写入完成记录，批次与完成事实一起提交。只有实际出题受理才创建记录，澄清或答疑不会创建。单 worker 下重叠会话消息返回 `CHAT_BUSY/409`；检查点确认取消才记录 canceled。
+`RunLedger.accept` 默认使用自己的短事务，也可参加调用方事务；`start/fail/cancel/unknown` 使用短事务，`complete_in_transaction` 只参加调用方已有事务。`persist_batch` 在提交前 flush 业务行并写入完成记录，批次与完成事实一起提交。只有实际出题受理才创建记录，澄清或答疑不会创建。单 worker 下重叠会话消息返回 `CHAT_BUSY/409`；检查点确认取消才记录 canceled。
 
-字段、事务与剩余中断边界见 [运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)。正常关闭只封口本进程登记的在途 ID；单实例、单 worker 启动恢复在标记持久任务和会话中断的同一事务，将未终结对话台账及关联持久任务的未终结台账记为 `unknown` 和 `EXECUTION_INTERRUPTED`，不扫描无持久任务关联的参数化台账。管理员查询与 V2 前端已接入；HTTP 契约见 [API 文档](../docs/api.md)。
+字段、事务与剩余中断边界见 [运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)。正常关闭只封口本进程登记的在途 ID；单实例、单 worker 启动时在同一事务中收束中断的聊天会话及请求，将未终结的对话台账记为 `unknown` 和 `EXECUTION_INTERRUPTED`。历史 `parameterized` 台账保留原有值和记录。管理员查询与 V2 前端已接入；HTTP 契约见 [API 文档](../docs/api.md)。
 
 ## 对话、生成与 Word 导出
 
 `POST /api/chat/sessions/{session_id}/messages` 接收三种产品模式 `generate`、`qa`、`data` 和历史创新会话的 `creative`。普通闲聊可在当前会话直接回答。SDK 按模式向模型提供教材与附件读取、出题条件、答疑或数据工具。`chat.py` 绑定当前用户、会话、题库和文档，领域服务检查权限、来源版本、难度配额和查重结果，再提交题目与批次。
 
-聊天可以从自然语言提取出题意图。同步 `POST /api/generate` 和异步 `POST /api/generate/start` 新请求须显式传 `source_mode`。原文支持取原题和参考母题，简化稿可辅助定位知识点。原题不足时等待用户选择交付可用数量或用变式补缺。异步请求可按 `request_id` 找回 `task_id`，再按任务查询进度或取消。聊天按会话与 `request_id` 查询本轮结果。浏览器通过 HTTP 回执和轮询恢复已提交的批次。
+出题、原题缺额确认和请求恢复均通过聊天。原题不足时，用户在原会话选择只交付可用原题或用变式补齐。`GET /api/chat/sessions/{session_id}/requests/{request_id}` 查询本轮状态和已提交结果，暂停时将同一 `request_id` 发送到 `POST /api/chat/sessions/{session_id}/cancel`。
+
+旧接口 `POST /api/generate`、`POST /api/generate/start`、`GET /api/generate/requests/{request_id}`、`GET /api/generate/progress/{task_id}` 和 `POST /api/generate/cancel/{task_id}` 已退役。
+
+保留 `GET /api/generate/batches/latest` 读取最近已交付批次。通用 `GET /api/questions` 可按 `batch_id` 读取题目，清空仍走 `POST /api/questions/batch-delete`，沿用题目权限与引用保护。
 
 数据工具可查询授权实体或提供写操作预览。`chat_approvals` 将冻结的目标、账号、会话和五分钟有效期保存在 SQL 中。确认时，业务写入、首次决定和会话回执在同一事务提交。重试读取已提交回执，升级前的有效 Redis 凭证可在原期限内续接。[对话与任务设计](../docs/design/对话四模式与主线整合.md)
 
@@ -159,11 +167,13 @@ uv run --extra eval python -m app.evaluation --dataset PATH --output PATH --judg
 
 已有部署升级前备份 SQLite、Chroma 与文件目录，先在受控副本迁移并审计，再在维护窗口升级目标库。SQLite 备份需包含已提交的 WAL 数据，可使用 backup API；SQL 备份不包含向量、上传原件、OCR、头像或 Redis。
 
-ACID 迁移 `j5e6f7a8b901` 增加试卷关闭与历史快照字段、持久出题任务及删除操作记录；升级后未完成任务在启动时标记中断，删除继续恢复。完整边界见 [数据一致性与故障恢复设计](../docs/design/数据一致性与故障恢复设计.md)。
+前向迁移 `retiregen20261204` 仅删除 `generation_tasks` 和 `generation_shortages`，保留题目批次、题目、聊天状态及 `ops_runs` 历史数据。未完成的旧参数任务通过聊天重新发起。Alembic 降级只重建空表，已删除的任务须使用升级前备份恢复。
+
+历史 ACID 迁移 `j5e6f7a8b901` 增加试卷关闭与历史快照字段、持久出题任务及删除操作记录。出题任务表已由后续迁移退役。完整边界见 [数据一致性与故障恢复设计](../docs/design/数据一致性与故障恢复设计.md)。
 
 迁移链保留正文证据版本 `j5e6f7a89012` 和出题运行版本 `k6f7a8b90123`，通过 `m8f9a0b12345` 与 ACID 分支汇合，再应用台账迁移 `n9a0b1c23456`。旧 V2 曾用与 ACID 相同的 `j5e6f7a8b901` 创建台账；已使用旧迁移或来源不明的数据库不得直接升级或仅覆盖版本标记，须先按[台账兼容性说明](../docs/design/运维后台运行台账基础.md#旧-v2-同号迁移的部署兼容性)核对结构与数据并制定修复方案。
 
-当前唯一迁移头 `s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
+当前唯一迁移头 `retiregen20261204` 接在 `s4f5a6b78901` 之后。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
 
 在 `backend/` 目录执行以下命令。`heads` 列出当前检出代码的迁移头，`current` 显示配置所指数据库已应用的迁移版本。升级完成后，两者应显示同一个版本。
 
@@ -221,7 +231,7 @@ uv run ruff check app tests
 - [根 README](../README.md)、[前端说明](../frontend/README.md)：项目介绍与前后端启动。
 - [API 文档](../docs/api.md)、[OpenAPI 契约](../openapi.json)：完整接口。
 - [智能体对话与任务设计](../docs/design/对话四模式与主线整合.md)：消息模式、图片校验、数据操作确认及会话权限边界。
-- [出题审核](../docs/design/出题审核中间件设计.md)、[Word 导出与公式呈现](../docs/design/题目Word导出与公式呈现.md)：流式解析、JSON 修复、DOCX 契约与公式降级。
+- [出题审核](../docs/design/出题审核中间件设计.md)、[Word 导出与公式呈现](../docs/design/题目Word导出与公式呈现.md)：草稿解析、JSON 修复、DOCX 契约与公式降级。
 - [账号与权限](../docs/implementation/账号系统整合与审查修复.md)、[知识库说明](../docs/design/知识库模块说明.md)、[模型配置](../docs/design/模型配置来源与普通知识库流程.md)：功能与配置边界。
-- 后台方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)和[查询 V2](../docs/design/运维查询V2接口与查询设计.md)。台账、两类入口、管理员查询与 V2 前端已接通并完成隔离联调，部署待验收。
+- 后台方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)和[查询 V2](../docs/design/运维查询V2接口与查询设计.md)。台账覆盖对话出题，管理员查询与 V2 前端继续读取历史记录。
 - 出题阶段事件与独立裁判评估见[运行事件与离线评估设计](../docs/design/运行事件与离线评估设计.md)和[运维后台运行手册](../docs/operations/运维后台运行手册.md)。

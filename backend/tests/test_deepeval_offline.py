@@ -14,7 +14,7 @@ from app.evaluation.scoring import evaluate
 from app.models import Document, Question
 from app.models.base import new_id
 from app.schemas.question import Question as CandidateQuestion
-from app.services.rag import qa, question_gen, retrieval
+from app.services.rag import material_retrieval, qa, question_gen, retrieval
 from conftest import create_bank
 
 
@@ -23,6 +23,9 @@ def test_qa_scores_only_context_that_reached_the_model(client, monkeypatch):
         f"chunk-{n}": {"chunk_id": f"chunk-{n}", "text": f"材料 {n}"} for n in range(8)
     }
     dense_ids = [*chunks, "hidden"]
+    monkeypatch.setattr(material_retrieval, "pin_material", lambda *a, **kw: (
+        material_retrieval.MaterialScope("bank", "doc", simplified_version="test-version")
+    ))
     monkeypatch.setattr(retrieval, "dense_search", lambda *a, **kw: [
         {"chunk_id": key, "score": 1.0} for key in dense_ids
     ])
@@ -61,9 +64,11 @@ def test_qa_scores_only_context_that_reached_the_model(client, monkeypatch):
 
 
 def test_qa_refusal_is_an_outcome_without_an_answer_score(monkeypatch):
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [{
-        "chunk_id": "public-1", "text": "导数的定义",
-    }])
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        material_retrieval.MaterialHits("test-version", [{
+            "chunk_id": "public-1", "text": "导数的定义",
+        }]), None,
+    ))
     monkeypatch.setattr(qa, "answer_with_sdk", lambda *a, **kw: {"related": False})
     with capture_case(approved_data="public") as capture:
         answer = qa.answer_question("bank", "doc", "什么是拓扑？", [])
@@ -76,7 +81,7 @@ def test_qa_refusal_is_an_outcome_without_an_answer_score(monkeypatch):
 
 
 def test_original_generation_capture_follows_review_and_committed_id(
-    client, teacher, monkeypatch,
+    client, teacher, monkeypatch, sdk_model,
 ):
     bank = create_bank(client, teacher)
     owner = client.get("/api/auth/me", headers=teacher).json()["user"]["id"]
@@ -91,12 +96,22 @@ def test_original_generation_capture_follows_review_and_committed_id(
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [{
         "chunk_id": "public-1", "chunk_index": 0, "source": "original", "document_id": doc_id,
         "doc_name": "public.md", "source_version": "public-v1", "page": 2,
-        "text": "# 选择题\n1. 求 $x+1=19$ 的解\nA. $18$\nB. $2$\nC. $10$\nD. $20$",
+        "section": "方程",
+        "text": "# 方程\n## 选择题\n1. 求方程 $x+1=19$ 的解\nA. $18$\nB. $2$\nC. $10$\nD. $20$",
     }])
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "single", "count": 1}],
+        "scope": "方程", "difficulty": "中", "source_mode": "original",
+    }})
+    session = client.post("/api/chat/sessions", headers=teacher, json={
+        "bank_id": bank["id"], "document_id": doc_id,
+    })
+    assert session.status_code == 201, session.text
+    session_id = session.json()["session_id"]
     with capture_case(approved_data="public") as capture:
-        response = client.post("/api/generate", headers=teacher, json={
-            "bank_id": bank["id"], "document_id": doc_id, "source_mode": "original",
-            "types": [{"type": "single", "count": 1}],
+        response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher, json={
+            "message": "从教材原样提取一道中等难度的选择题，范围是方程",
+            "mode": "generate", "source_mode": "original",
         })
     assert response.status_code == 200, response.text
     case = capture.case("original-1", "generation", "从教材提取一道原题")
@@ -105,7 +120,7 @@ def test_original_generation_capture_follows_review_and_committed_id(
     candidate, = attempt.candidates
     delivered, = case.delivery.questions
     assert candidate.id.startswith("q-src-") and delivered.candidate_id == candidate.id
-    assert delivered.id != candidate.id and delivered.id == response.json()[0]["id"]
+    assert delivered.id != candidate.id and delivered.id == response.json()["questions"][0]["id"]
     assert delivered.answer and delivered.analysis
     assert delivered.provenance == candidate.provenance == attempt.source_provenance
     assert delivered.provenance is not None and delivered.provenance.chunk_ids == ["public-1"]

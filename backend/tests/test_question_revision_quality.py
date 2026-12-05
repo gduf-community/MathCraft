@@ -31,7 +31,7 @@ def revision_db():
 
 
 @pytest.mark.parametrize("outcome", ["approved", "bad_analysis", "out_of_scope", "canceled"])
-def test_revision_solves_blindly_and_judges_the_actual_patch(revision_db, monkeypatch, outcome):
+def test_revision_solves_blindly_and_judges_the_actual_patch(revision_db, monkeypatch, outcome, sdk_model):
     db = revision_db
     base = Question(
         id="revision-original", type=QuestionType.essay, difficulty=Difficulty.low, score=9,
@@ -90,6 +90,7 @@ def test_revision_solves_blindly_and_judges_the_actual_patch(revision_db, monkey
             "revisionValid": outcome != "out_of_scope",
         })
 
+    sdk_model.on_reply("数学题修订助手", lambda call: json.dumps(chat_json(call.input)))
     monkeypatch.setattr(question_review.llm, "chat_json", chat_json)
     monkeypatch.setattr(question_review.llm, "chat_text", chat_text)
     args = dict(

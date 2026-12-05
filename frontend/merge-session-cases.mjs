@@ -1,4 +1,4 @@
-/* global window, localStorage, sessionStorage, document */
+/* global window, sessionStorage, document, setTimeout */
 import assert from 'node:assert/strict'
 
 export async function runChatHistoryCases({ providerCase, selectBank, settleRender }) {
@@ -50,7 +50,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await page.evaluate(() => window.mergeApp.setActiveTab('preview'))
     assert.equal(await page.getByRole('button', {name:'一键清空'}).isDisabled(), true)
     assert.match(await page.evaluate(async () => {
-      try { await window.mergeApp.clearQuestions(); return '' }
+      try { await window.mergeApp.clearQuestions(window.mergeApp.previewClearTarget); return '' }
       catch (error) { return error.message }
     }), /包含当前修题的原题/)
     await page.evaluate(() => window.mergeApp.setActiveTab('generate'))
@@ -313,6 +313,37 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     }
   }
 
+  await providerCase('switching documents invalidates an open clear confirmation and hides the previous batch while loading', async page => {
+    await seed(page)
+    await page.evaluate(() => window.mergeApp.setActiveTab('preview'))
+    const clear = page.getByRole('button', {name:'一键清空', exact:true})
+    const dialog = page.getByRole('dialog', {name:'一键清空'})
+    await clear.click()
+    const staleError = await page.evaluate(async () => {
+      const app = window.mergeApp
+      const target = app.previewClearTarget
+      window.mergeHarness.held.latestBatch = true
+      app.selectDoc('doc-other')
+      try { await app.clearQuestions(target); return '' }
+      catch (error) { return error.message }
+    })
+    assert.match(staleError, /题目预览已变化/)
+    await page.waitForFunction(() => window.mergeHarness.pending.latestBatch?.length === 1)
+    await settleRender(page)
+    const duringLoad = await page.evaluate(() => window.mergeApp.questions.map(q => q.id))
+    const disabledDuringLoad = await clear.isDisabled()
+    await page.evaluate(() => window.mergeHarness.finish('latestBatch', {batch_id:'other-batch', questions:[{id:'other-question'}]}))
+    await page.waitForFunction(() => window.mergeApp.questions[0]?.id === 'other-question')
+    assert.equal(await dialog.count(), 0, 'the original confirmation must not act on the replacement batch')
+    assert.deepEqual(duringLoad, [])
+    assert.equal(disabledDuringLoad, true)
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions')), [])
+    await clear.click()
+    await dialog.getByRole('button', {name:'确认清空'}).click()
+    await page.waitForFunction(() => window.mergeApp.questions.length === 0)
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions').map(c => c.args[0])), [['other-question']])
+  })
+
   await providerCase('clear failure preserves preview, selection and chat; async dialog locks, reports failure and retries once', async page => {
     await seed(page)
     const messages = await page.evaluate(() => window.mergeApp.messages)
@@ -322,7 +353,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
     assert.equal(await page.getByRole('dialog').getAttribute('aria-busy'), 'true')
     assert.equal(await page.getByRole('button', {name:'取消', exact:true}).isDisabled(), true)
-    await page.evaluate(() => { void window.mergeApp.clearQuestions().catch(() => {}) })
+    await page.evaluate(() => { void window.mergeApp.clearQuestions(window.mergeApp.previewClearTarget).catch(() => {}) })
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions').length), 1)
     await page.evaluate(() => window.mergeHarness.pending.batchDeleteQuestions.shift().reject(new Error('合成清空失败')))
     await page.getByRole('alert').filter({hasText:'合成清空失败'}).waitFor()
@@ -348,7 +379,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await page.waitForFunction(() => window.mergeApp.botThinking)
     assert.equal(await page.getByRole('button', {name:'一键清空', exact:true}).isDisabled(), true)
     const error = await page.evaluate(async () => {
-      try { await window.mergeApp.clearQuestions() } catch (error) { return error.message }
+      try { await window.mergeApp.clearQuestions(window.mergeApp.previewClearTarget) } catch (error) { return error.message }
     })
     assert.match(error, /正在处理中/)
     assert.equal(await page.evaluate(() => window.mergeApp.questions.length), 1)
@@ -423,7 +454,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     assert.equal(await page.evaluate(() => window.mergeApp.docs.some(doc => doc.id === 'doc-bank-A')), true)
   })
 
-  await providerCase('preview clear batches at 200; partial failure keeps all local questions and favorites until retry succeeds', async page => {
+  await providerCase('partial clear reconciles each committed chunk and retries only the remaining IDs', async page => {
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.favoriteRows = [{id:'preview-0'}, {id:'keep-favorite'}]
@@ -436,34 +467,233 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       const h = window.mergeHarness
       h.backend.sendChatMessage = () => h.chatReply({questions:Array.from({length:401}, (_, i) => ({id:`preview-${i}`}))})
       await window.mergeApp.sendChat('合成大批题目')
-      h.batchCount = 0
-      h.backend.batchDeleteQuestions = () => { if (++h.batchCount === 2) throw new Error('synthetic batch failure') }
+      window.mergeApp.setActiveTab('preview')
+      h.held.batchDeleteQuestions = true
     })
     await page.waitForFunction(() => window.mergeApp.questions.length === 401)
-    await page.evaluate(async () => {
-      try { await window.mergeApp.clearQuestions() } catch (error) { window.mergeHarness.clearError = error.message }
-    })
-    assert.equal(await page.evaluate(() => window.mergeApp.questions.length), 401)
-    assert.equal(await page.evaluate(() => window.mergeApp.favorites.length), 2)
-    await page.evaluate(() => window.mergeApp.clearQuestions())
-    await page.waitForFunction(() => window.mergeApp.questions.length === 0)
+    const clear = page.getByRole('button', {name:'一键清空', exact:true})
+    const confirm = page.getByRole('button', {name:'确认清空', exact:true})
+    await clear.click()
+    await confirm.click()
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
+    await page.evaluate(() => window.mergeHarness.finish('batchDeleteQuestions'))
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions[0]?.args[0][0] === 'preview-200')
+    await settleRender(page)
+    const remaining = await page.evaluate(() => window.mergeApp.questions.map(question => question.id))
+    assert.equal(remaining.length, 201)
+    assert.equal(remaining[0], 'preview-200')
     assert.deepEqual(await page.evaluate(() => window.mergeApp.favorites.map(q => q.id)), ['keep-favorite'])
-    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions').map(c => c.args[0].length)), [200,200,200,200,1])
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.held.batchDeleteQuestions = false
+      h.pending.batchDeleteQuestions.shift().reject(new Error('synthetic batch failure'))
+    })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await page.getByRole('alert').filter({hasText:'synthetic batch failure'}).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), remaining)
+    await clear.click()
+    await confirm.click()
+    await page.waitForFunction(() => window.mergeApp.questions.length === 0)
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions')
+      .map(c => [c.args[0][0], c.args[0].length])), [['preview-0', 200], ['preview-200', 200], ['preview-200', 200], ['preview-400', 1]])
   })
 
-  await providerCase('clear invalidates delayed document preview but does not invalidate current conversation', async page => {
+  await providerCase('selected deletion snapshots its IDs, locks the dialog, and applies only committed batches', async page => {
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.mode = 'preview-delete'
+      h.favoriteRows = [{id:'selected-0'}, {id:'selected-200'}, {id:'keep'}]
+      h.generation++
+      window.remountMerge()
+    })
+    await page.waitForFunction(() => window.mergeApp.favorites.length === 3)
+    await prepare(page)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.sendChatMessage = () => h.chatReply({questions:[
+        ...Array.from({length:202}, (_, i) => ({
+          id:i === 201 ? 'keep' : 'selected-' + i, type:'blank', stem:'合成题干', options:[], difficulty:'低', score:1,
+        })),
+      ]})
+      h.held.batchDeleteQuestions = true
+      await window.mergeApp.sendChat('合成待删题目')
+      window.mergeApp.setActiveTab('preview')
+    })
+    await page.waitForFunction(() => window.mergeApp.questions.length === 202)
+    await page.evaluate(() => window.mergeApp.selectAll(window.mergeApp.questions.slice(0, 201).map(q => q.id)))
+    const remove = page.getByRole('button', {name:'删除', exact:true}).first()
+    const dialog = page.getByRole('dialog', {name:'删除题目', exact:true})
+    const confirm = dialog.getByRole('button', {name:'确认删除', exact:true})
+    await remove.click()
+    await page.evaluate(() => window.mergeApp.toggleSelect('keep'))
+    assert.match(await dialog.innerText(), /201 道原题/)
+    await confirm.click()
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
+    await dialog.locator('[disabled]').first().waitFor()
+    assert.equal(await dialog.getByRole('button', {name:'取消', exact:true}).isDisabled(), true)
+    assert.equal(await dialog.getAttribute('aria-busy'), 'true')
+    await dialog.press('Escape')
+    assert.equal(await dialog.count(), 1)
+    await page.evaluate(() => window.mergeHarness.finish('batchDeleteQuestions'))
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions[0]?.args[0][0] === 'selected-200')
+    await settleRender(page)
+    assert.deepEqual(await page.evaluate(() => ({
+      preview: window.mergeApp.questions.map(q => q.id),
+      favorites: window.mergeApp.favorites.map(q => q.id),
+      selected: window.mergeApp.selectedIds,
+    })), {preview:['selected-200', 'keep'], favorites:['selected-200', 'keep'], selected:['selected-200', 'keep']})
+    assert.match(await dialog.innerText(), /201 道原题/)
+    await page.evaluate(() => window.mergeHarness.pending.batchDeleteQuestions.shift().reject(new Error('合成第二批失败')))
+    await page.getByRole('alert').filter({hasText:'已删除 200 道题目'}).waitFor()
+    await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions')
+      .map(c => [c.args[0][0], c.args[0].length])), [['selected-0', 200], ['selected-200', 1]])
+  })
+
+  await providerCase('same-document preview refresh keeps the preview and selection on failure', async page => {
     await seed(page)
-    const messages = await page.evaluate(() => window.mergeApp.messages)
+    const readPreview = () => page.evaluate(() => ({
+      questions:window.mergeApp.questions.map(question => question.id),
+      selected:window.mergeApp.selectedIds,
+    }))
+    const original = {questions:['preview-result'], selected:['preview-result']}
     await page.evaluate(() => {
       window.mergeHarness.held.latestBatch = true
       window.mergeApp.selectDoc('doc-bank-A')
     })
     await page.waitForFunction(() => window.mergeHarness.pending.latestBatch?.length === 1)
-    await page.evaluate(() => window.mergeApp.clearQuestions())
-    await page.evaluate(() => window.mergeHarness.finish('latestBatch', {batch_id:'stale', questions:[{id:'stale'}]}))
     await settleRender(page)
-    assert.equal(await page.evaluate(() => window.mergeApp.questions.length), 0)
-    assert.deepEqual(await page.evaluate(() => window.mergeApp.messages), messages)
+    const whileLoading = await readPreview()
+    await page.evaluate(() => {
+      window.mergeHarness.pending.latestBatch.shift().reject(new Error('最近批次暂不可用'))
+    })
+    await page.getByRole('alert').filter({hasText:'最近批次暂不可用'}).waitFor()
+    assert.deepEqual(await readPreview(), original, 'a failed refresh must not discard the current preview or its selection')
+    assert.deepEqual(whileLoading, original)
+    assert.equal(await page.evaluate(() => window.mergeApp.previewClearTarget?.batchId), 'preview-batch')
+
+    await page.evaluate(() => {
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeApp.selectDoc('doc-bank-A')
+      window.mergeHarness.pending.latestBatch.shift().reject(new Error('过期的最近批次错误'))
+    })
+    await settleRender(page)
+    assert.equal(await page.getByRole('alert').filter({hasText:'过期的最近批次错误'}).count(), 0)
+    assert.deepEqual(await readPreview(), original)
+    await page.evaluate(() => window.mergeHarness.finish('latestBatch', {
+      batch_id:'refreshed-batch', questions:[{id:'refreshed-question'}],
+    }))
+    await page.waitForFunction(() => window.mergeApp.previewClearTarget?.batchId === 'refreshed-batch')
+    assert.deepEqual(await readPreview(), {questions:['refreshed-question'], selected:[]})
+  })
+
+  await providerCase('empty scoped recovery discards late responses after switching away and back', async page => {
+    await seed(page)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness, app = window.mergeApp
+      h.documents['bank-A'] = [h.doc('bank-A'), {...h.doc('bank-A'), id:'doc-other'}]
+      await app.refreshKbs()
+      h.held.latestBatch = true
+      app.selectDoc('doc-bank-A')
+      app.selectDoc('doc-other')
+      app.selectDoc('doc-bank-A')
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.latestBatch?.length === 3)
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.finish('latestBatch', {batch_id:'stale-batch', questions:[{id:'stale-question'}]})
+      h.finish('latestBatch', {batch_id:'other-batch', questions:[{id:'other-question'}]})
+    })
+    await settleRender(page)
+    assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), [])
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.finish('latestBatch', {batch_id:null, questions:[]})
+      h.backend.sendChatMessage = () => h.chatReply({batch_id:null, questions:[]})
+    })
+    await settleRender(page)
+    await page.evaluate(() => window.mergeApp.sendChat('请继续出题'))
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').at(-1).args[2]), [])
+  })
+
+  for (const deliversQuestions of [false, true]) {
+    await providerCase(`same-document recovery ${deliversQuestions ? 'cannot replace a delivered batch' : 'survives a follow-up'}`, async page => {
+      await selectBank(page)
+      await page.evaluate(() => {
+        window.mergeHarness.held.latestBatch = true
+        window.mergeApp.selectDoc('doc-bank-A')
+      })
+      await page.waitForFunction(() => window.mergeApp.selectedDocId === 'doc-bank-A'
+        && window.mergeHarness.pending.latestBatch?.length === 1)
+      await page.evaluate(async delivers => {
+        const h = window.mergeHarness
+        h.backend.sendChatMessage = () => h.chatReply(delivers
+          ? {batch_id:'new-batch', questions:[{id:'new-question'}]}
+          : {reply:'请选择题型'})
+        await window.mergeApp.sendChat('请出一道题')
+        h.finish('latestBatch', {batch_id:'saved-batch', questions:[{id:'saved-question'}]})
+        h.backend.sendChatMessage = () => h.chatReply()
+      }, deliversQuestions)
+      await settleRender(page)
+      const expected = deliversQuestions ? 'new-question' : 'saved-question'
+      assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), [expected])
+      await page.evaluate(() => window.mergeApp.sendChat('请出一道单选题'))
+      assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls
+        .filter(call => call.name === 'sendChatMessage').at(-1).args[2].map(q => q.id)), [expected])
+    })
+  }
+
+  await providerCase('switching banks while a clear chunk is in flight never sends the remaining IDs', async page => {
+    await seed(page)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.sendChatMessage = () => h.chatReply({batch_id:'large-batch', questions:
+        Array.from({length:200}, (_, i) => ({id:`large-${i}`}))})
+      await window.mergeApp.sendChat('合成大批题目')
+    })
+    await page.waitForFunction(() => window.mergeApp.questions.length === 201)
+    await page.evaluate(() => {
+      const h = window.mergeHarness, app = window.mergeApp
+      h.held.batchDeleteQuestions = true
+      h.clearing = app.clearQuestions(app.previewClearTarget)
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
+    await selectBank(page, 'bank-B')
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.backend.latestBatch = () => ({batch_id:'bank-b-batch', questions:[{id:'bank-b-question'}]})
+      window.mergeApp.selectDoc('doc-bank-B')
+    })
+    await page.waitForFunction(() => window.mergeApp.questions[0]?.id === 'bank-b-question')
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.held.batchDeleteQuestions = false
+      h.finish('batchDeleteQuestions')
+      await h.clearing
+    })
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions').map(c => c.args[0])),
+      [['preview-result', ...Array.from({length:199}, (_, i) => `large-${i}`)]])
+    assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), ['bank-b-question'])
+  })
+
+  await providerCase('a late same-document batch cannot restore acknowledged deletions', async page => {
+    await seed(page)
+    await page.evaluate(() => {
+      const h = window.mergeHarness, app = window.mergeApp
+      h.held.batchDeleteQuestions = h.held.latestBatch = true
+      h.clearing = app.clearQuestions(app.previewClearTarget)
+    })
+    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
+    await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
+    await page.waitForFunction(() => window.mergeHarness.pending.latestBatch?.length === 1)
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.finish('batchDeleteQuestions')
+      await h.clearing
+      h.finish('latestBatch', {batch_id:'saved-batch', questions:[{id:'preview-result'}, {id:'survivor'}]})
+    })
+    await settleRender(page)
+    assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), ['survivor'])
   })
 
   for (const action of ['openSession', 'selectDoc', 'logout']) {
@@ -471,18 +701,18 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       await seed(page)
       await page.evaluate(() => {
         window.mergeHarness.held.batchDeleteQuestions = true
-        void window.mergeApp.clearQuestions()
+        void window.mergeApp.clearQuestions(window.mergeApp.previewClearTarget)
       })
       await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
       await page.evaluate(async ({action, target}) => {
         const app = window.mergeApp, h = window.mergeHarness
         if (action === 'openSession') {
           h.backend.getChatSession = () => ({mode:'qa', messages:[{role:'assistant', text:'new session', batch_id:'new-batch'}]})
-          h.backend.listQuestions = () => ({items:[{id:'new-question'}]})
+          h.backend.listQuestions = () => ({items:[{id:'new-question', starred:false}]})
           await app.openSession(target)
         }
         if (action === 'selectDoc') {
-          h.backend.latestBatch = () => ({batch_id:'new-batch', questions:[{id:'new-question'}]})
+          h.backend.latestBatch = () => ({batch_id:'new-batch', questions:[{id:'new-question', starred:false}]})
           app.selectDoc('doc-other')
         }
         if (action === 'logout') h.invalidate()
@@ -529,353 +759,4 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await settleRender(page)
     assert.equal(await page.evaluate(() => window.mergeApp.sessions.length), 0)
   }, 'history')
-
-  await providerCase('saved task cleanup failure keeps an actionable retry in the agent tabs without restoring the quick panel', async page => {
-    await page.evaluate(() => {
-      const h = window.mergeHarness
-      localStorage.setItem('mathcraft-generation:A', JSON.stringify({
-        requestId:'11111111-1111-4111-8111-111111111111', taskId:null, finished:true,
-        rejected:true, clearing:true, questionIds:['legacy-result'], sessionId:'legacy-session',
-      }))
-      h.held.batchDeleteQuestions = true
-      h.generation++
-      window.remountMerge()
-    })
-    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions?.length === 1)
-    await page.evaluate(() => window.mergeHarness.pending.batchDeleteQuestions.shift().reject(new Error('synthetic legacy cleanup failure')))
-    await page.getByRole('button', {name:'继续清理历史任务', exact:true}).click()
-    await page.getByRole('button', {name:'继续清理', exact:true}).click()
-    await page.waitForFunction(() => window.mergeHarness.pending.batchDeleteQuestions.length === 1)
-    assert.equal(await page.getByRole('dialog').getAttribute('aria-busy'), 'true')
-    await page.evaluate(() => window.mergeHarness.finish('batchDeleteQuestions'))
-    await page.waitForFunction(() => !window.mergeApp.generating && localStorage.getItem('mathcraft-generation:A') === null)
-    assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(c => c.name === 'deleteChatSession').args[0]), 'legacy-session')
-    assert.equal(await page.getByRole('button', {name:'新建对话', exact:true}).isVisible(), true)
-  })
-}
-
-export async function runGenerationTaskCases({providerCase, settleRender}) {
-  const body = {bank_id:'bank-A', document_id:'doc-bank-A', types:[{type:'single', count:1}], difficulty:'中', source_mode:'variant_data'}
-  const done = {done:true, execution_finished:true, status:'canceled', progress:0, stage:'已退出', questions:[], question_ids:[], error:null}
-  const persisted = (overrides = {}) => ({requestId:'11111111-1111-4111-8111-111111111111', taskId:'persisted-task',
-    finished:false, rejected:false, clearing:true, questionIds:[], sessionId:null, body, ...overrides})
-  const taskCase = (name, run) => providerCase(name, run, 'task')
-
-  await taskCase('legacy fourth-tier recovery replays the same request as high difficulty', async page => {
-    const operation = persisted({taskId:null, clearing:false, body:{
-      ...body, difficulty:'地狱', types:[{...body.types[0], difficulty:'地狱'}],
-    }})
-    await page.evaluate(record => {
-      const h = window.mergeHarness
-      localStorage.setItem('mathcraft-generation:A', JSON.stringify(record))
-      h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
-      h.backend.startGeneration = () => ({task_id:'replayed-task'})
-      h.held.getGenerationProgress = true
-      h.generation++
-      window.remountMerge()
-    }, operation)
-    await page.waitForFunction(() => window.mergeHarness.pending.getGenerationProgress?.length === 1)
-    const starts = await page.evaluate(() => JSON.stringify(window.mergeHarness.calls
-      .filter(c => c.name === 'startGeneration').map(c => c.args[0])))
-    assert.deepEqual(JSON.parse(starts), [{
-      ...body, difficulty:'高', types:[{...body.types[0], difficulty:'高'}], request_id:operation.requestId,
-    }])
-  })
-
-  await providerCase('teacher sees zero-delivery reasons after finished-task restore retries a 503', async page => {
-    await page.evaluate(operation => {
-      const h = window.mergeHarness
-      localStorage.setItem('mathcraft-generation:A', JSON.stringify(operation))
-      h.backend.getGenerationProgress = () => {
-        if (h.restoreAttempts !== undefined && ++h.restoreAttempts === 1) {
-          throw new window.mergeApiError('temporarily unavailable', 'UNAVAILABLE', 503)
-        }
-        return {
-          status: 'done', done: true, execution_finished: true, progress: 100,
-          stage: '生成完成', batch_id: null, questions: [], error: null,
-          review: {
-            groups: [{
-              type: 'single', difficulty: '中', requested: 1, delivered: 0, missing: 1,
-              rejections: {'题设不足': 3}, generation_events: {'模型超时': 1},
-            }],
-          },
-        }
-      }
-      h.generation++
-      window.remountMerge()
-    }, persisted({clearing:false}))
-    const summary = page.getByRole('region', {name:'参数化出题结果'})
-    await summary.getByText('请求 1 道 · 交付 0 道 · 缺额 1 道').waitFor()
-    assert.equal(await summary.getByRole('heading', {name:'选择题 · 中档'}).isVisible(), true)
-    assert.equal(await summary.getByText('题设不足 3 道', {exact:false}).isVisible(), true)
-    assert.equal(await summary.getByText('模型超时 1 次', {exact:false}).isVisible(), true)
-    await page.getByRole('button', {name:'题目预览', exact:true}).click()
-    assert.equal(await summary.isVisible(), true)
-
-    await page.evaluate(() => {
-      const h = window.mergeHarness
-      h.restoreAttempts = 0
-      h.generation++
-      window.remountMerge()
-    })
-    await page.waitForFunction(() => window.mergeHarness.restoreAttempts >= 2)
-    await summary.getByText('请求 1 道 · 交付 0 道 · 缺额 1 道').waitFor()
-    assert.equal(await page.evaluate(() => window.mergeHarness.restoreAttempts), 2)
-  })
-
-  await taskCase('parameterized source gate and shortage confirmation preserve the server reference through replay', async page => {
-    const confirmationId = '22222222-2222-4222-8222-222222222222'
-    await page.evaluate(async ({body, confirmationId, done}) => {
-      const h = window.mergeHarness
-      h.documents['bank-A'] = [{...h.doc('bank-A'), status:'parsing', original_status:'unavailable'}]
-      const task = window.generationTask
-      try { await task.start({...body, source_mode:'original'}) } catch (error) { h.sourceError = error.message }
-      h.documents['bank-A'][0].original_status = 'ready'
-      h.backend.getGenerationProgress = id => id === 'fake-task'
-        ? {...done, status:'failed', error:{original_shortage:{scope:'第一章', groups:[], choices:['original_only']},
-          original_shortage_request_id:confirmationId}}
-        : {...done, status:'done'}
-      await task.start({...body, source_mode:'original'})
-    }, {body, confirmationId, done})
-    assert.match(await page.evaluate(() => window.mergeHarness.sourceError), /原文段落尚未就绪/)
-    await page.waitForFunction(() => !!window.generationTask.generationShortage?.confirmationId)
-    await page.evaluate(async () => {
-      const h = window.mergeHarness
-      h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
-      h.backend.startGeneration = () => {
-        if (!h.lostConfirmation) {
-          h.lostConfirmation = true
-          throw new TypeError('synthetic lost confirmation')
-        }
-        return {task_id:'confirmed-task'}
-      }
-      const task = window.generationTask
-      await task.chooseGenerationShortage(task.generationShortage.requestId, 'original_only')
-    })
-    const requests = await page.evaluate(() => window.mergeHarness.calls.filter(call => call.name === 'startGeneration')
-      .map(call => call.args[0]))
-    assert.equal(requests.length, 3)
-    assert.equal(requests[0].source_mode, 'original')
-    assert.notEqual(requests[0].request_id, requests[1].request_id)
-    assert.equal(requests[1].original_shortage_request_id, confirmationId)
-    assert.equal(requests[1].original_shortage_choice, 'original_only')
-    assert.deepEqual(requests[1], requests[2])
-  })
-
-  for (const action of ['session end', 'clear', 'replacement']) {
-    await taskCase(`finished-task restore stops retrying after ${action}`, async page => {
-      await page.evaluate(operation => {
-        const h = window.mergeHarness
-        localStorage.setItem('mathcraft-generation:A', JSON.stringify(operation))
-        h.held.getGenerationProgress = true
-        h.generation++
-        window.remountMerge()
-      }, persisted({finished:true, clearing:false, body:undefined}))
-      await page.waitForFunction(() => window.mergeHarness.pending.getGenerationProgress?.length === 1)
-
-      const now = Date.now()
-      await page.clock.install({time:now})
-      await page.clock.pauseAt(now + 1000)
-      await page.evaluate(() => {
-        const h = window.mergeHarness
-        h.pending.getGenerationProgress.shift().reject(new window.mergeApiError('temporarily unavailable', 'UNAVAILABLE', 503))
-      })
-      await page.evaluate(async ({action, body, done}) => {
-        const h = window.mergeHarness
-        if (action === 'session end') h.invalidate()
-        if (action === 'clear') {
-          h.held.cancelGeneration = true
-          h.clearPromise = window.generationTask.clear([], null)
-        }
-        if (action === 'replacement') {
-          h.held.getGenerationProgress = false
-          h.backend.getGenerationProgress = () => ({...done, status:'done'})
-          h.replacement = await window.generationTask.start(body)
-        }
-      }, {action, body, done})
-
-      await page.clock.runFor(1000)
-      const calls = await page.evaluate(() => window.mergeHarness.calls
-        .filter(call => call.name === 'getGenerationProgress').map(call => call.args[0]))
-      assert.deepEqual(calls, action === 'replacement' ? ['persisted-task', 'fake-task'] : ['persisted-task'])
-      if (action === 'clear') {
-        await page.evaluate(async done => {
-          const h = window.mergeHarness
-          h.finish('cancelGeneration', done)
-          await h.clearPromise
-        }, done)
-      }
-      if (action === 'replacement') {
-        assert.equal(await page.evaluate(() => window.mergeHarness.replacement?.status), 'done')
-      }
-      assert.deepEqual(await page.evaluate(() => window.generationTask.generationSummary), [])
-    })
-  }
-
-  await taskCase('task identity: delayed POST cannot unlock next operation; cleanup waits for execution_finished', async page => {
-    await page.evaluate(body => {
-      const h = window.mergeHarness
-      h.held.startGeneration = true
-      h.held.cancelGeneration = true
-      h.held.getGenerationProgress = true
-      void window.generationTask.start(body).catch(error => { h.startError = error.message })
-    }, body)
-    await page.waitForFunction(() => window.mergeHarness.pending.startGeneration?.length === 1)
-    const requestId = await page.evaluate(() => window.mergeHarness.pending.startGeneration[0].args[0].request_id)
-    assert.match(requestId, /^[a-f0-9-]{36}$/)
-    await page.evaluate(() => { void window.generationTask.clear([], null) })
-    await page.waitForFunction(() => window.mergeHarness.pending.cancelGeneration?.length === 1)
-    assert.equal(await page.evaluate(async body => {
-      try { await window.generationTask.start(body); return false } catch { return true }
-    }, body), true)
-    await page.evaluate(done => window.mergeHarness.finish('cancelGeneration', {...done, done:true, execution_finished:false}), done)
-    await page.waitForFunction(() => window.mergeHarness.pending.getGenerationProgress?.length === 1)
-    assert.equal(await page.evaluate(() => window.generationTask.generating), true)
-    await page.evaluate(done => window.mergeHarness.finish('getGenerationProgress', done), done)
-    await page.waitForFunction(() => !window.generationTask.generating)
-    await page.evaluate(body => { void window.generationTask.start(body) }, body)
-    await page.waitForFunction(() => window.mergeHarness.pending.startGeneration.length === 2)
-    const next = await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).requestId)
-    assert.notEqual(next, requestId)
-    await page.evaluate(() => window.mergeHarness.finish('startGeneration', {task_id:'old-task'}))
-    await settleRender(page)
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).requestId), next)
-    assert.equal(await page.evaluate(() => window.generationTask.generating), true)
-  })
-
-  for (const replayStatus of [null, 403, 409, 422]) {
-    await taskCase(`task recovery: lost start uses identical UUID and parameters; replay status ${replayStatus}`, async page => {
-      await page.evaluate(({body, replayStatus}) => {
-        const h = window.mergeHarness
-        h.attempts = 0
-        h.backend.startGeneration = () => {
-          if (++h.attempts === 1) throw new TypeError('synthetic lost start')
-          if (replayStatus) throw new window.mergeApiError('synthetic rejection', 'REJECTED', replayStatus)
-          return {task_id:'replayed-task'}
-        }
-        h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not accepted', 'NOT_FOUND', 404) }
-        h.held.getGenerationProgress = true
-        void window.generationTask.start(body).catch(error => { h.startError = error.message })
-      }, {body:{...body, allow_knowledge_only:true}, replayStatus})
-      await page.waitForFunction(status => status ? !!window.mergeHarness.startError : window.mergeHarness.pending.getGenerationProgress?.length === 1, replayStatus)
-      const calls = await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'startGeneration').map(c => c.args[0]))
-      assert.equal(calls.length, 2)
-      assert.deepEqual(calls[0], calls[1])
-      assert.equal(calls[0].allow_knowledge_only, true)
-      if (replayStatus) {
-        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).rejected), true)
-      }
-      await page.evaluate(() => window.generationTask.clear([], null))
-      assert.equal(await page.evaluate(() => localStorage.getItem('mathcraft-generation:A')), null)
-    })
-  }
-
-  for (const cancelDone of [true, false]) {
-    await taskCase(`task cleanup: authoritative survivor IDs with empty questions, cancellation done=${cancelDone}, failed batch retries remainder`, async page => {
-      const ids = Array.from({length:401}, (_, i) => `result-${i}`)
-      await page.evaluate(({operation, done, cancelDone, ids}) => {
-        const h = window.mergeHarness
-        localStorage.setItem('mathcraft-generation:A', JSON.stringify(operation))
-        h.backend.cancelGeneration = () => ({...done, done:cancelDone, execution_finished:cancelDone, question_ids:ids})
-        h.backend.getGenerationProgress = () => done
-        h.deleteCalls = 0
-        h.backend.batchDeleteQuestions = () => { if (++h.deleteCalls === 2) throw new Error('synthetic second batch failure') }
-        h.generation++
-        window.remountMerge()
-      }, {operation:persisted(), done, cancelDone, ids})
-      await page.waitForFunction(() => window.mergeHarness.deleteCalls === 2)
-      await settleRender(page)
-      assert.deepEqual(await page.evaluate(() => window.mergeHarness.deletedIds), ids.slice(0,200))
-      assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).questionIds), ids.slice(200))
-      assert.equal(await page.evaluate(() => window.generationTask.generating), true)
-      await page.evaluate(() => window.generationTask.clear([], null))
-      assert.deepEqual(await page.evaluate(() => window.mergeHarness.deletedIds), ids)
-      assert.equal(await page.evaluate(() => localStorage.getItem('mathcraft-generation:A')), null)
-      assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'cancelGeneration').length), 1)
-    })
-  }
-
-  await taskCase('task recovery scopes pending cleanup and delete callbacks to the original account across remount', async page => {
-    await page.evaluate(operation => {
-      const h = window.mergeHarness
-      localStorage.setItem('mathcraft-generation:A', JSON.stringify(operation))
-      h.held.cancelGeneration = true
-      h.generation++
-      window.remountMerge()
-    }, persisted({questionIds:['saved-result'], sessionId:'saved-session'}))
-    await page.waitForFunction(() => window.mergeHarness.pending.cancelGeneration?.length === 1)
-    await page.evaluate(done => {
-      const h = window.mergeHarness
-      h.user = {...h.user, userId:'B'}
-      h.generation++
-      window.remountMerge()
-      h.finish('cancelGeneration', done)
-    }, done)
-    await settleRender(page)
-    assert.deepEqual(await page.evaluate(() => window.mergeHarness.deletedIds), [])
-    assert.notEqual(await page.evaluate(() => localStorage.getItem('mathcraft-generation:A')), null)
-    await page.evaluate(() => {
-      const h = window.mergeHarness
-      h.user = {...h.user, userId:'A'}
-      h.generation++
-      h.held.cancelGeneration = false
-      window.remountMerge()
-    })
-    await page.waitForFunction(() => localStorage.getItem('mathcraft-generation:A') === null)
-    assert.deepEqual(await page.evaluate(() => window.mergeHarness.deletedIds), ['saved-result'])
-    assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(c => c.name === 'deleteChatSession').args[0]), 'saved-session')
-  })
-
-  for (const kind of ['broken-json', 'incompatible', 'legacy-without-body']) {
-    await taskCase(`task recovery: ${kind} requires explicit reset and preserves the busy gate`, async page => {
-      await page.evaluate(({kind, operation}) => {
-        const h = window.mergeHarness
-        localStorage.setItem('mathcraft-generation:A', kind === 'broken-json' ? '{' : kind === 'incompatible' ? '{}' : JSON.stringify(operation))
-        h.backend.findGenerationRequest = () => { throw new window.mergeApiError('not found', 'NOT_FOUND', 404) }
-        h.generation++
-        window.remountMerge()
-      }, {kind, operation:persisted({taskId:null, body:null})})
-      await page.waitForFunction(() => !!window.generationTask.generationRecoveryError)
-      assert.equal(await page.evaluate(() => window.generationTask.generating), true)
-      await page.getByRole('button', {name:'重置恢复记录', exact:true}).click()
-      await page.getByRole('button', {name:'确定', exact:true}).click()
-      await page.waitForFunction(() => !window.generationTask.generationRecoveryError && !window.generationTask.generating)
-      assert.equal(await page.evaluate(() => localStorage.getItem('mathcraft-generation:A')), null)
-    })
-  }
-
-  for (const remount of [true, false]) {
-    await taskCase(`task cleanup: lost session DELETE accepts only CHAT_SESSION_NOT_FOUND after ${remount ? 'reload' : 'retry'}`, async page => {
-      await page.evaluate(async () => {
-        const h = window.mergeHarness
-        h.backend.deleteChatSession = () => { throw new TypeError('synthetic lost delete') }
-        try { await window.generationTask.clear([], 'saved-session') } catch (error) { h.clearError = error.message }
-      })
-      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).sessionId), 'saved-session')
-      await page.evaluate(async remount => {
-        const h = window.mergeHarness
-        h.backend.deleteChatSession = () => { throw new window.mergeApiError('gone', 'CHAT_SESSION_NOT_FOUND', 404) }
-        if (remount) { h.generation++; window.remountMerge() }
-        else await window.generationTask.clear([], null)
-      }, remount)
-      await page.waitForFunction(() => localStorage.getItem('mathcraft-generation:A') === null)
-      assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'deleteChatSession').length), 2)
-    })
-  }
-
-  await taskCase('task cleanup: unrelated 404 preserves session identity and busy gate for retry', async page => {
-    await page.evaluate(async () => {
-      const h = window.mergeHarness
-      h.backend.deleteChatSession = () => { throw new window.mergeApiError('wrong resource', 'BANK_NOT_FOUND', 404) }
-      try { await window.generationTask.clear([], 'saved-session') } catch (error) { h.clearError = error.code }
-    })
-    assert.equal(await page.evaluate(() => window.mergeHarness.clearError), 'BANK_NOT_FOUND')
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mathcraft-generation:A')).sessionId), 'saved-session')
-    assert.equal(await page.evaluate(() => window.generationTask.generating), true)
-    await page.evaluate(async () => {
-      window.mergeHarness.backend.deleteChatSession = () => {}
-      await window.generationTask.clear([], null)
-    })
-    assert.equal(await page.evaluate(() => localStorage.getItem('mathcraft-generation:A')), null)
-  })
 }

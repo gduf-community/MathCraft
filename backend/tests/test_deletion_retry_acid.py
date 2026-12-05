@@ -22,7 +22,10 @@ def material(client, teacher, db, tmp_path, monkeypatch):
     """仅使用临时原件及假向量服务，不启动入库或读取模型凭据。"""
     bank_id = create_bank(client, teacher)["id"]
     owner = db.query(User).filter_by(account="teacher").one()
-    path = tmp_path / "source.md"
+    upload_root = tmp_path / "uploads"
+    bank_dir = upload_root / bank_id
+    bank_dir.mkdir(parents=True)
+    path = bank_dir / "source.md"
     path.write_text("test source", encoding="utf-8")
     doc = Document(id="retry_doc", bank_id=bank_id, name=path.name, format="MD",
                    size_bytes=path.stat().st_size, storage_path=path.as_posix(),
@@ -32,7 +35,7 @@ def material(client, teacher, db, tmp_path, monkeypatch):
     monkeypatch.setattr(vectorstore, "get_client", lambda: object())
     monkeypatch.setattr(vectorstore, "delete_document_chunks", lambda *args: None)
     monkeypatch.setattr(vectorstore, "delete_bank_collection", lambda *args: None)
-    monkeypatch.setattr(type(settings), "upload_path", lambda self: tmp_path / "uploads")
+    monkeypatch.setattr(type(settings), "upload_path", lambda self: upload_root)
     return bank_id, doc.id, path
 
 
@@ -225,7 +228,7 @@ def test_mutation_rechecks_state_after_dependency_before_gate(
     assert background.tasks == []
     assert db.query(Document).filter_by(bank_id=bank_id).count() == 1
     assert db.get(Document, doc_id).status == ("deleting" if change.endswith("delete") else "ready")
-    assert not list(settings.upload_path().rglob("*.md"))
+    assert list(settings.upload_path().rglob("*.md")) == [path]
     assert path.exists()
     if change == "bank_delete":
         operation = db.query(DeletionOperation).one()
@@ -239,7 +242,7 @@ def test_upload_failure_rolls_back_sql_and_removes_partial_file(
     client, teacher, db, material, monkeypatch, failure,
 ):
     """写文件中途失败及 SQL 提交失败均不得遗留未登记原件或后台任务。"""
-    bank_id, _, _ = material
+    bank_id, _, path = material
     owner = db.query(User).filter_by(account="teacher").one()
     background = BackgroundTasks()
     original = Path.write_bytes
@@ -262,6 +265,6 @@ def test_upload_failure_rolls_back_sql_and_removes_partial_file(
     finally:
         if failure == "commit":
             event.remove(db, "before_commit", fail_commit)
-    assert not list(settings.upload_path().rglob("*.md"))
+    assert list(settings.upload_path().rglob("*.md")) == [path]
     assert background.tasks == []
     assert db.query(Document).filter_by(bank_id=bank_id).count() == 1

@@ -39,13 +39,18 @@ class SymbolicResult:
     _comparison: tuple[str, tuple[str, ...]] | None = field(default=None, repr=False, compare=False)
 
 
+def supports_symbolic_input(stem: str, kind: str) -> bool:
+    """Check the verifier's input bounds before requesting symbolic evidence."""
+    return kind in {"single", "multiple", "blank", "compute"} and _bounded(stem)
+
+
 def solve_symbolic(
     stem: str, kind: str, cancel_check: CancellationCheck | None = None,
 ) -> SymbolicResult:
     """Solve a supported complete stem using exact arithmetic in an isolated worker."""
     if cancel_check is not None and cancel_check():
         return SymbolicResult("timeout")
-    if kind not in {"single", "multiple", "blank", "compute"} or not _bounded(stem):
+    if not supports_symbolic_input(stem, kind):
         return SymbolicResult("unsupported")
     return _run((stem, kind), None, (), cancel_check)
 

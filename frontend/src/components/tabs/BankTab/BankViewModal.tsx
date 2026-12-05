@@ -1,5 +1,6 @@
 /** 题库查看弹窗：浏览信息、成员权限和文档操作。 */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { SetStateAction } from 'react'
 import {
   Ban,
   Download,
@@ -33,18 +34,30 @@ export default function BankViewModal({
 }) {
   const { showToast } = useApp()
   const [docs, setDocs] = useState(bank.docs)
-  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocs, onChanged)
+  const documentVersion = useRef(0)
+  const setDocsWithVersion = useCallback((next: SetStateAction<BankDoc[]>) => {
+    documentVersion.current += 1
+    setDocs(next)
+  }, [])
   const [preview, setPreview] = useState<BankDoc | null>(null)
   const session = useRef(getSessionGeneration())
   const roleLabel = bank.myRole === 'creator' ? '创建者' : bank.myRole === 'editor' ? '可编辑' : '只读'
   const canUpload = bank.canUpload
+  const refreshDocs = useCallback(async () => {
+    const version = documentVersion.current
+    try {
+      const fresh = await bankApi.getBankDetail(bank.id)
+      assertCurrentSession(session.current)
+      if (version !== documentVersion.current) return
+      setDocsWithVersion(fresh.docs)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
+    }
+  }, [bank.id, setDocsWithVersion, showToast])
+  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, onChanged)
   const { start, busy: uploading } = useDocUpload(bank.id, () => {
     onChanged()
-    void bankApi.getBankDetail(bank.id).then((fresh) => {
-      assertCurrentSession(session.current)
-      setDocs(fresh.docs)
-    })
-      .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+    void refreshDocs()
   }, showToast)
 
   const processing = docs.some((doc) => doc.status && !['ready', 'failed', 'deleting'].includes(doc.status))
@@ -52,14 +65,10 @@ export default function BankViewModal({
     if (!processing) return
     const timer = window.setInterval(() => {
       if (session.current !== getSessionGeneration()) return
-      void bankApi.getBankDetail(bank.id).then((fresh) => {
-        assertCurrentSession(session.current)
-        setDocs(fresh.docs)
-      })
-        .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+      void refreshDocs()
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [bank.id, processing, showToast])
+  }, [processing, refreshDocs])
 
   const close = () => {
     if (uploading) {
@@ -227,13 +236,15 @@ export default function BankViewModal({
                       try {
                         const queued = await bankApi.reprocessDoc(bank.id, d.id)
                         assertCurrentSession(session.current)
-                        setDocs(previous => previous.map(doc => doc.id === d.id
+                        setDocsWithVersion(previous => previous.map(doc => doc.id === d.id
                           ? { ...doc, ...queued, errorMessage: null, ocrStatus: null } : doc))
                         onChanged()
                         showToast(`「${d.name}」已重新排队解析`, 'success')
+                        const version = documentVersion.current
                         const fresh = await bankApi.getBankDetail(bank.id)
                         assertCurrentSession(session.current)
-                        setDocs(fresh.docs)
+                        if (version !== documentVersion.current) return
+                        setDocsWithVersion(fresh.docs)
                       } catch (err) {
                         showToast(err instanceof Error ? err.message : '重新解析失败', 'error')
                       }

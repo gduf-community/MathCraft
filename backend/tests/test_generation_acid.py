@@ -1,7 +1,5 @@
 """出题与对话的 SQL 权威、取消和事务边界回归。"""
 import json
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -11,11 +9,9 @@ from sqlalchemy import event
 from app.api import chat
 from app.db import SessionLocal
 from app.errors import AppError
-from app.models import Bank, BankMember, ChatMessage, ChatSession, Document, GenerationBatch
+from app.models import ChatMessage, ChatSession, Document, GenerationBatch
 from app.models import Question as QuestionRow
 from app.models.base import new_id
-from app.models.generation_task import GenerationTask
-from app.schemas.api import GenerateStartBody
 from app.schemas.question import Question
 from app.services import cache, generation, question_review
 from conftest import create_bank
@@ -49,25 +45,6 @@ def session_for(client, teacher, body):
     return response.json()["session_id"]
 
 
-def test_ownerless_cache_never_grants_progress(client, teacher):
-    cache.get_redis().hset(generation._task_key("orphan"), mapping={"status": "done"})
-    assert generation.read_task("orphan", user_id="another-user") is None
-
-
-def test_progress_cache_failure_is_nonblocking(client, teacher, db, monkeypatch):
-    user_id, body = resources(client, teacher, db)
-    task = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    task.status = "running"
-    db.commit()
-
-    def fail():
-        raise RedisError("fake-cache-unavailable")
-
-    monkeypatch.setattr(cache, "get_redis", fail)
-    generation._write_progress(task.id, 20, "处理中", run_id=task.run_id)
-    assert generation.read_task(task.id, user_id)["progress"] == 20
-
-
 def test_canceled_chat_never_persists_turn(client, teacher, db, monkeypatch):
     _, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
@@ -96,16 +73,6 @@ def one_question():
                     answer="A", analysis="测试解析", knowledgePoint="导数")
 
 
-def fake_generation(monkeypatch, hook=None):
-    def generate(*args, **kwargs):
-        if hook:
-            hook()
-        return [one_question()]
-
-    monkeypatch.setattr(generation, "get_hyde", lambda *a, **k: None)
-    monkeypatch.setattr(generation.question_gen, "generate_questions", generate)
-
-
 def fake_chat(monkeypatch, hook=None, questions=False):
     def run(ctx):
         if hook:
@@ -121,53 +88,9 @@ def fake_chat(monkeypatch, hook=None, questions=False):
     monkeypatch.setattr(chat, "get_skill", lambda mode: SimpleNamespace(run=run))
 
 
-def test_acceptance_commits_before_dispatch_and_redis_loss_cannot_release_gate(
-    client, teacher, db, monkeypatch,
-):
-    user_id, body = resources(client, teacher, db)
-
-    def queued(task_id, owner, api_key, request, **kwargs):
-        with SessionLocal() as other:
-            row = other.get(GenerationTask, task_id)
-            assert row.user_id == owner == user_id
-            assert row.status == "queued"
-            assert row.run_id == kwargs["run_id"]
-
-    monkeypatch.setattr(generation, "run_generation_task", queued)
-    first = client.post("/api/generate/start", headers=teacher, json=body)
-    assert first.status_code == 202, first.text
-    task_id = first.json()["task_id"]
-    cache.get_redis().flushall()
-    second = client.post("/api/generate/start", headers=teacher, json=body)
-    assert second.status_code == 409
-    assert second.json()["detail"]["code"] == "GENERATION_BUSY"
-    assert generation.read_task(task_id, user_id)["done"] is False
-    assert generation.read_task(task_id, "wrong-owner") is None
-    assert generation.read_task(task_id) is None
-
-
-def test_parallel_acceptance_is_serialized_by_sql_user_row(client, teacher, db):
-    user_id, body = resources(client, teacher, db)
-    barrier = Barrier(2)
-
-    def accept():
-        with SessionLocal() as other:
-            barrier.wait(timeout=5)
-            try:
-                return generation.accept_task(other, user_id, GenerateStartBody(**body)).id
-            except AppError as exc:
-                return exc.code
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: accept(), range(2)))
-    assert results.count("GENERATION_BUSY") == 1
-    db.expire_all()
-    assert db.query(GenerationTask).filter_by(user_id=user_id).count() == 1
-
-
 def test_persist_batch_commit_false_defers_visibility_and_rollback(client, teacher, db):
     user_id, body = resources(client, teacher, db)
-    params = generation.build_params(GenerateStartBody(**body))
+    params = generation.build_params_from_slots(body, body["bank_id"], body["document_id"])
     batch = generation.persist_batch(
         db, user_id, body["bank_id"], body["document_id"], "parametric", params, None,
         [one_question()], commit=False,
@@ -176,105 +99,6 @@ def test_persist_batch_commit_false_defers_visibility_and_rollback(client, teach
         assert other.get(GenerationBatch, batch.id) is None
     db.rollback()
     assert db.query(GenerationBatch).count() == db.query(QuestionRow).count() == 0
-
-
-def test_task_succeeds_without_redis_and_cannot_execute_twice(client, teacher, db, monkeypatch):
-    user_id, body = resources(client, teacher, db)
-    calls = []
-    fake_generation(monkeypatch, lambda: calls.append(1))
-
-    def unavailable():
-        raise RedisError("fake-redis-unavailable")
-
-    monkeypatch.setattr(cache, "get_redis", unavailable)
-    task = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    for _ in range(2):
-        generation.run_generation_task(task.id, user_id, "fake-test-key",
-                                       GenerateStartBody(**body), run_id=task.run_id)
-    result = generation.read_task(task.id, user_id)
-    assert result["done"] and result["error"] is None and result["progress"] == 100
-    assert len(result["questions"]) == 1
-    db.expire_all()
-    assert db.query(GenerationBatch).count() == db.query(QuestionRow).count() == len(calls) == 1
-
-
-def test_old_task_token_cannot_extend_or_release_successor_lease(client):
-    r = cache.get_redis()
-    assert generation.acquire_lock("owner", "old-task:old-run")
-    r.delete(cache.PREFIX_GEN_LOCK.format(user_id="owner"))
-    assert generation.acquire_lock("owner", "new-task:new-run")
-    assert not generation.renew_lock("owner", "old-task:old-run")
-    assert not generation.release_lock("owner", "old-task:old-run")
-    assert r.get(cache.PREFIX_GEN_LOCK.format(user_id="owner")) == "new-task:new-run"
-    assert generation.renew_lock("owner", "new-task:new-run")
-    assert generation.release_lock("owner", "new-task:new-run")
-
-
-@pytest.mark.parametrize("change", ["document", "bank", "membership", "run"])
-def test_task_revalidates_after_model_before_final_write(
-    client, teacher, db, monkeypatch, change,
-):
-    user_id, body = resources(client, teacher, db)
-    task = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    task_id, original_run = task.id, task.run_id
-
-    def invalidate():
-        with SessionLocal() as other:
-            if change == "document":
-                other.delete(other.get(Document, body["document_id"]))
-            elif change == "bank":
-                other.get(Bank, body["bank_id"]).status = "deleted"
-            elif change == "membership":
-                other.query(BankMember).filter_by(bank_id=body["bank_id"], user_id=user_id).delete()
-            else:
-                other.get(GenerationTask, task_id).run_id = new_id("run")
-            other.commit()
-
-    fake_generation(monkeypatch, invalidate)
-    generation.run_generation_task(task_id, user_id, "fake-test-key", GenerateStartBody(**body),
-                                   run_id=original_run)
-    db.expire_all()
-    assert db.query(GenerationBatch).count() == db.query(QuestionRow).count() == 0
-    assert db.get(GenerationTask, task_id).status == ("running" if change == "run" else "failed")
-
-
-def test_task_batch_and_done_state_rollback_together(client, teacher, db, monkeypatch):
-    user_id, body = resources(client, teacher, db)
-    task = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    fake_generation(monkeypatch)
-    original = generation.persist_batch
-
-    def fail_after_flush(*args, **kwargs):
-        assert kwargs["commit"] is False
-        original(*args, **kwargs)
-        raise RuntimeError("fake-commit-boundary-failure")
-
-    monkeypatch.setattr(generation, "persist_batch", fail_after_flush)
-    generation.run_generation_task(task.id, user_id, "fake-test-key", GenerateStartBody(**body),
-                                   run_id=task.run_id)
-    db.expire_all()
-    assert db.query(GenerationBatch).count() == db.query(QuestionRow).count() == 0
-    assert db.get(GenerationTask, task.id).status == "failed"
-    assert generation.read_task(task.id, user_id)["batch_id"] is None
-
-
-def test_restart_marks_tasks_and_chat_interrupted_without_models(client, teacher, db, monkeypatch):
-    user_id, body = resources(client, teacher, db)
-    task = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    session_id = session_for(client, teacher, body)
-    started = chat._begin_run(db, session_id, user_id)
-    run_id = started.run_id
-    calls = []
-    fake_generation(monkeypatch, lambda: calls.append(1))
-    generation.recover_interrupted_generation()
-    db.expire_all()
-    assert db.get(GenerationTask, task.id).status == "interrupted"
-    assert db.get(ChatSession, session_id).run_status == "interrupted"
-    assert chat._is_canceled(session_id, run_id)
-    assert generation.read_task(task.id, user_id)["done"]
-    assert calls == []
-    retry = generation.accept_task(db, user_id, GenerateStartBody(**body))
-    assert retry.id != task.id
 
 
 def test_chat_uses_sql_slots_mode_and_pending_even_with_stale_redis(client, teacher, db, monkeypatch):
@@ -402,51 +226,29 @@ def test_canceled_old_response_cannot_overwrite_new_completed_turn(client, teach
     assert session.run_status == "done"
 
 
-@pytest.mark.parametrize("route", ["async", "sync", "chat"])
-def test_successful_results_remain_readable_with_sql_state(
-    client, teacher, db, monkeypatch, route,
-):
+def test_successful_chat_results_remain_readable_with_sql_state(client, teacher, db, monkeypatch):
     user_id, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
-    fake_generation(monkeypatch)
     fake_chat(monkeypatch, questions=True)
-    if route == "chat":
-        def unavailable():
-            raise RedisError("fake-redis-unavailable")
 
-        monkeypatch.setattr(cache, "get_redis", unavailable)
-        response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                               json={"message": "出题"})
-        assert response.status_code == 200, response.text
-        batch_id = response.json()["batch_id"]
-        assert len(response.json()["questions"]) == 1
-    elif route == "async":
-        response = client.post("/api/generate/start", headers=teacher, json=body)
-        assert response.status_code == 202, response.text
-        task_id = response.json()["task_id"]
-        cache.get_redis().flushall()
-        progress = client.get(f"/api/generate/progress/{task_id}", headers=teacher)
-        assert progress.status_code == 200, progress.text
-        assert progress.json()["done"] and not progress.json()["error"]
-        batch_id = progress.json()["batch_id"]
-        assert len(progress.json()["questions"]) == 1
-        assert generation.read_task(task_id, user_id)["batch_id"] == batch_id
-    else:
-        response = client.post("/api/generate", headers=teacher, json=body)
-        assert response.status_code == 200, response.text
-        assert len(response.json()) == 1
-        batch_id = db.query(GenerationBatch).one().id
+    def unavailable():
+        raise RedisError("fake-redis-unavailable")
+
+    monkeypatch.setattr(cache, "get_redis", unavailable)
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "出题"})
+    assert response.status_code == 200, response.text
+    batch_id = response.json()["batch_id"]
+    assert len(response.json()["questions"]) == 1
     db.expire_all()
     assert db.query(GenerationBatch).filter_by(id=batch_id, user_id=user_id).count() == 1
     assert db.query(QuestionRow).filter_by(batch_id=batch_id).count() == 1
-    if route == "chat":
-        assert db.query(ChatMessage).filter_by(session_id=session_id).count() == 2
-        assert db.get(ChatSession, session_id).run_status == "done"
-        assert json.loads(db.get(ChatSession, session_id).slot_state_json)["scope"] == "导数"
+    assert db.query(ChatMessage).filter_by(session_id=session_id).count() == 2
+    assert db.get(ChatSession, session_id).run_status == "done"
+    assert json.loads(db.get(ChatSession, session_id).slot_state_json)["scope"] == "导数"
 
 
-@pytest.mark.parametrize("path", ["/api/generate", "/api/chat/sessions/{session_id}/messages"])
-def test_sync_and_chat_final_write_reject_deleted_document(client, teacher, db, monkeypatch, path):
+def test_chat_final_write_rejects_deleted_document(client, teacher, db, monkeypatch):
     _, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
 
@@ -455,10 +257,9 @@ def test_sync_and_chat_final_write_reject_deleted_document(client, teacher, db, 
             other.delete(other.get(Document, body["document_id"]))
             other.commit()
 
-    fake_generation(monkeypatch, remove)
     fake_chat(monkeypatch, remove, questions=True)
-    response = client.post(path.format(session_id=session_id), headers=teacher,
-                           json=body if path == "/api/generate" else {"message": "出题"})
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "出题"})
     assert response.status_code == 404, response.text
     db.expire_all()
     assert db.query(GenerationBatch).count() == db.query(ChatMessage).count() == 0

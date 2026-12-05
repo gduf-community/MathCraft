@@ -1,59 +1,16 @@
 """出题、题目、收藏、对话的请求模型。"""
 import base64
 from binascii import Error as Base64Error
-from collections import Counter
 from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from app.schemas.question import (
     Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
     QuestionClassification, QuestionProvenance, QuestionType, SourceMode,
 )
-
-
-class TypeCountBody(BaseModel):
-    type: str = Field(pattern="^(single|multiple|judge|blank|compute|essay)$")
-    # 高压长任务：单题型上限放宽到 100，与 TypeCount 一致
-    count: int = Field(ge=1, le=100)
-    # 题型级难度；缺省回退整体 difficulty
-    difficulty: Difficulty | None = None
-
-
-def _new_generation_schema(schema: dict) -> None:
-    """新建请求须显式选择来源，历史任务解析仍使用旧默认值。"""
-    schema["required"].append("source_mode")
-    schema["properties"]["source_mode"].pop("default", None)
-
-
-class GenerateStartBody(BaseModel):
-    model_config = ConfigDict(json_schema_extra=_new_generation_schema)
-
-    request_id: UUID | None = None
-    # 新前端使用 bank_id / document_id；旧前端仍可只传 kb_id / doc_id
-    bank_id: str = Field(default="", max_length=40)
-    document_id: str = Field(default="", max_length=40)
-    types: list[TypeCountBody] = Field(min_length=1)
-    difficulty: Difficulty = Difficulty.mid
-    scope: str = Field(default="", max_length=512)
-    source_mode: SourceMode = "variant_data"
-    allow_knowledge_only: bool = Field(default=False, description="缺少母题时明确选择仅按知识点创新，可从变式切换为全新命题")
-    original_shortage_choice: OriginalShortageChoice | None = None
-    original_shortage_request_id: UUID | None = None
-    existing_stems: list[str] = Field(default=[], max_length=200)
-    existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
-    doc_name: str = Field(default="", max_length=255)
-    # 兼容旧前端的字段名
-    kb_id: str | None = None
-    doc_id: str | None = None
-
-
-class GenerateTaskResponse(BaseModel):
-    """可恢复的参数化任务标识。"""
-
-    task_id: str
 
 
 class GenerationReviewGroup(BaseModel):
@@ -66,103 +23,6 @@ class GenerationReviewGroup(BaseModel):
     missing: int
     rejections: dict[str, int]
     generation_events: dict[str, int]
-
-
-class GenerationReviewStats(BaseModel):
-    """生成审核的计数摘要。"""
-
-    duplicates: int
-    repaired: int
-    regenerated: int
-    solved: int
-    groups: list[GenerationReviewGroup] | None = None
-
-    @field_validator("groups")
-    @classmethod
-    def _merge_equivalent_groups(
-        cls, groups: list[GenerationReviewGroup] | None,
-    ) -> list[GenerationReviewGroup] | None:
-        """Add the old high and top-tier quotas when both map to high."""
-        if groups is None:
-            return None
-        by_tier: dict[tuple[QuestionType, Difficulty], GenerationReviewGroup] = {}
-        for group in groups:
-            key = (group.type, group.difficulty)
-            if previous := by_tier.get(key):
-                rejections = Counter(previous.rejections)
-                rejections.update(group.rejections)
-                events = Counter(previous.generation_events)
-                events.update(group.generation_events)
-                group = group.model_copy(update={
-                    "requested": previous.requested + group.requested,
-                    "delivered": previous.delivered + group.delivered,
-                    "missing": previous.missing + group.missing,
-                    "rejections": dict(rejections),
-                    "generation_events": dict(events),
-                })
-            by_tier[key] = group
-        return list(by_tier.values())
-
-
-class GenerateSyncResult(BaseModel):
-    """Opt-in audited result for the legacy synchronous endpoint."""
-
-    questions: list[Question]
-    review: GenerationReviewStats
-
-
-class GenerationError(BaseModel):
-    """脱敏任务错误及原题不足提示。"""
-
-    message: str
-
-
-class GenerationParentError(GenerationError):
-    """Generation needs a parent or explicit permission to use knowledge points."""
-
-    kind: Literal["parent_required"]
-
-
-class GenerationConfirmationError(GenerationError):
-    """原题数量不足时的结构化确认信息。"""
-
-    kind: str
-    available: int
-    requested: int
-    original_shortage: OriginalShortage | None = None
-    original_shortage_request_id: UUID | None = None
-
-
-class GenerateShortageDetail(GenerationConfirmationError):
-    """Synchronous shortage and its confirmation reference."""
-
-    code: Literal["NEED_CONFIRM"]
-
-
-class GenerateShortageResponse(BaseModel):
-    """Business error returned by synchronous original-question generation."""
-
-    detail: GenerateShortageDetail
-
-
-class GenerateProgressResponse(BaseModel):
-    """业务状态和执行退出分别报告，done 代表两者均已结束。"""
-
-    status: Literal["queued", "running", "canceling", "canceled", "done", "failed", "interrupted"]
-    execution_finished: bool
-    progress: int
-    stage: str
-    done: bool
-    batch_id: str | None
-    questions: list[Question]
-    review: GenerationReviewStats | None
-    error: GenerationConfirmationError | GenerationParentError | GenerationError | None
-
-
-class GenerateCancellationResponse(GenerateProgressResponse):
-    """取消后仍存在的本任务题目 ID，供清空覆盖部分删除批次。"""
-
-    question_ids: list[str]
 
 
 class QuestionUpdateBody(BaseModel):
@@ -310,6 +170,13 @@ class ChatSessionDetailResponse(BaseModel):
     )
 
 
+class ChatOriginalShortageConfirmation(BaseModel):
+    """绑定到待确认助手消息的原题缺额选择。"""
+
+    message_id: str = Field(min_length=1, max_length=40)
+    choice: OriginalShortageChoice
+
+
 class ChatMessageMetadata(BaseModel):
     """对话消息参数，可与 multipart 文件或已保存附件配合使用。"""
 
@@ -317,10 +184,11 @@ class ChatMessageMetadata(BaseModel):
     revision_version: int | None = Field(default=None, ge=0)
     retry_of: UUID | None = None
     source_clarification_id: UUID | None = None
+    original_shortage_confirmation: ChatOriginalShortageConfirmation | None = None
     mode_suggestion_id: UUID | None = None
     source_mode: SourceMode | None = None
     message: str = Field(
-        default="", max_length=2048, description="消息文本；发送附件、重试或回答取材追问时可为空",
+        default="", max_length=2048, description="消息文本；发送附件、重试或提交结构化确认时可为空",
     )
     existing_stems: list[str] = Field(default=[], max_length=200)
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, max_length=200)
@@ -364,7 +232,13 @@ class ChatMessageBody(ChatMessageMetadata):
 
     @model_validator(mode="after")
     def require_content(self) -> Self:
-        """新 JSON 轮次必须包含正文或图片。"""
+        """新 JSON 轮次必须包含消息内容、重试标识或结构化动作。"""
+        if self.original_shortage_confirmation is not None and (
+            self.request_id is None or self.message.strip() or self.images or self.retry_of
+            or self.switch_only or self.source_mode is not None or self.source_clarification_id
+            or self.mode_suggestion_id or self.revision_version is not None
+        ):
+            raise ValueError("原题缺额确认需要请求标识、卡片消息标识和单个选择")
         if self.source_clarification_id is not None and (
             self.request_id is None or self.source_mode is None or self.message.strip()
             or self.images or self.retry_of or self.switch_only or self.mode_suggestion_id
@@ -377,7 +251,8 @@ class ChatMessageBody(ChatMessageMetadata):
         ):
             raise ValueError("接受模式建议需要请求标识、建议标识和目标模式")
         if not (self.message.strip() or self.images or self.retry_of
-                or self.source_clarification_id or self.mode_suggestion_id):
+                or self.source_clarification_id or self.mode_suggestion_id
+                or self.original_shortage_confirmation):
             raise ValueError("请提供消息文本或图片")
         return self
 
@@ -427,6 +302,13 @@ class ChatSavedQuestion(BaseModel):
     batch_id: str
     created_at: datetime
     updated_at: AwareDatetime | None = None
+
+
+class LatestGenerationBatch(BaseModel):
+    """The latest visible batch and its saved questions, or an empty result."""
+
+    batch_id: str | None
+    questions: list[ChatSavedQuestion]
 
 
 class ChatQuestionRevision(BaseModel):

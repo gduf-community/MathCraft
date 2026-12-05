@@ -199,13 +199,7 @@ def test_openapi_validation_error_matches_redacted_http_detail(client):
             if error is not None:
                 schema = error["content"]["application/json"]["schema"]
                 errors.append((path, method))
-                validation = {"$ref": "#/components/schemas/ErrorResponse"}
-                if (path, method) == ("/api/generate", "post"):
-                    assert schema["anyOf"] == [
-                        validation, {"$ref": "#/components/schemas/GenerateShortageResponse"},
-                    ]
-                else:
-                    assert schema == validation, (path, method)
+                assert schema == {"$ref": "#/components/schemas/ErrorResponse"}, (path, method)
     assert errors
     components = spec["components"]["schemas"]
     detail = components["ErrorResponse"]["properties"]["detail"]

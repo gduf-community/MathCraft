@@ -20,6 +20,8 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
+from app.api import documents as document_api
+from app.config import settings
 from app.db import Base, FTS_CREATE_SQL, SessionLocal
 from app.deps import resolve_bank_access
 from app.errors import AppError
@@ -96,6 +98,7 @@ def test_only_native_not_found_is_idempotent(monkeypatch, snapshot):
 
     monkeypatch.setattr(vectorstore, "_client", SimpleNamespace(
         get_collection=missing, get_or_create_collection=missing, delete_collection=missing,
+        list_collections=list,
     ))
     assert vectorstore.search("bank_missing", [1.0, 0.0], 1) == []
     assert vectorstore.count_question_chunks("bank_missing", "doc") == []
@@ -114,6 +117,7 @@ def test_vector_operations_propagate_failures(monkeypatch, snapshot, operation):
     monkeypatch.setattr(vectorstore, "_client", SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, delete_collection=fail,
+        list_collections=list,
         get_max_batch_size=lambda: 128,
     ))
     with pytest.raises(vectorstore.VectorStoreError) as error:
@@ -263,6 +267,7 @@ def document_store(monkeypatch):
     client = SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, heartbeat=lambda: 1,
+        list_collections=list,
         get_max_batch_size=lambda: 128,
     )
     monkeypatch.setattr(vectorstore, "_client", client)
@@ -452,6 +457,43 @@ def test_reprocess_clears_stale_database_and_cache_state(
     assert cached["progress"] == "0"
 
 
+@pytest.mark.parametrize("failure", ["configuration", "scheduling"])
+@pytest.mark.parametrize("initial_status", ["ready", "failed"])
+def test_reprocess_acceptance_failure_is_immediately_retryable(
+    client, teacher, db, monkeypatch, document_store, isolated_redis, failure, initial_status,
+):
+    """受理失败保留已有状态，下一次请求无需重启即可重新解析。"""
+    bank_id = create_bank(client, teacher)["id"]
+    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
+    doc = db.get(Document, doc_id)
+    doc.status = initial_status
+    doc.error_message = "previous attempt"
+    db.commit()
+    url = f"/api/banks/{bank_id}/documents/{doc_id}"
+    before = client.get(url, headers=teacher).json()
+    key = cache.PREFIX_INGEST_TASK.format(document_id=doc_id)
+    cached_before = isolated_redis.hgetall(key)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("test-only acceptance failure")
+
+    with monkeypatch.context() as fault:
+        if failure == "configuration":
+            fault.setattr(document_api, "get_effective_deepseek_key", fail)
+        else:
+            fault.setattr(BackgroundTasks, "add_task", fail)
+        http = TestClient(fastapi_app, raise_server_exceptions=False)
+        assert http.post(f"{url}/reprocess", headers=teacher).status_code == 500
+
+    assert client.get(url, headers=teacher).json() == before
+    assert isolated_redis.hgetall(key) == cached_before
+    accepted = client.post(f"{url}/reprocess", headers=teacher)
+    assert accepted.status_code == 202, accepted.text
+    published = client.get(url, headers=teacher).json()
+    assert published["status"] == "ready"
+    assert published["original_version"] != before["original_version"]
+
+
 @pytest.mark.parametrize("method", ["hset", "expire"])
 @pytest.mark.parametrize("initial_status", ["ready", "failed"])
 def test_reprocess_cache_outage_still_schedules_ingestion_and_allows_retry(
@@ -570,11 +612,11 @@ def test_restart_recovers_published_document_for_generation(client, teacher, db)
         assert status["ocr_status"] == "failed"
         assert "中断" in status["error_message"]
         assert status["simplified_version"] == old_version
-        response = restarted.post("/api/generate/start", headers=teacher, json={
-            "bank_id": bank_id, "document_id": doc_id, "source_mode": "variant_data",
-            "types": [{"type": "single", "count": 1}], "scope": "导数",
-        })
-        assert response.status_code == 202
+        from app.services.generation import validate_resources
+
+        owner_id = restarted.get("/api/auth/me", headers=teacher).json()["user"]["id"]
+        usable = validate_resources(db, owner_id, bank_id, doc_id)
+        assert usable.simplified_version == old_version
 
 
 def test_reprocess_vector_write_failure_preserves_existing_search(
@@ -837,40 +879,6 @@ def test_delete_sql_commit_failure_preserves_file_and_can_retry(
     assert not path.exists()
 
 
-@pytest.mark.parametrize("failure", ["vector", "embedding"])
-def test_sync_generation_uses_global_safe_service_handler(
-    client, teacher, monkeypatch, failure,
-):
-    """同步出题未捕获的服务异常由应用统一返回安全 503。"""
-    from app.services.rag import question_gen
-
-    bank_id = create_bank(client, teacher)["id"]
-    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
-    assert client.put("/api/users/me/model-settings", headers=teacher, json={
-        "deepseek_api_key": "fake-deepseek-only-for-isolated-tests",
-    }).status_code == 200
-
-    def fail_service(*args, **kwargs):
-        message = f"{_FAKE_PRIVATE} {_FAKE_SECRET} fake-private-body"
-        if failure == "vector":
-            raise vectorstore.VectorStoreError("read", message)
-        raise embeddings.EmbeddingError(message, "server")
-
-    monkeypatch.setattr(question_gen, "generate_questions", fail_service)
-    with TestClient(fastapi_app, raise_server_exceptions=False) as http:
-        response = http.post("/api/generate", headers=teacher, json={
-            "bank_id": bank_id, "document_id": doc_id, "source_mode": "original",
-            "types": [{"type": "single", "count": 1}],
-        })
-    assert response.status_code == 503
-    assert response.headers["cache-control"] == "no-store"
-    expected = "VECTOR_STORE_UNAVAILABLE" if failure == "vector" else "EMBEDDING_UNAVAILABLE"
-    assert response.json()["detail"]["code"] == expected
-    assert response.json()["detail"]["message"]
-    for private in (_FAKE_PRIVATE, _FAKE_SECRET, "fake-private-body"):
-        assert private not in response.text
-
-
 def test_download_contract_declares_binary_media_and_safe_errors():
     """从实时应用生成 schema 核对声明，不修改生成的契约文件。"""
     fastapi_app.openapi_schema = None
@@ -913,7 +921,11 @@ def wal_delete_store(tmp_path, monkeypatch, document_store):
 
     sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     Base.metadata.create_all(engine)
-    path = tmp_path / "failed.md"
+    upload_root = tmp_path / "uploads"
+    bank_dir = upload_root / "wal_bank"
+    bank_dir.mkdir(parents=True)
+    monkeypatch.setattr(type(settings), "upload_path", lambda self: upload_root)
+    path = bank_dir / "failed.md"
     path.write_bytes(b"fake document with stale chunks")
     with sessions() as db:
         db.add(User(id="wal_user", account="wal_teacher", password_hash="fake-hash",

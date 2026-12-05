@@ -1,5 +1,6 @@
 """题库与成员接口（v2 文档 5.3）。学生与教师共用，差异只来自题库内角色。"""
 from datetime import datetime, timezone
+from typing import NoReturn
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from sqlalchemy import and_, exists, or_, update
@@ -97,8 +98,8 @@ def create_bank_with_document(
     return {"bank": bank_service.bank_payload(db, bank, user), "document": document}
 
 
-@router.post("/join")
-def join_bank_by_code():
+@router.post("/join", status_code=404, response_model=ErrorResponse, deprecated=True)
+def join_bank_by_code() -> NoReturn:
     """知识库／题库不再通过编号加入。"""
     raise AppError("BANK_JOIN_DISABLED", "请联系题库创建者添加成员", status_code=404)
 

@@ -3,7 +3,9 @@ from collections.abc import Callable
 import json
 import logging
 from pathlib import Path
+import re
 import secrets
+import shutil
 import sqlite3
 from time import sleep
 from typing import TypeVar
@@ -173,28 +175,68 @@ def create_bank(db: Session, user: User, name: str, *, commit: bool = True) -> B
     return bank
 
 
+def _checked_artifact(root: Path, path: Path) -> Path:
+    """Check ownership without following aliases into another resource's files."""
+    resolved_root = root.resolve()
+    lexical_root = root if path.is_relative_to(root) else resolved_root
+    relative = path.relative_to(lexical_root)
+    expected = resolved_root / relative
+    if not relative.parts or ".." in relative.parts or path.resolve() != expected:
+        raise ValueError("invalid deletion artifact path")
+    return expected
+
+
+def _artifact_directory(root: Path, resource_id: str) -> Path:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", resource_id):
+        raise ValueError("invalid deletion resource ID")
+    directory = root / resource_id
+    _checked_artifact(root, directory)
+    return directory
+
+
 def _document_paths(doc: Document) -> list[str]:
-    """记录当前产物及扫描件原件，SQL 删除成功后才允许清理。"""
-    from app.services.documents import original_upload_path
+    """Capture upload artifacts before SQL removes the document row."""
+    bank_dir = _artifact_directory(settings.upload_path(), doc.bank_id)
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", doc.id):
+        raise ValueError("invalid document ID")
+    simplified = bank_dir / f"{doc.id}_simplified.md"
+    return [
+        doc.storage_path, (bank_dir / f"{doc.id}.pdf").as_posix(), simplified.as_posix(),
+        simplified.with_suffix(".manifest.json").as_posix(),
+        *(path.as_posix() for path in bank_dir.glob(f"{doc.id}_src_*.md")),
+    ]
 
-    paths = [doc.storage_path]
-    original = original_upload_path(doc)
-    if original is not None:
-        paths.append(original["rel"])
-    simplified = settings.upload_path() / doc.bank_id / f"{doc.id}_simplified.md"
-    paths.extend((simplified.as_posix(), simplified.with_suffix(".manifest.json").as_posix()))
-    paths.extend(path.as_posix() for path in simplified.parent.glob(f"{doc.id}_src_*.md"))
-    return paths
 
-
-def _deletion_record(operation: DeletionOperation) -> tuple[list[str], dict]:
-    """兼容旧路径数组；新记录额外保留原列表的最少展示信息。"""
-    value = json.loads(operation.paths_json)
-    paths = value.get("paths") if isinstance(value, dict) else value
-    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+def _deletion_record(operation: DeletionOperation) -> dict:
+    """Normalize legacy path arrays and reject invalid recovery records."""
+    try:
+        value = json.loads(operation.paths_json)
+    except json.JSONDecodeError as exc:
+        raise AppError("DELETION_PENDING", "删除文件记录无效，请检查恢复任务", 503) from exc
+    record = value if isinstance(value, dict) else {"paths": value}
+    paths = record.get("paths")
+    ocr_documents = record.get("ocr_documents", [])
+    if not all(isinstance(items, list) and all(isinstance(item, str) for item in items)
+               for items in (paths, ocr_documents)):
         raise AppError("DELETION_PENDING", "删除文件记录无效，请检查恢复任务", 503)
-    document = value.get("document", {}) if isinstance(value, dict) else {}
-    return paths, document
+    return record
+
+
+def _needs_vector_cleanup(operation: DeletionOperation) -> bool:
+    if operation.status == "completed":
+        return False
+    return _deletion_record(operation).get("all_vectors_deleted") is not True
+
+
+def _legacy_bank_ocr_documents(paths: list[str], bank_dir: Path) -> set[str]:
+    """Recover OCR ownership for old bank records whose SQL rows are gone."""
+    document_ids = set()
+    for value in paths:
+        path = _checked_artifact(bank_dir, BASE_DIR / value)
+        match = re.fullmatch(r"(doc_[0-9a-f]{16})(?:_.*)?\.[^.]+", path.name)
+        if match:
+            document_ids.add(match[1])
+    return document_ids
 
 
 def pending_document_payloads(db: Session, bank_id: str) -> list[dict]:
@@ -204,7 +246,8 @@ def pending_document_payloads(db: Session, bank_id: str) -> list[dict]:
         bank_id=bank_id, resource_type="document", status="sql_deleted",
     ).order_by(DeletionOperation.created_at.desc()).all()
     for operation in operations:
-        paths, payload = _deletion_record(operation)
+        record = _deletion_record(operation)
+        paths, payload = record["paths"], record.get("document")
         if not payload:
             # 旧记录没有名称元数据；使用已持久化的路径文件名，不回传本地路径。
             name = Path(paths[0]).name if paths else operation.resource_id
@@ -230,7 +273,7 @@ def _prepare_deletion(
             resource_type=resource_type, resource_id=resource_id, bank_id=bank_id,
         ).populate_existing().one_or_none()
         # 文件清理重试不再依赖 Chroma；需要访问向量时冷启动仍在门禁外。
-        if existing is None or existing.status == "pending":
+        if existing is None or _needs_vector_cleanup(existing):
             vectorstore.get_client()
     except Exception:
         db.rollback()
@@ -243,6 +286,9 @@ def _prepare_deletion(
             resource_type=resource_type, resource_id=resource_id, bank_id=bank_id,
         ).populate_existing().one_or_none()
         if existing is not None:
+            if (existing.status == "completed"
+                    and _deletion_record(existing).get("all_artifacts_deleted") is not True):
+                existing.status = "sql_deleted"
             return existing.id
         if resource_type == "bank":
             bank = db.get(Bank, bank_id, populate_existing=True)
@@ -263,7 +309,7 @@ def _prepare_deletion(
             paths.extend(_document_paths(doc))
             doc.status = "deleting"
             doc.stage = "正在删除；完成前不可使用"
-        record: dict = {"paths": sorted(set(paths))}
+        record: dict = {"paths": sorted(set(paths)), "ocr_documents": sorted(doc.id for doc in docs)}
         if resource_type == "document":
             doc = docs[0]
             record["document"] = {
@@ -286,7 +332,7 @@ def _prepare_deletion(
 
 def _delete_material_sql(db: Session, operation: DeletionOperation) -> None:
     """清理资料 SQL；历史试卷快照、学生作答不在删除范围。"""
-    from app.models import DocumentChunk, GenerationBatch, GenerationTask
+    from app.models import DocumentChunk, GenerationBatch
 
     bank_id, resource_id = operation.bank_id, operation.resource_id
     by_bank = operation.resource_type == "bank"
@@ -301,12 +347,6 @@ def _delete_material_sql(db: Session, operation: DeletionOperation) -> None:
         GenerationBatch.bank_id == bank_id if by_bank
         else GenerationBatch.document_id == resource_id,
     )
-    batch_ids = [row.id for row in batches.with_entities(GenerationBatch.id).all()]
-    if batch_ids:
-        db.query(GenerationTask).filter(GenerationTask.batch_id.in_(batch_ids)).update(
-            {"batch_id": None, "result_json": None, "review_json": None},
-            synchronize_session=False,
-        )
     batches.delete(synchronize_session=False)
     if by_bank:
         fts.delete_bank(db, bank_id)
@@ -326,7 +366,7 @@ def resume_deletion(db: Session, operation_id: str) -> None:
     operation = db.get(DeletionOperation, operation_id, populate_existing=True)
     if operation is None or operation.status == "completed":
         return
-    if operation.status == "pending":
+    if _needs_vector_cleanup(operation):
         try:
             precheck_mutations_allowed(db)
             vectorstore.get_client()
@@ -336,15 +376,19 @@ def resume_deletion(db: Session, operation_id: str) -> None:
 
     def vectors(snapshot: RuntimeSnapshot) -> None:
         operation = db.get(DeletionOperation, operation_id, populate_existing=True)
-        if operation is None or operation.status != "pending":
+        if operation is None or not _needs_vector_cleanup(operation):
             return
-        # 只持久化 generation，不复制模型凭据；原集合名不受后续配置影响。
+        # The recorded name also covers legacy nonstandard generation IDs.
         with use_snapshot(RuntimeSnapshot(snapshot.config, operation.generation)):
             if operation.resource_type == "bank":
                 vectorstore.delete_bank_collection(operation.bank_id)
             else:
                 vectorstore.delete_document_chunks(operation.bank_id, operation.resource_id)
-        operation.status = "vectors_deleted"
+        record = _deletion_record(operation)
+        record["all_vectors_deleted"] = True
+        operation.paths_json = json.dumps(record, ensure_ascii=False)
+        if operation.status == "pending":
+            operation.status = "vectors_deleted"
 
     def sql(snapshot: RuntimeSnapshot) -> None:
         operation = db.get(DeletionOperation, operation_id, populate_existing=True)
@@ -357,27 +401,44 @@ def resume_deletion(db: Session, operation_id: str) -> None:
         operation = db.get(DeletionOperation, operation_id, populate_existing=True)
         if operation is None or operation.status != "sql_deleted":
             return
-        paths, _ = _deletion_record(operation)
-        children = []
-        if operation.resource_type == "bank":
-            children = db.query(DeletionOperation).filter(
-                DeletionOperation.bank_id == operation.bank_id,
-                DeletionOperation.resource_type == "document",
-                DeletionOperation.status != "completed",
-            ).populate_existing().all()
-            for child in children:
-                child_paths, _ = _deletion_record(child)
-                paths.extend(child_paths)
-        for value in set(paths):
-            path = Path(value)
-            path = path if path.is_absolute() else BASE_DIR / path
-            try:
+        record = _deletion_record(operation)
+        paths = set(record["paths"])
+        bank_dir = _artifact_directory(settings.upload_path(), operation.bank_id)
+        ocr_documents = {operation.resource_id}
+        child_records: list[tuple[DeletionOperation, dict]] = []
+        try:
+            if operation.resource_type == "bank":
+                ocr_documents = (
+                    set(record["ocr_documents"]) if "ocr_documents" in record
+                    else _legacy_bank_ocr_documents(record["paths"], bank_dir)
+                )
+                children = db.query(DeletionOperation).filter_by(
+                    bank_id=operation.bank_id, resource_type="document",
+                ).populate_existing().all()
+                for child in children:
+                    ocr_documents.add(child.resource_id)
+                    child_record = _deletion_record(child)
+                    if child.status != "completed":
+                        paths.update(child_record["paths"])
+                    child_records.append((child, child_record))
+            uploads = [_checked_artifact(bank_dir, BASE_DIR / value) for value in sorted(paths)]
+            ocr_root = settings.ocr_path()
+            ocr_dirs = [_artifact_directory(ocr_root, doc_id) for doc_id in sorted(ocr_documents)]
+            for path in uploads:
                 path.unlink(missing_ok=True)
-            except OSError as exc:
-                raise AppError("DELETION_PENDING", "资料已移除，原件清理待重试", 503) from exc
-        for child in children:
-            child.status = "completed"
-        operation.status = "completed"
+            for directory in ocr_dirs:
+                directory = _checked_artifact(ocr_root, directory)
+                try:
+                    directory.lstat()
+                except FileNotFoundError:
+                    continue
+                shutil.rmtree(directory)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise AppError("DELETION_PENDING", "资料已移除，原件清理待重试", 503) from exc
+        for completed, completed_record in [(operation, record), *child_records]:
+            completed_record.update(all_vectors_deleted=True, all_artifacts_deleted=True)
+            completed.paths_json = json.dumps(completed_record, ensure_ascii=False)
+            completed.status = "completed"
 
     _delete_transaction(db, vectors)
     _delete_transaction(db, sql)

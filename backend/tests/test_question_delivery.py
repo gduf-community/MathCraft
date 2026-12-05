@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from app.schemas.api import GenerateStartBody, GenerationReviewGroup, GenerationReviewStats
+from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType, TypeCount
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats
@@ -17,30 +17,6 @@ def _candidate(stem: str, kind: QuestionType, difficulty: Difficulty) -> Questio
     return Question(
         type=kind, difficulty=difficulty, stem=stem, options=options, answer="A", analysis="合成解析",
     )
-
-
-def test_legacy_task_difficulty_is_canonical_in_requests_and_review_groups():
-    saved = GenerateStartBody.model_validate_json(
-        '{"types":[{"type":"single","count":2,"difficulty":"地狱"}],"difficulty":"地狱"}'
-    )
-    assert saved.model_dump(mode="json")["difficulty"] == "高"
-    assert saved.model_dump(mode="json")["types"][0]["difficulty"] == "高"
-    assert Difficulty.__members__.keys() == {"low", "mid", "high"}
-
-    stats = GenerationReviewStats.model_validate({
-        "duplicates": 0, "repaired": 0, "regenerated": 0, "solved": 1,
-        "groups": [
-            {"type": "single", "difficulty": "高", "requested": 1, "delivered": 1,
-             "missing": 0, "rejections": {"题设不足": 1}, "generation_events": {}},
-            {"type": "single", "difficulty": "地狱", "requested": 2, "delivered": 0,
-             "missing": 2, "rejections": {"题设不足": 2}, "generation_events": {"重试": 1}},
-        ],
-    })
-    assert stats.groups == [GenerationReviewGroup(
-        type=QuestionType.single, difficulty=Difficulty.high,
-        requested=3, delivered=1, missing=2, rejections={"题设不足": 3},
-        generation_events={"重试": 1},
-    )]
 
 
 def test_three_refill_rounds_report_zero_delivery_and_all_candidate_rejections():

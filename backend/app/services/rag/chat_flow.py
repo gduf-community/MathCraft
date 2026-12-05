@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from app.models.ops_run import RunErrorCode
 from app.schemas.api import ChatSourceClarification, GenerationReviewGroup
-from app.schemas.question import GenerateParams, OriginalShortageChoice, SourceMode
+from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice, SourceMode
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
@@ -53,20 +53,19 @@ def original_shortage_reply(exc: NeedConfirmError) -> str:
                     f"  - {where}题 {item.question_number or '未编号'}：{item.excerpt}"
                     + (f"（{item.reason}）" if item.reason else "")
                 )
-    lines.extend(("回复「1」只交付可用原题，或回复「2」同意用变式题补齐缺额。",))
+    lines.append(
+        "请在缺额卡片中选择只交付可用原题，或用变式题补齐缺额。"
+        if exc.shortage is not None else "请调整范围或题量后重新发送出题需求。"
+    )
     return "\n".join(lines)
 
 
-def original_shortage_choice(state: dict, message: str) -> OriginalShortageChoice | None:
-    """Recognize explicit replies to a pending original shortage."""
-    if not state.get("original_shortage_pending"):
-        return None
-    choice = message.strip().rstrip("。.!！")
-    if choice in {"1", "只要原题", "只用原题", "只交付可用原题"}:
-        return "original_only"
-    if choice in {"2", "同意补变式题", "用变式题补齐", "同意用变式题补齐缺额"}:
-        return "fill_with_variants"
-    return None
+def is_legacy_shortage_reply(message: str) -> bool:
+    """识别旧确认文字，用于提示用户改用当前卡片。"""
+    return message.strip().rstrip("。.!！") in {
+        "1", "只要原题", "只用原题", "只交付可用原题",
+        "2", "同意补变式题", "用变式题补齐", "同意用变式题补齐缺额",
+    }
 
 
 def original_shortage_result(state: dict, exc: NeedConfirmError) -> dict:
@@ -270,8 +269,9 @@ def handle_chat(
     on_generation_failure: FailureCB | None = None,
     *,
     attachment_context: str | AttachmentContext = "",
+    existing_questions: list[ExistingQuestion] | None = None,
     source_mode: str | None = None,
-    resuming_originals: bool = False,
+    shortage_choice: OriginalShortageChoice | None = None,
     extracted_slots: dict | None = None,
     screenshot_message_id: str | None = None,
 ) -> dict:
@@ -284,9 +284,8 @@ def handle_chat(
     report(3, "正在理解你的要求")
     if repeats_source_prompt(slot_state, message, source_mode):
         return _await_source(dict(slot_state), conflict=True)
-    choice = original_shortage_choice(slot_state or {}, message)
     confirmed_parent = confirms_knowledge_only(slot_state, message, source_mode)
-    if choice or confirmed_parent:
+    if shortage_choice or confirmed_parent:
         state = {**slot_state}
         if confirmed_parent:
             state["source_mode"] = "new"
@@ -351,7 +350,10 @@ def handle_chat(
     missing = missing_keys(generation_state)
     if missing:
         reply = (
-            build_natural_followup(message, generation_state, missing, api_key=api_key)
+            build_natural_followup(
+                message, generation_state, missing, api_key=api_key,
+                **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
+            )
             or build_followup(missing, generation_state)
         )
         return {"reply": reply, "slot_state": state,
@@ -363,7 +365,8 @@ def handle_chat(
     params, scope = build_params(generation_state, bank_id, document_id)
     params = params.model_copy(update={
         "scope": scope, "existing_stems": list(existing_stems or []),
-        "original_shortage_choice": choice, "allow_knowledge_only": confirmed_parent,
+        "existing_questions": list(existing_questions or []),
+        "original_shortage_choice": shortage_choice, "allow_knowledge_only": confirmed_parent,
     })
     if on_generate:
         on_generate(params)
@@ -377,7 +380,7 @@ def handle_chat(
 
     directive = creative_directive(params, state)
     try:
-        questions = [] if resuming_originals else generate_questions(
+        questions = [] if shortage_choice else generate_questions(
             params,
             doc_name,
             scope=scope,
@@ -419,8 +422,7 @@ def handle_chat(
         "generation_attachment_context": generation_context,
         "generation_directive": directive,
         "slot_state": state,
-        "review_candidates": questions,
-        "questions": [q.model_dump() for q in questions],
+        "questions": questions,
         "done": True,
     }
 
@@ -452,10 +454,11 @@ def handle_creative(
     on_generation_failure: FailureCB | None = None,
     *,
     attachment_context: str | AttachmentContext = "",
+    existing_questions: list[ExistingQuestion] | None = None,
     extracted_slots: dict | None = None,
     screenshot_message_id: str | None = None,
     source_mode: str | None = None,
-    resuming_originals: bool = False,
+    shortage_choice: OriginalShortageChoice | None = None,
 ) -> dict:
     """Continue legacy creative conversations using the shared quota and review flow."""
     return handle_chat(
@@ -464,6 +467,6 @@ def handle_creative(
         existing_stems=existing_stems, api_key=api_key, hyde_text=hyde_text, images=images,
         progress_cb=progress_cb, cancel_check=cancel_check, on_generate=on_generate,
         on_generation_failure=on_generation_failure, attachment_context=attachment_context,
-        source_mode=source_mode, extracted_slots=extracted_slots,
-        resuming_originals=resuming_originals, screenshot_message_id=screenshot_message_id,
+        source_mode=source_mode, extracted_slots=extracted_slots, existing_questions=existing_questions,
+        shortage_choice=shortage_choice, screenshot_message_id=screenshot_message_id,
     )

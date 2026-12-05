@@ -2,17 +2,19 @@
 
 启动：uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 """
-from contextlib import asynccontextmanager
 import logging
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError, IntegrityError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
@@ -49,26 +51,37 @@ from app.api import (
 logger = logging.getLogger(__name__)
 
 
+def _recover_database_state() -> None:
+    """Run synchronous SQL recovery outside the ASGI event loop."""
+    from app.services.attempts import recover_interrupted_grading
+    from app.services.banks import recover_pending_deletions
+    from app.services.generation import recover_interrupted_chat
+    from app.services.rag_settings import recover_interrupted_rebuild
+
+    recover_interrupted_rebuild()
+    recover_interrupted_chat()
+    recover_interrupted_grading()
+    recover_pending_deletions()
+
+
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Finish required recovery before serving requests and close active runs on exit."""
     # 确保 jieba 词典在服务启动时构建完成，避免首个请求卡顿
     tokenizer.tokenize("预热")
     # 收尾上次进程退出时中断的入库任务，避免文档永久停在「正在识别」
-    from app.services.documents import recover_interrupted_ingestions
-    from app.services.rag_settings import recover_interrupted_rebuild
-    from app.services.generation import recover_interrupted_generation
-    from app.services.attempts import recover_interrupted_grading
-    from app.services.banks import recover_pending_deletions
     from app.services.chat_attachments import recover_orphan_files
+    from app.services.documents import recover_interrupted_ingestions
 
-    recover_interrupted_rebuild()
-    recover_interrupted_generation()
-    recover_interrupted_grading()
-    recover_pending_deletions()
     try:
-        await run_in_threadpool(recover_orphan_files)
-    except (OSError, ValueError):
-        logger.warning("Could not finish chat attachment cleanup")
+        await run_in_threadpool(_recover_database_state)
+        try:
+            await run_in_threadpool(recover_orphan_files)
+        except (OSError, ValueError):
+            logger.warning("Could not finish chat attachment cleanup")
+    except SQLAlchemyError as exc:
+        logger.error("Database startup recovery failed type=%s", type(exc).__name__)
+        raise RuntimeError("Database startup recovery failed") from None
 
     try:
         await run_in_threadpool(recover_interrupted_ingestions)
@@ -157,21 +170,30 @@ async def validation_error_handler(_request: Request, _exc: RequestValidationErr
 
 
 @app.exception_handler(SQLAlchemyError)
-async def database_error_handler(_request: Request, exc: SQLAlchemyError):
+async def database_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
     """记录受限数据库诊断字段，响应中不暴露底层错误或请求参数。"""
     original = exc.orig if isinstance(exc, DBAPIError) else None
     sqlite_error = original if isinstance(original, sqlite3.Error) else None
+    sqlite_code = getattr(sqlite_error, "sqlite_errorcode", None)
     logger.warning(
-        "Database failure type=%s sqlite_code=%s sqlite_name=%s",
+        "Database failure type=%s sqlite_code=%s",
         type(exc).__name__,
-        getattr(sqlite_error, "sqlite_errorcode", None),
-        getattr(sqlite_error, "sqlite_errorname", None),
+        sqlite_code if type(sqlite_code) is int else None,
     )
+    route = request.scope.get("route")
+    is_auth = isinstance(route, APIRoute) and route.path.startswith("/api/auth/")
     if isinstance(exc, IntegrityError):
-        return JSONResponse(status_code=409, content={"detail": {
-            "code": "AUTH_FAILED", "message": "请求已处理或存在并发冲突，请重新操作"}})
-    return JSONResponse(status_code=503, content={"detail": {
-        "code": "AUTH_SERVICE_UNAVAILABLE", "message": "数据服务暂不可用，请稍后重试"}})
+        status_code = 409
+        code = "AUTH_FAILED" if is_auth else "DATABASE_CONFLICT"
+        message = "请求已处理或存在并发冲突，请重新操作"
+    else:
+        status_code = 503
+        code = "AUTH_SERVICE_UNAVAILABLE" if is_auth else "DATABASE_UNAVAILABLE"
+        message = "数据服务暂不可用，请稍后重试"
+    return JSONResponse(
+        status_code=status_code, content={"detail": {"code": code, "message": message}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def custom_openapi() -> dict:

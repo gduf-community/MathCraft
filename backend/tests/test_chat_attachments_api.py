@@ -63,7 +63,6 @@ def test_mixed_attachments_reach_same_model_and_download_unchanged(
         seen.append(messages[-1]["content"])
         return {"answer": "附件问答已完成", "related": True}
 
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
     monkeypatch.setattr(qa, "answer_with_sdk", model)
     with pymupdf.open() as pdf:
         pdf.new_page().insert_text((60, 60), "Quadratic formula")
@@ -141,7 +140,6 @@ def test_model_error_retries_the_stored_user_message(
     client, teacher, resources, monkeypatch,
 ):
     _intent(monkeypatch, "qa")
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
     attempts = []
 
     def model(messages, **_kwargs):
@@ -239,7 +237,6 @@ def test_mode_switch_reuses_original_attachments_after_reopening_history(
     client, teacher, resources, monkeypatch, failed_continuation,
 ):
     _intent(monkeypatch, "qa")
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **kw: [])
     seen = []
 
     def model(messages, **_kwargs):

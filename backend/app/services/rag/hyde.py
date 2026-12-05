@@ -11,8 +11,8 @@ from collections.abc import Callable
 import redis
 
 from app.services import cache
-from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
-from app.services.rag import llm
+from app.services.generation_cancellation import GenerationCanceled
+from app.services.rag import sdk_runtime
 from app.services.rag.prompts import HYDE_SYSTEM, HYDE_USER_TEMPLATE
 
 _HYDE_TTL = 3600
@@ -28,17 +28,11 @@ def generate_hyde(
 ) -> str | None:
     """生成假设段落；普通失败降级，取消异常交回调用方。"""
     try:
-        text = llm.chat_text(
-            [
-                {"role": "system", "content": HYDE_SYSTEM},
-                {"role": "user", "content": HYDE_USER_TEMPLATE.format(scope=scope)},
-            ],
-            api_key=api_key,
-            temperature=0.3,
-            max_tokens=600,
-            thinking_off=True,
-            **cancellation_kwargs(cancel_check),
+        output = sdk_runtime.run_agent(
+            "hyde_query", HYDE_SYSTEM, HYDE_USER_TEMPLATE.format(scope=scope), api_key, [],
+            max_output_tokens=600, temperature=0.3, cancel_check=cancel_check,
         )
+        text = output if isinstance(output, str) else ""
         return text.strip() or None
     except GenerationCanceled:
         raise

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.models import ChatSession, User
 from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
-from app.schemas.question import GenerateParams
+from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext
 from app.services.rag.chat_flow import ChatCanceled, confirms_knowledge_only, repeats_source_prompt
@@ -43,12 +43,18 @@ class ChatContext:
     on_generation_failure: FailureCB | None = None
     attachment_context: str | AttachmentContext = ""
     source_mode: str | None = None
-    resuming_originals: bool = False
+    shortage_choice: OriginalShortageChoice | None = None
     extracted_slots: dict | None = None
     qa_source: RetrievalSource = "simplified"
     has_original: bool = False
     source_selection: bool = False
     screenshot_message_id: str | None = None
+    existing_questions: list[ExistingQuestion] | None = None
+
+    @property
+    def resuming_originals(self) -> bool:
+        """已确认缺额的轮次直接恢复已冻结的原题。"""
+        return self.shortage_choice is not None
 
 
 def run_generate(ctx: ChatContext) -> dict:
@@ -63,6 +69,7 @@ def run_generate(ctx: ChatContext) -> dict:
         ctx.history,
         ctx.slot_state,
         existing_stems=ctx.existing_stems,
+        existing_questions=ctx.existing_questions,
         api_key=ctx.api_key,
         hyde_text=ctx.hyde_text,
         images=ctx.images,
@@ -73,7 +80,7 @@ def run_generate(ctx: ChatContext) -> dict:
         on_generation_failure=ctx.on_generation_failure,
         attachment_context=ctx.attachment_context,
         source_mode=ctx.source_mode,
-        resuming_originals=ctx.resuming_originals,
+        shortage_choice=ctx.shortage_choice,
         screenshot_message_id=ctx.screenshot_message_id,
     )
 
@@ -90,6 +97,7 @@ def run_creative(ctx: ChatContext) -> dict:
         ctx.history,
         ctx.slot_state,
         existing_stems=ctx.existing_stems,
+        existing_questions=ctx.existing_questions,
         api_key=ctx.api_key,
         hyde_text=ctx.hyde_text,
         images=ctx.images,
@@ -100,7 +108,7 @@ def run_creative(ctx: ChatContext) -> dict:
         on_generation_failure=ctx.on_generation_failure,
         attachment_context=ctx.attachment_context,
         source_mode=ctx.source_mode,
-        resuming_originals=ctx.resuming_originals,
+        shortage_choice=ctx.shortage_choice,
         screenshot_message_id=ctx.screenshot_message_id,
     )
 
@@ -127,6 +135,7 @@ def run_qa(ctx: ChatContext) -> dict:
             ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
             mode="qa", doc_name=ctx.doc_name, cancel_check=check,
             images=ctx.images, attachment_context=attachment_context, material_source=ctx.qa_source,
+            user_id=ctx.user.id if ctx.user else None,
             has_original=ctx.has_original, make_tools=partial(material_tools, ctx),
         )
     except ChatCanceled:

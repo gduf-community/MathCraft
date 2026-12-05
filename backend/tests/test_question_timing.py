@@ -81,27 +81,6 @@ def test_reject_duplicate_attempt_to_prevent_double_counting():
         summarize({"evidence": "real_client", "samples": [sample, sample]})
 
 
-@pytest.mark.parametrize("response_at,initial", [(119, False), (120, False), (121, False), (121, True)])
-def test_parameter_deadline_precedes_terminal_observation(monkeypatch, response_at, initial):
-    start = 1000
-    ticks = [start, start + response_at] if initial else [start, start + 1, start + response_at]
-    monkeypatch.setattr(scenario, "perf_counter", iter(ticks).__next__)
-    verified = Mock()
-    monkeypatch.setattr(scenario, "verify_delivery", verified)
-    client = Mock()
-    client.post.return_value = Response(202, json={"task_id": "synthetic"})
-    client.get.return_value = Response(200, json={"done": True, "error": None, "status": "done"})
-    sample = {}
-    scenario.observe(client, {}, {}, sample)
-    assert sample["visible_s"] == start + response_at
-    assert client.get.call_count == (0 if initial else 1)
-    if response_at < 120:
-        verified.assert_called_once()
-    else:
-        verified.assert_not_called()
-        assert (sample["outcome"], sample["delivered"]) == ("timeout", 0)
-
-
 def test_browser_http_failure_keeps_its_reason_and_observation_time():
     node = shutil.which("node")
     if not node:
@@ -169,7 +148,7 @@ def test_browser_process_timeout_keeps_samples_on_both_sides(tmp_path, monkeypat
     monkeypatch.setattr(workbench, "run_process", run_browser)
     for index in range(3):
         sample = {"attempt": f"one-{index}", "requested": 1, "human_waits": []}
-        scenario.collect_sample(client, {}, {}, sample, {}, browser_observer)
+        scenario.collect_sample(client, {}, sample, {}, browser_observer)
     samples = workbench.read_records(tmp_path / "samples.jsonl")
     assert [(row["attempt"], row["visible_s"]) for row in samples] == [
         ("one-0", 11), ("one-1", 340), ("one-2", 401),
@@ -183,7 +162,7 @@ def test_browser_process_timeout_keeps_samples_on_both_sides(tmp_path, monkeypat
 def test_outer_process_timeout_recovers_samples_and_cli_report(tmp_path, monkeypatch, capsys):
     sample = attempt("1-1", 1, 1, 10, 11)
 
-    def stop_pytest(command, **kwargs):
+    def stop_pytest(command, sandbox, env, repeats):
         scenario.append_record(tmp_path / "samples.jsonl", sample)
         with (tmp_path / "samples.jsonl").open("a", encoding="ascii") as output:
             output.write('{"attempt":')
@@ -192,8 +171,9 @@ def test_outer_process_timeout_recovers_samples_and_cli_report(tmp_path, monkeyp
         scenario.append_record(checkpoint, {"submitted_s": 20})
         raise workbench.ProcessTimeout(command, 800, 850)
 
-    monkeypatch.setattr(timing, "run_process", stop_pytest)
-    samples, collection = timing.collect_batch("revision", tmp_path, {}, "parameter", 1, 2)
+    monkeypatch.setattr(timing, "prepare_browser", lambda *_args: None)
+    monkeypatch.setattr(timing, "collect_chat_samples", stop_pytest)
+    samples, collection = timing.collect_batch("revision", tmp_path, {}, 1, 2)
     assert samples[0] == sample | {"human_waits": []}
     recovered = samples[1]
     assert (recovered["attempt"], recovered["outcome"], recovered["delivered"]) == ("3-1", "timeout", 0)
@@ -332,7 +312,7 @@ if len(sys.argv) > 2:
             port = int(sibling.stdout.readline())
             origin = f"http://127.0.0.1:{port}"
             run([sys.executable, "-c", probe, origin], timeout=5)
-            samples, collection = timing.collect_batch("rev", tmp_path, env, "chat", 1, 2)
+            samples, collection = timing.collect_batch("rev", tmp_path, env, 1, 2)
             assert (tmp_path / "forwarding").exists(), "the HTTP request never reached the relay"
             assert {sample["attempt"]: sample["outcome"] for sample in samples} == {
                 "1-1": "timeout", "3-1": "completed",

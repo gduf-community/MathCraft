@@ -13,13 +13,14 @@ from sqlalchemy.orm import Session
 from app.db import SessionLocal
 from app.models import BankMember, ChatApproval, ChatMessage, ChatRequest, Paper
 from app.models.base import as_utc, utcnow
-from app.services.rag import data_agent
 from test_chat_merge_acid import _approval
 from test_generation_runs import resources as resources
 
 
-def test_committed_decision_survives_lost_response(client, teacher, resources, monkeypatch):
-    confirm_id = _approval(client, teacher, resources, monkeypatch, "update")
+def test_committed_decision_survives_lost_response(
+    client, teacher, resources, monkeypatch, sdk_model,
+):
+    confirm_id = _approval(client, teacher, resources, monkeypatch, sdk_model, "update")
     url = f"/api/chat/sessions/{resources['session_id']}/confirm"
     original = Session.commit
 
@@ -48,8 +49,10 @@ def test_committed_decision_survives_lost_response(client, teacher, resources, m
         assert db.get(Paper, "synthetic-approval-paper").name == "审批新名"
 
 
-def test_concurrent_opposite_decisions_have_one_receipt(client, teacher, resources, monkeypatch):
-    confirm_id = _approval(client, teacher, resources, monkeypatch, "update")
+def test_concurrent_opposite_decisions_have_one_receipt(
+    client, teacher, resources, monkeypatch, sdk_model,
+):
+    confirm_id = _approval(client, teacher, resources, monkeypatch, sdk_model, "update")
     base = f"/api/chat/sessions/{resources['session_id']}"
     preview = client.get(base, headers=teacher).json()["pending_confirmation"]
     assert preview["samples"] and preview["new_name"] == "审批新名"
@@ -77,10 +80,12 @@ def test_concurrent_opposite_decisions_have_one_receipt(client, teacher, resourc
 
 
 def test_legacy_preview_survives_later_query_and_uses_remaining_ttl_and_permissions(
-    client, teacher, resources, monkeypatch, isolated_redis,
+    client, teacher, resources, monkeypatch, sdk_model, isolated_redis,
 ):
     request_id = str(uuid4())
-    confirm_id = _approval(client, teacher, resources, monkeypatch, "update", request_id=request_id)
+    confirm_id = _approval(
+        client, teacher, resources, monkeypatch, sdk_model, "update", request_id=request_id,
+    )
     base = f"/api/chat/sessions/{resources['session_id']}"
     key = f"chat:confirm:{confirm_id}"
     with SessionLocal.begin() as db:
@@ -93,8 +98,8 @@ def test_legacy_preview_survives_later_query_and_uses_remaining_ttl_and_permissi
     assert client.post(f"{base}/confirm", headers=teacher, json=body).status_code == 400
     deadline = utcnow() + timedelta(seconds=61)
     isolated_redis.set(key, json.dumps(payload), ex=60)
-    monkeypatch.setattr(data_agent, "chat_json", lambda *a, **kw: {
-        "action": "select", "entity": "papers", "aggregate": "count",
+    sdk_model.on_tool("query_data", lambda _: {
+        "queries": [{"entity": "papers", "aggregate": "count", "selection": {}}],
     })
     query = client.post(f"{base}/messages", headers=teacher, json={
         "request_id": str(uuid4()), "mode": "data", "message": "查询我的试卷数量",

@@ -13,6 +13,8 @@ from enum import StrEnum
 from threading import Lock
 from typing import TypedDict, TypeVar
 
+from agents import FunctionTool
+from agents.items import TResponseInputItem
 from pydantic import ValidationError
 
 from sqlalchemy.exc import InvalidRequestError
@@ -28,7 +30,7 @@ from app.services.generation_cancellation import (
     check_cancellation,
     run_checked,
 )
-from app.services.rag import embeddings, llm, retrieval
+from app.services.rag import embeddings, llm, retrieval, sdk_runtime
 from app.services.rag.original_source import (
     complete_choice_options,
     extract_source_exercises,
@@ -42,7 +44,8 @@ from app.services.rag.question_gen import (
     QuestionWithParent, is_pinned_original, is_source_variant,
 )
 from app.services import latex_utils
-from app.services.question_symbolic import SymbolicResult, solve_symbolic, verify_symbolic
+from app.services.question_symbolic import SymbolicResult, verify_symbolic
+from app.services.rag.sdk_validation_tools import solve_with_symbolic_tool
 from app.services.rag_runtime import with_snapshot
 from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
@@ -429,40 +432,43 @@ def in_target(total: float, target: Difficulty) -> bool:
     return 1.0 <= total <= 5.0 and tier_of(total) == target
 
 
-def _strip_json(text: str) -> str:
-    text = (text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
-
-
-def _chat_text_with_fallback(
-    messages: list[dict], api_key: str | None, max_tokens: int, json_mode: bool = False,
-    cancel_check: Callable[[], None] | None = None,
-) -> str:
-    """评估与解析都关掉思考模式，只取结论；接口不认这个参数时由模型层自动退回。"""
-    kwargs: dict = {
-        "api_key": api_key, "temperature": 0.2, "max_tokens": max_tokens, "thinking_off": True,
-    }
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
-    return llm.chat_text(messages, **kwargs, **cancellation_kwargs(cancel_check))
+def _review_json(
+    messages: list[dict], api_key: str | None = None, retries: int = 1,
+    max_tokens: int | None = None, cancel_check: Callable[[], None] | None = None,
+    *, thinking: bool | None = None, temperature: float = 0.7, budget_escalations: int = 2,
+    tools: list[FunctionTool] | None = None,
+) -> dict:
+    """Run one review task on the existing SDK runtime, preserving multimodal input."""
+    instructions = ""
+    inputs: list[TResponseInputItem] = []
+    for message in messages:
+        content = message["content"]
+        if message["role"] == "system":
+            instructions = content
+        elif isinstance(content, str):
+            inputs.append(sdk_runtime.user_input(content, None))
+        else:
+            text = "\n".join(part["text"] for part in content if part["type"] == "text")
+            images = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+            inputs.append(sdk_runtime.user_input(text, images))
+    if not inputs:
+        inputs.append(sdk_runtime.user_input("", None))
+    return sdk_runtime.run_json_agent(
+        "question_review", instructions or "根据用户的任务说明返回 JSON 对象。", inputs, api_key,
+        tools=tools, max_output_tokens=max_tokens, temperature=temperature, thinking=thinking,
+        retries=retries, budget_escalations=budget_escalations, cancel_check=cancel_check,
+    )
 
 
 def _chat_json_low(
     messages: list[dict], api_key: str | None, max_tokens: int = 4800,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict:
-    """请求严格 JSON 对象，失败由当前验收环节处理。"""
-    text = run_checked(
-        cancel_check, _chat_text_with_fallback, messages, api_key, max_tokens, json_mode=True,
-        **cancellation_kwargs(cancel_check),
+    """Run a judge/repair request, leaving format retries to the domain validator."""
+    return run_checked(
+        cancel_check, _review_json, messages, api_key, retries=0, max_tokens=max_tokens,
+        thinking=False, temperature=0.2, budget_escalations=0, **cancellation_kwargs(cancel_check),
     )
-    data = json.loads(latex_utils.escape_bare_commands_in_json(_strip_json(text)))
-    if not isinstance(data, dict):
-        raise ValueError("返回不是 JSON 对象")
-    return data
 
 
 def _trace_model_failure(exc: Exception) -> None:
@@ -495,7 +501,9 @@ def _request_validated_output(
     for attempt in range(2):
         try:
             return parse(_chat_json_low(messages, api_key, **cancellation_kwargs(cancel_check)))
-        except ValueError as exc:
+        except (ValueError, llm.LLMError) as exc:
+            if isinstance(exc, llm.LLMError) and str(exc) != llm._INVALID_JSON:
+                raise
             if isinstance(exc, _OutputFormatError):
                 instruction, code = str(exc), exc.code
             else:
@@ -948,7 +956,7 @@ def _ask_answer(
         retry = "\n上次答案不合格，请重新求解并遵守字段类型与题型约束。" if attempt else ""
         try:
             data = run_checked(
-                cancel_check, llm.chat_json,
+                cancel_check, _review_json,
                 [{"role": "system", "content": system},
                  {"role": "user", "content": prompt + retry}],
                 api_key=api_key, max_tokens=_SOLVE_ANSWER_TOKENS, thinking=True,
@@ -1049,7 +1057,7 @@ def _ask_explain(
         ) if attempt else ""
         try:
             data = run_checked(
-                cancel_check, llm.chat_json,
+                cancel_check, _review_json,
                 [{"role": "system", "content": system},
                  {"role": "user", "content": prompt + retry}],
                 api_key=api_key, max_tokens=_SOLVE_EXPLAIN_TOKENS,
@@ -1170,7 +1178,9 @@ def _solve_one(
         analysis, distractors, conclusion = explained
         agreement = None
         if solved.symbolic is not None and conclusion and not corrects[1:]:
-            agreement = verify_symbolic(solved.symbolic, conclusion, (), cancel_check).answer_matches
+            agreement = verify_symbolic(
+                solved.symbolic, conclusion, (), cancel_check,
+            ).answer_matches
         if agreement is False or (
             agreement is None and not _answers_agree(
                 conclusion, answer_text, exact=bool(targeted_reason),
@@ -1264,19 +1274,22 @@ _COMPLETION_REASONS = {
 
 
 def _symbolic_solve(
-    question: Question, fields: _QuestionTraceFields, cancel_check: Callable[[], None] | None,
+    question: Question, fields: _QuestionTraceFields, api_key: str | None,
+    cancel_check: Callable[[], None] | None,
 ) -> tuple[_SolveResult | None, _Finding | None]:
     with trace.question_stage("symbolic_solve", **fields) as stage:
-        symbolic = solve_symbolic(question.stem, question.type.value, cancel_check)
+        choice = question.type in (QuestionType.single, QuestionType.multiple)
+        options = tuple(option.text for option in question.options) if choice else ()
+        symbolic = solve_with_symbolic_tool(
+            question.stem, question.type.value, api_key, cancel_check, options=options,
+        )
         if symbolic.status != "solved":
             stage.decision("skipped", f"symbolic_{symbolic.status}")
             return None, None
-        options = tuple(option.text for option in question.options)
-        if options and question.type in (QuestionType.single, QuestionType.multiple):
-            verification = verify_symbolic(symbolic, symbolic.answer, options, cancel_check)
-            correct = verification.true_option_indices
+        if options:
+            correct = symbolic.true_option_indices
             if correct is None:
-                stage.decision("skipped", f"symbolic_{verification.status}")
+                stage.decision("skipped", "symbolic_unsupported")
                 return None, None
             valid_count = (
                 len(correct) == 1 if question.type == QuestionType.single else
@@ -1287,8 +1300,6 @@ def _symbolic_solve(
                 return None, _Finding(
                     "选项不合格", f"符号验算得到 {len(correct)} 个正确项，与该题型要求不符。",
                 )
-            if verification.status == "solved":
-                symbolic = verification
             answer = _MULTI_SEP.join(options[index] for index in correct)
         elif question.type == QuestionType.multiple:
             stage.decision("skipped", "symbolic_unsupported")
@@ -1310,7 +1321,7 @@ def _check_candidate(
         if not question.stem.strip() or _latex_issue(question.stem):
             stage.decision("rejected", "题面缺陷")
             return _Finding("题面缺陷", "题干为空或数学公式定界有误")
-        independent, symbolic_finding = _symbolic_solve(question, fields, cancel_check)
+        independent, symbolic_finding = _symbolic_solve(question, fields, api_key, cancel_check)
         if symbolic_finding is not None:
             stage.decision("rejected", symbolic_finding.reason)
             return symbolic_finding
@@ -1365,7 +1376,8 @@ def _check_candidate(
 
 
 def _check_symbolic_answer(
-    question: Question, symbolic: SymbolicResult, cancel_check: Callable[[], None] | None,
+    question: Question, symbolic: SymbolicResult,
+    cancel_check: Callable[[], None] | None,
 ) -> _Finding | None:
     options = tuple(option.text for option in question.options)
     choice = question.type in (QuestionType.single, QuestionType.multiple)

@@ -7,7 +7,7 @@ import pytest
 
 from app.models import Paper
 from app.models.base import new_id
-from app.services.rag import qa, slots
+from app.services.rag import material_retrieval, qa, retrieval, slots
 from test_chat_modes import chat_context as chat_context
 
 MATERIAL_TOOLS = {"document_sources", "search_material", "read_chat_attachment"}
@@ -25,7 +25,7 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
                            json={"message": "请帮我出题", "mode": mode})
     assert response.status_code == 200, response.text
-    call, = sdk_model.calls
+    call = next(call for call in sdk_model.calls if "request_questions" in call.tools)
     assert set(call.tools) == MATERIAL_TOOLS | {"request_questions"}
     body = response.json()
     assert body["questions"] == [] and body["done"] is False
@@ -116,10 +116,12 @@ def test_sdk_multi_turn_type_quotas(
 def test_qa_first_model_call_contains_both_sources_and_answers_directly(
     client, teacher, chat_context, sdk_model, monkeypatch,
 ):
-    _, _, session_id, _ = chat_context
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *args, **kwargs: [
-        {"doc_name": "教材", "section": "导数", "text": "切线斜率等于导数。"},
-    ])
+    bank_id, document_id, session_id, _ = chat_context
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        material_retrieval.MaterialHits("test-version", [
+            {"doc_name": "教材", "section": "导数", "text": "切线斜率等于导数。"},
+        ]), material_retrieval.MaterialScope(bank_id, document_id, simplified_version="test-version"),
+    ))
     sdk_model.on_tool("answer_from_material", lambda _: {
         "related": True, "answer": "由教材与讲义可知，斜率为 4。", "coverage": "导数",
     })
@@ -130,7 +132,7 @@ def test_qa_first_model_call_contains_both_sources_and_answers_directly(
     )
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "由教材与讲义可知，斜率为 4。"
-    call, = sdk_model.calls
+    call = next(call for call in sdk_model.calls if "answer_from_material" in call.tools)
     assert set(call.tools) == MATERIAL_TOOLS | {"answer_from_material"}
     prompt = call.input[-1]["content"]
     assert "切线斜率等于导数。" in prompt and "The slope at x=2 is 4." in prompt
@@ -168,9 +170,13 @@ def test_qa_uses_published_original_when_simplified_has_no_match(sdk_model, monk
 
     def retrieve(*args, source, **kwargs):
         sources.append(source)
-        return [{"text": "原文例题 f(x)=x²"}] if source == "original" else []
+        hits = [{"text": "原文例题 f(x)=x²"}] if source == "original" else []
+        return {"reranked": hits, "recall_incomplete": False}
 
-    monkeypatch.setattr(qa, "retrieve_for_generation", retrieve)
+    monkeypatch.setattr(material_retrieval, "pin_material", lambda *a, **kw: (
+        material_retrieval.MaterialScope("bank", "doc", "original-v1", "simplified-v1")
+    ))
+    monkeypatch.setattr(retrieval, "hybrid_retrieve", retrieve)
     answer = qa.answer_question("bank", "doc", "解释原文例题", [], has_original=True)
     assert answer == "根据材料可知。"
     assert sources == ["simplified", "original"]

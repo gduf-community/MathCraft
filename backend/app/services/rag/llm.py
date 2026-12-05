@@ -3,13 +3,15 @@
 凭据解析优先级：个人 API Key（用户设置）→ 平台级加密凭据（管理员配置，
 Fernet 加密存库）→ 部署环境变量。前两者均可覆盖模型与接口地址。
 """
+import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from threading import Lock
-from typing import Literal
+from threading import BoundedSemaphore, Lock
+from typing import Callable, Literal, TypeVar
 
 from httpx import TimeoutException
 from openai import APIStatusError, APITimeoutError, OpenAI
@@ -25,6 +27,42 @@ from app.services.rag.model_logging import private_model_logs
 from app.services.run_events import MetadataClient
 
 logger = logging.getLogger(__name__)
+
+_MODEL_CALL_WAIT_SECONDS = 0.25
+_model_call_slots = BoundedSemaphore(max(1, settings.agent_model_concurrency))
+_ModelResult = TypeVar("_ModelResult")
+
+
+@contextmanager
+def model_call_slot(cancel_check: Callable[[], None] | None = None) -> Iterator[None]:
+    """持有一个进程级模型调用槽位，直到请求生命周期结束。"""
+    while not _model_call_slots.acquire(timeout=_MODEL_CALL_WAIT_SECONDS):
+        check_cancellation(cancel_check)
+    try:
+        check_cancellation(cancel_check)
+        yield
+    finally:
+        _model_call_slots.release()
+
+
+@asynccontextmanager
+async def async_model_call_slot() -> AsyncIterator[None]:
+    """Acquire the shared slot without blocking or parking an executor thread."""
+    slots = _model_call_slots
+    while not slots.acquire(blocking=False):
+        await asyncio.sleep(_MODEL_CALL_WAIT_SECONDS)
+    try:
+        yield
+    finally:
+        slots.release()
+
+
+def run_with_model_slot(
+    operation: Callable[[], _ModelResult], cancel_check: Callable[[], None] | None = None,
+) -> _ModelResult:
+    """在进程级模型调用预算内运行一次同步或异步适配器调用。"""
+    with model_call_slot(cancel_check):
+        return operation()
 
 
 class LLMError(RuntimeError):
@@ -48,7 +86,7 @@ _SAFE_ERRORS = frozenset({
 # 思考模式的开关写法因部署而异，必须按顺序试探并记住生效的那一种。
 # 自部署 vLLM（学校 newapi 走这套）只认 chat_template_kwargs，官方 DeepSeek 认 thinking.type；
 # 传错时服务端要么报 400，要么静默忽略——静默忽略最坑，等于以为开了推理其实没开。
-THINKING_ON_VARIANTS: tuple[dict, ...] = (
+THINKING_ON_VARIANTS: tuple[dict[str, dict[str, str | bool]], ...] = (
     {"chat_template_kwargs": {"thinking": True}},   # vLLM / 自部署
     {"thinking": {"type": "enabled"}},              # DeepSeek 官方
 )
@@ -110,6 +148,7 @@ _platform_cache: tuple[str, str, str] | None = None
 _platform_cached_at = 0.0
 _PLATFORM_TTL_SECONDS = 30
 _platform_lock = Lock()
+_client_lock = Lock()
 _platform_generation = 0
 
 
@@ -222,13 +261,14 @@ def get_client(
     if not api_key:
         raise LLMError(MISSING_KEY)
     cache_key = (api_key, base_url, model)
-    cli = _clients.get(cache_key)
-    if cli is None:
-        cli = OpenAI(api_key=api_key, base_url=base_url,
-                     timeout=float(settings.llm_timeout_seconds), max_retries=0,
-                     http_client=MetadataClient(model))
-        _clients[cache_key] = cli
-    return cli
+    with _client_lock:
+        cli = _clients.get(cache_key)
+        if cli is None:
+            cli = OpenAI(api_key=api_key, base_url=base_url,
+                         timeout=float(settings.llm_timeout_seconds), max_retries=0,
+                         http_client=MetadataClient(model))
+            _clients[cache_key] = cli
+        return cli
 
 
 def _rejects_parameter(exc: Exception) -> bool:
@@ -237,50 +277,25 @@ def _rejects_parameter(exc: Exception) -> bool:
     鉴权、余额、限流、超时、网络错误换写法也没用，直接抛出去，
     否则一次 401 会被放大成两次无谓等待。
     """
-    return isinstance(exc, APIStatusError) and exc.status_code in (400, 404, 422)
+    if not isinstance(exc, APIStatusError) or exc.code == "model_not_found":
+        return False
+    if exc.status_code == 404:
+        return exc.param in (
+            "thinking", "thinking.type", "chat_template_kwargs", "chat_template_kwargs.thinking",
+        )
+    return exc.status_code in (400, 422)
 
 
-def _create_thinking(
-    client: OpenAI, kwargs: dict, runtime: LlmRuntime,
-    cancel_check: Callable[[], None] | None = None,
-):
-    """按优先级试探思考开关写法，记住生效的那一种并固定复用。"""
-    cache_key = (runtime.base_url, runtime.model)
-    cached = _thinking_variant_cache.get(cache_key)
-    order = (
-        [cached] + [i for i in range(len(THINKING_ON_VARIANTS)) if i != cached]
-        if cached is not None
-        else list(range(len(THINKING_ON_VARIANTS)))
-    )
-    last: Exception | None = None
-    for index in order:
-        check_cancellation(cancel_check)
-        try:
-            response = client.chat.completions.create(
-                **kwargs, extra_body=THINKING_ON_VARIANTS[index]
-            )
-        except APIStatusError as exc:
-            if not _rejects_parameter(exc):
-                raise
-            check_cancellation(cancel_check)
-            last = exc
-            continue
-        _thinking_variant_cache[cache_key] = index
-        return response
-    # 两种写法都被拒：退回服务端默认，至少不让整条链路失败
-    if last is not None:
-        logger.warning("思考开关两种写法均被拒绝，退回默认调用：%s", type(last).__name__)
-    check_cancellation(cancel_check)
-    return client.chat.completions.create(**kwargs)
+class ThinkingProbe:
+    """同步客户端和 Agents SDK 共用的思考开关探测及缓存。"""
 
-
-class ThinkingOffProbe:
-    """同步客户端和 Agents SDK 共用的关闭思考探测及缓存。"""
-
-    def __init__(self, runtime: LlmRuntime) -> None:
+    def __init__(self, runtime: LlmRuntime, *, enabled: bool) -> None:
+        self._enabled = enabled
         self._key = (runtime.base_url, runtime.model)
-        self._cached = _thinking_off_cache.get(self._key)
-        variants = (*range(len(THINKING_OFF_VARIANTS)), -1)
+        self._variants = THINKING_ON_VARIANTS if enabled else THINKING_OFF_VARIANTS
+        self._cache = _thinking_variant_cache if enabled else _thinking_off_cache
+        self._cached = self._cache.get(self._key)
+        variants = (*range(len(self._variants)), -1)
         self.order = variants if self._cached is None else (
             self._cached, *(index for index in variants if index != self._cached),
         )
@@ -289,57 +304,70 @@ class ThinkingOffProbe:
         """返回当前写法，或在探测进入裸调时记录降级。"""
         if index == -1:
             if self._cached != -1:
-                logger.warning("关闭思考的两种参数写法均被拒绝，退回默认调用")
+                action = "开启" if self._enabled else "关闭"
+                logger.warning("%s思考的两种参数写法均被拒绝，退回默认调用", action)
             return None
-        return THINKING_OFF_VARIANTS[index]
+        return self._variants[index]
 
     def retry_after(self, index: int, exc: APIStatusError) -> bool:
-        """使被拒的缓存失效，并判断是否可尝试下一种写法。"""
+        """判断是否可尝试下一种写法，并清除被拒的关闭思考缓存。"""
         if not _rejects_parameter(exc):
             return False
-        if index == self._cached and _thinking_off_cache.get(self._key) == index:
-            _thinking_off_cache.pop(self._key, None)
+        if not self._enabled and index == self._cached and self._cache.get(self._key) == index:
+            self._cache.pop(self._key, None)
         return index != self.order[-1]
 
     def accepted(self, index: int) -> None:
-        """记住本次成功的写法，包括裸调。"""
-        _thinking_off_cache[self._key] = index
+        """记住成功的写法；只有关闭思考才缓存裸调。"""
+        if index != -1 or not self._enabled:
+            self._cache[self._key] = index
 
 
-def _create_thinking_off(
+def _create_with_thinking(
     client: OpenAI, kwargs: dict, runtime: LlmRuntime,
-    cancel_check: Callable[[], None] | None = None,
+    cancel_check: Callable[[], None] | None, *, enabled: bool,
+    model_slot_held: bool = False,
 ):
-    """依次探测两种关闭参数与裸调；缓存方案被拒后重新探测剩余方案。"""
-    probe = ThinkingOffProbe(runtime)
+    probe = ThinkingProbe(runtime, enabled=enabled)
     for index in probe.order:
         check_cancellation(cancel_check)
         extra_body = probe.extra_body(index)
         request = {**kwargs, "extra_body": extra_body} if extra_body is not None else kwargs
         try:
-            response = client.chat.completions.create(**request)
+            if model_slot_held:
+                response = client.chat.completions.create(**request)
+            else:
+                response = run_with_model_slot(
+                    lambda: client.chat.completions.create(**request), cancel_check,
+                )
         except APIStatusError as exc:
             if not probe.retry_after(index, exc):
                 raise
             continue
         probe.accepted(index)
         return response
-    raise RuntimeError("关闭思考参数探测未产生结果")
+    raise RuntimeError("思考参数探测未产生结果")
 
 
 def _create(
     kwargs: dict, runtime: LlmRuntime, thinking_off: bool,
     cancel_check: Callable[[], None] | None = None, *, thinking: bool | None = None,
+    model_slot_held: bool = False,
 ):
     """检查每次实际请求；显式 thinking 优先于旧版 thinking_off。"""
     check_cancellation(cancel_check)
     client = get_client(runtime=runtime)
-    if thinking is True:
-        return _create_thinking(client, kwargs, runtime, cancel_check)
-    if thinking is False or thinking_off:
-        return _create_thinking_off(client, kwargs, runtime, cancel_check)
+    if thinking is not None or thinking_off:
+        return _create_with_thinking(
+            client, kwargs, runtime, cancel_check, enabled=thinking is True,
+            model_slot_held=model_slot_held,
+        )
     check_cancellation(cancel_check)
-    return client.chat.completions.create(**kwargs)
+    if model_slot_held:
+        return client.chat.completions.create(**kwargs)
+    return run_with_model_slot(
+        lambda: client.chat.completions.create(**kwargs), cancel_check,
+    )
 
 
 def platform_retry(runtime: LlmRuntime, exc: Exception) -> LlmRuntime | None:
@@ -357,11 +385,14 @@ def platform_retry(runtime: LlmRuntime, exc: Exception) -> LlmRuntime | None:
 def _request(
     kwargs: dict, runtime: LlmRuntime, api_key: str | None,
     thinking_off: bool, cancel_check: Callable[[], None] | None,
-    *, thinking: bool | None,
+    *, thinking: bool | None, model_slot_held: bool = False,
 ):
     """保留请求参数与解析预算，仅在个人鉴权失败时切换完整平台三元组。"""
     try:
-        response = _create(kwargs, runtime, thinking_off, cancel_check, thinking=thinking)
+        response = _create(
+            kwargs, runtime, thinking_off, cancel_check, thinking=thinking,
+            model_slot_held=model_slot_held,
+        )
     except GenerationCanceled:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -372,7 +403,7 @@ def _request(
         check_cancellation(cancel_check)
         response = _create(
             {**kwargs, "model": fallback.model}, fallback, thinking_off, cancel_check,
-            thinking=thinking,
+            thinking=thinking, model_slot_held=model_slot_held,
         )
         runtime = fallback
     return response, runtime
@@ -485,24 +516,26 @@ def chat_stream(
         }
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
-        resp, _ = _request(
-            kwargs, runtime, api_key, thinking_off, cancel_check, thinking=thinking,
-        )
-        try:
-            chunks = iter(resp)
-            while True:
+        with model_call_slot(cancel_check):
+            resp, _ = _request(
+                kwargs, runtime, api_key, thinking_off, cancel_check, thinking=thinking,
+                model_slot_held=True,
+            )
+            try:
+                chunks = iter(resp)
+                while True:
+                    with private_model_logs():
+                        chunk = next(chunks, None)
+                    if chunk is None:
+                        break
+                    choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
+                    delta = getattr(choice, "delta", None) if choice else None
+                    piece = getattr(delta, "content", None) if delta else None
+                    if piece:
+                        yield piece
+            finally:
                 with private_model_logs():
-                    chunk = next(chunks, None)
-                if chunk is None:
-                    break
-                choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
-                delta = getattr(choice, "delta", None) if choice else None
-                piece = getattr(delta, "content", None) if delta else None
-                if piece:
-                    yield piece
-        finally:
-            with private_model_logs():
-                resp.close()
+                    resp.close()
         check_cancellation(cancel_check)
     except GenerationCanceled:
         raise

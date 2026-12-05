@@ -4,7 +4,6 @@ from app.models.bank import Bank, BankMember, Document, DocumentChunk
 from app.models.chat import ChatApproval, ChatAttachment, ChatMessage, ChatRequest, ChatSession
 from app.models.deletion import DeletionOperation
 from app.models.favorite import Favorite, FavoriteGroup
-from app.models.generation_task import GenerationTask
 from app.models.notification import Notification
 from app.models.ops_run import OpsRun
 from app.models.paper import (
@@ -26,7 +25,7 @@ __all__ = [
     "AuthProof", "AuthSession", "EmailChange", "RefreshUse",
     "Bank", "BankMember", "Document", "DocumentChunk",
     "ChatApproval", "ChatAttachment", "ChatMessage", "ChatRequest", "ChatSession",
-    "DeletionOperation", "GenerationTask",
+    "DeletionOperation",
     "Favorite", "FavoriteGroup",
     "Notification",
     "OpsRun",

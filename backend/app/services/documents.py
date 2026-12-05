@@ -290,8 +290,8 @@ def _ocr_failure(exc: Exception) -> tuple[str, str]:
 
 
 
-def requeue_document(db: Session, doc: Document, *, actor: User | None = None) -> None:
-    """重新授权并排队，已发布的来源继续可读。"""
+def _prepare_requeue(db: Session, doc: Document, *, actor: User | None = None) -> Document:
+    """重新校验资料编辑权限并返回当前文档，不改变入库状态。"""
     bank_id, doc_id = doc.bank_id, doc.id
     expected_actor = _mutation_actor(db, actor.id if actor is not None else doc.uploader_id, actor)
     assert_mutations_allowed(db)
@@ -301,10 +301,37 @@ def requeue_document(db: Session, doc: Document, *, actor: User | None = None) -
         raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
     if current.status not in ("failed", "ready"):
         raise AppError("BAD_STATE", "仅失败或已完成的文档可重新解析", 400)
+    return current
+
+
+def _mark_requeued(db: Session, doc: Document) -> None:
     _set_stage(
-        db, current, "uploaded", "已重新排队，等待解析", 0,
+        db, doc, "uploaded", "已重新排队，等待解析", 0,
         error_message=None, ocr_status=None, ocr_error=None, ocr_task_id=None,
     )
+
+
+def requeue_document(db: Session, doc: Document, *, actor: User | None = None) -> None:
+    """重新授权并标记排队，已发布的来源继续可读。"""
+    _mark_requeued(db, _prepare_requeue(db, doc, actor=actor))
+
+
+def queue_reprocess(
+    db: Session,
+    background: BackgroundTasks,
+    doc: Document,
+    mineru_token: str | None,
+    *,
+    deepseek_api_key: str | None = None,
+    actor: User | None = None,
+) -> Document:
+    """先登记后台任务，再提交排队状态，避免调度失败留下不可重试状态。"""
+    current = _prepare_requeue(db, doc, actor=actor)
+    background.add_task(
+        run_ingestion, current.id, mineru_token, deepseek_api_key=deepseek_api_key,
+    )
+    _mark_requeued(db, current)
+    return current
 
 
 def _ocr_markdown(

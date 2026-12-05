@@ -61,13 +61,13 @@ export default function GenerateTab() {
   const {
     messages, botThinking, profile, retryChat, editChat, activeSessionId, failedChatTurns, questionRevision,
     showToast, chatProgress, chatStartedAt, addChatAttachments, pendingConfirm, confirmBusy,
-    sessionLoading, questionsClearing, generating, generationRecoveryError, chatStatusUnconfirmed,
+    sessionLoading, questionsClearing, chatStatusUnconfirmed,
     chatPauseStatus, confirmChatShortage, pendingOriginalShortageMessageId, pendingSourceClarification, sessionMode,
   } = useApp()
   const showWelcome = !questionRevision && messages.length === 0 && !botThinking
     && pendingConfirm === null && !sessionLoading
-  const interactionBusy = botThinking || sessionLoading || questionsClearing || generating || chatStatusUnconfirmed
-    || generationRecoveryError !== null || confirmBusy || pendingConfirm !== null
+  const interactionBusy = botThinking || sessionLoading || questionsClearing || chatStatusUnconfirmed
+    || confirmBusy || pendingConfirm !== null
   const [dragOver, setDragOver] = useState(false)
   const [now, setNow] = useState(() => Date.now())
 

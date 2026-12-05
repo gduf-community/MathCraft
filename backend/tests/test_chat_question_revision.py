@@ -296,7 +296,7 @@ def test_rejected_review_records_a_reply_and_preserves_the_accepted_draft(
 
 
 def test_independent_review_rejects_a_model_edit_with_the_wrong_answer(
-    client, teacher, original_question, monkeypatch,
+    client, teacher, original_question, monkeypatch, sdk_model,
 ):
     def model_reply(messages, **_):
         if "数学题修订助手" in messages[0]["content"]:
@@ -307,6 +307,7 @@ def test_independent_review_rejects_a_model_edit_with_the_wrong_answer(
             "evidence": "由导数 $2x$ 代入 $x=2$，得到 $4$。",
         }
 
+    sdk_model.on_reply("数学题修订助手", lambda _call: '{"answer":"B"}')
     monkeypatch.setattr(llm, "chat_json", model_reply)
     session = _open_revision(client, teacher, original_question)
     initial = _json(client.get(session, headers=teacher))["revision"]

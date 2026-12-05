@@ -2,16 +2,19 @@
 import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
-from app.schemas.question import GenerateParams, Question, TypeCount
+from app.schemas.question import ExistingQuestion, GenerateParams, Question, TypeCount
 from app.services import question_review
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats, review_questions as real_review
-from app.services.rag import chat_flow, question_gen
+from app.services.rag import chat_flow, llm, question_gen, sdk_runtime
 from app.services.rag.original_source import (
     attachment_exercises, extract_source_exercises, is_source_edit,
 )
+from app.services.rag.sdk_runtime import open_model
+from app.services.run_events import AgentMetadataClient
 
 
 def _block(index, text, *, page=None, paragraph=None, source="original"):
@@ -254,17 +257,20 @@ def test_variant_refill_requires_explicit_confirmation_and_only_fills_deficit(mo
     assert groups[0].missing == 0
 
 
-def test_chat_shortage_reply_resumes_original_request_without_slot_extraction(monkeypatch):
+def test_chat_shortage_choice_restores_original_params_without_retrieval(monkeypatch):
     initial = {"scope": "第三章", "source_mode": "original", "difficulty": "中",
                "types": [{"type": "compute", "count": 2}], "original_shortage_pending": True}
     slots = Mock(side_effect=AssertionError("explicit confirmation needs no slot model"))
-    generate = Mock(return_value=[Question(type="compute", stem="求 1+2。")])
+    generate = Mock(side_effect=AssertionError("confirmation reuses frozen originals"))
+    begin = Mock()
     monkeypatch.setattr(chat_flow, "extract_slots", slots)
     monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    result = chat_flow.handle_chat("bank", "doc", "教材", "2", [], initial)
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材", "", [], initial, shortage_choice="fill_with_variants", on_generate=begin,
+    )
     assert result["done"]
     assert not result["slot_state"].get("original_shortage_pending")
-    params = generate.call_args.args[0]
+    params = begin.call_args.args[0]
     assert params.original_shortage_choice == "fill_with_variants"
     assert params.source_mode == "original" and params.types[0].count == 2
 
@@ -286,17 +292,42 @@ def test_generated_question_classification_requires_verified_source_relation(
     ], "", lambda: None, complete_document=True)
     tc = TypeCount(type="compute", count=1)
     params = GenerateParams(kb_id="bank", doc_id="doc", source_mode="variant_data", types=[tc])
-    monkeypatch.setattr(question_gen.llm, "chat_stream", lambda *_args, **_kwargs: iter([
-        json.dumps({"questions": [{
-            "type": "compute", "stem": "求 $x+2=4$ 的解。", "classification": "original",
-        }]}),
-    ]))
-    monkeypatch.setattr(question_gen.llm, "chat_json", lambda *_args, **_kwargs: {
-        "is_variant": related,
-    })
+    requests = []
+
+    def complete(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("response_format") == {"type": "json_object"}:
+            content = json.dumps({"is_variant": related})
+        else:
+            content = json.dumps({"questions": [{
+                "type": "compute", "stem": "求 $x+2=4$ 的解。", "classification": "original",
+            }]})
+        return httpx.Response(200, json={
+            "id": "fixture-variant", "object": "chat.completion", "created": 1,
+            "model": "fixture-model", "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content},
+            }],
+        })
+
+    transport = httpx.MockTransport(complete)
+    monkeypatch.setattr(sdk_runtime, "open_model", open_model)
+    monkeypatch.setattr(llm, "_thinking_off_cache", {})
+    monkeypatch.setattr(sdk_runtime, "AgentMetadataClient", lambda model: AgentMetadataClient(
+        model, transport=transport,
+    ))
+    key = llm.ResolvedApiKey(llm.LlmRuntime(
+        "fixture-personal-key", "https://fixture.invalid/v1", "fixture-model", "personal",
+    ))
     questions = question_gen._gen_batch(
-        tc, params, "教材.pdf", "", 1, [], False, None, [], "", variant_source=source,
+        tc, params, "教材.pdf", "", 1, [], False, key, [], "", variant_source=source,
     )
+    _, verification = requests
+    assert verification["response_format"] == {"type": "json_object"}
+    payload = json.loads(verification["messages"][-1]["content"])
+    assert payload["original"]["stem"] == source.stem
+    assert payload["candidate"]["stem"] == "求 $x+2=4$ 的解。"
     if related:
         question, = questions
         assert question.classification == "variant"
@@ -454,3 +485,21 @@ def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch, db
     )
     assert reviewed == []
     assert stats.candidate_rejections[candidate.id] == "创新题与母题相同"
+
+
+def test_chat_excludes_existing_preview_when_first_selecting_original_candidates(monkeypatch):
+    first = "求 $x+1=2$ 的解。"
+    second = "求 $x+2=4$ 的解。"
+    options = [{"label": "A", "text": "1"}, {"label": "B", "text": "2"}]
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *_args, **_kwargs: [
+        _block(0, f"# 第一章\n## 选择题\n1. {first}\nA. 1 B. 2\n2. {second}\nA. 1 B. 2", page=2),
+    ])
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材.pdf", "取一道原题", [],
+        {"scope": "第1章", "difficulty": "中", "types": [{"type": "single", "count": 1}]},
+        source_mode="original", extracted_slots={},
+        existing_questions=[ExistingQuestion.model_validate({
+            "type": "single", "stem": first, "options": options,
+        })],
+    )
+    assert [question.stem for question in result["questions"]] == [second]

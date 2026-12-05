@@ -3,14 +3,18 @@
 from alembic import command
 from alembic.script import ScriptDirectory
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.models import GenerationBatch, OpsRun, Question
+from conftest import make_questions
 from test_ops_runs_migration import migration_config
 
 
 @pytest.mark.parametrize("previous", [
     "base", "o0b1c2d34567", "j5f6g7h8i900", "q2d3e4f56789", "r3e4f5a67890", "u6b7c8d90123",
+    "approval20261202",
 ])
 def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previous):
     url = f"sqlite:///{(tmp_path / 'branches.sqlite').as_posix()}"
@@ -18,6 +22,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
     config = migration_config()
     command.upgrade(config, previous)
     engine = create_engine(url)
+    preserved = {}
     try:
         if previous != "base":
             with engine.begin() as connection:
@@ -60,27 +65,51 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                         "UPDATE platform_llm_settings SET model='synthetic-model', "
                         "encrypted_key='synthetic-ciphertext-not-a-real-credential' WHERE id=1"
                     ))
+        if previous == "approval20261202":
+            with Session(engine) as db:
+                question_id, = make_questions(db, "legacy", [("single", "A", 5)])
+                batch = db.get(GenerationBatch, db.get(Question, question_id).batch_id)
+                db.execute(text(
+                    "INSERT INTO generation_tasks "
+                    "(id,user_id,bank_id,document_id,mode,params_json,run_id,request_id,status,"
+                    "progress,stage,batch_id,created_at,updated_at) VALUES "
+                    "('task_old','legacy',:bank,:doc,'parametric','{}','run_old','request_old',"
+                    "'done',100,'done',:batch,'2026-01-01','2026-01-01')"
+                ), {"bank": batch.bank_id, "doc": batch.document_id, "batch": batch.id})
+                db.execute(text(
+                    "INSERT INTO ops_runs "
+                    "(run_id,entrypoint,status,owner_user_id,bank_id,document_id,task_id,batch_id,"
+                    "requested_count,delivered_count,accepted_at,started_at,finished_at,"
+                    "last_observed_at) VALUES ('run_old','parameterized','completed','legacy',"
+                    ":bank,:doc,'task_old',:batch,1,1,"
+                    "'2026-01-01','2026-01-01','2026-01-01','2026-01-01')"
+                ), {"bank": batch.bank_id, "doc": batch.document_id, "batch": batch.id})
+                db.commit()
+                for model in (GenerationBatch, Question, OpsRun):
+                    table = model.__table__
+                    preserved[table] = db.execute(select(table)).all()
+                    assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["approval20261202"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["retiregen20261204"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
                    for index in inspector.get_indexes("chat_requests"))
         assert {
-            "platform_llm_settings", "generation_tasks", "ops_runs",
+            "platform_llm_settings", "generation_batches", "ops_runs", "questions",
             "chat_requests", "chat_attachments", "chat_approvals",
         } <= tables
         assert "deepseek_base_url" in {
             column["name"] for column in inspector.get_columns("user_model_settings")
         }
-        assert {"request_id", "execution_finished_at"} <= {
-            column["name"] for column in inspector.get_columns("generation_tasks")
-        }
+        assert tables.isdisjoint({"generation_tasks", "generation_shortages"})
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["approval20261202"]
+            )).scalars().all() == ["retiregen20261204"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+            for table, rows in preserved.items():
+                assert connection.execute(select(table)).all() == rows
             if previous != "base":
                 assert connection.execute(text(
                     "SELECT account,display_name FROM users WHERE id='legacy'"

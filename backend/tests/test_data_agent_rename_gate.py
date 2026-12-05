@@ -23,11 +23,10 @@ def _papers(db: Session, owner: User, count: int = 2) -> list[Paper]:
     return rows
 
 
-def _preview(db: Session, owner: User, monkeypatch: pytest.MonkeyPatch, **overrides) -> str:
+def _preview(db: Session, owner: User, **overrides: object) -> str:
     dsl = {"entity": "papers", "action": "update", "set_name": "新名称",
            "order_by": "-name", **overrides}
-    monkeypatch.setattr(data_agent, "chat_json", lambda *args, **kwargs: dsl)
-    return published_preview(db, owner, "修改试卷名称", None)["confirm"]["id"]
+    return published_preview(db, owner, dsl)["confirm"]["id"]
 
 
 def _assert_names(expected: dict[str, str]) -> None:
@@ -37,11 +36,11 @@ def _assert_names(expected: dict[str, str]) -> None:
 
 @pytest.mark.parametrize("count", [1, 2])
 def test_rename_preview_then_whole_delete_rejects_entire_batch(
-    owner, db, monkeypatch, isolated_redis, count,
+    owner, db, isolated_redis, count,
 ):
     rows = _papers(db, owner, count)
     expected = {row.id: row.name for row in rows}
-    confirm_id = _preview(db, owner, monkeypatch)
+    confirm_id = _preview(db, owner)
     deleted_id = rows[-1].id
     # 用另一个真实会话删除，保留执行会话中的旧实体，验证写门禁确实刷新状态。
     with SessionLocal() as writer:
@@ -70,7 +69,7 @@ def test_rename_locks_in_id_order_and_only_updates_preview_targets(owner, db, mo
     foreign = Paper(id="rename_gate_foreign", owner_id=other.id, name="其他账号")
     db.add(foreign)
     db.commit()
-    confirm_id = _preview(db, owner, monkeypatch, limit=2)
+    confirm_id = _preview(db, owner, limit=2)
     late = Paper(id="rename_gate_late", owner_id=owner.id, name="预览后新建")
     db.add(late)
     db.commit()
@@ -97,7 +96,7 @@ def test_rename_rechecks_owner_before_and_after_lock(owner, db, monkeypatch, at_
     other = db.query(User).filter_by(account="student").one()
     other_id = other.id
     target_id = rows[-1].id
-    confirm_id = _preview(db, owner, monkeypatch)
+    confirm_id = _preview(db, owner)
 
     def transfer() -> None:
         with SessionLocal() as writer:
@@ -129,7 +128,7 @@ def test_rename_rechecks_owner_before_and_after_lock(owner, db, monkeypatch, at_
 def test_rename_commit_failure_rolls_back_entire_batch(owner, db, monkeypatch, isolated_redis):
     rows = _papers(db, owner)
     expected = {row.id: row.name for row in rows}
-    confirm_id = _preview(db, owner, monkeypatch)
+    confirm_id = _preview(db, owner)
     original_commit = db.commit
 
     def fail_commit() -> None:
@@ -146,9 +145,9 @@ def test_rename_commit_failure_rolls_back_entire_batch(owner, db, monkeypatch, i
 
 
 @pytest.mark.parametrize("accepted", [False, True])
-def test_rename_confirmation_remains_single_use(owner, db, monkeypatch, accepted):
+def test_rename_confirmation_remains_single_use(owner, db, accepted):
     row = _papers(db, owner, 1)[0]
-    confirm_id = _preview(db, owner, monkeypatch)
+    confirm_id = _preview(db, owner)
 
     receipt = data_agent.execute_confirmed(db, owner, confirm_id, accepted, session_id=SESSION_ID)
 

@@ -1,9 +1,11 @@
 """平台配置的文本重排服务，未覆盖时沿用既有部署凭据。"""
 import math
+from functools import partial
 
 import httpx
 
 from app import local_secrets
+from app.services.rag import material_http
 from app.services.rag_runtime import current_snapshot
 
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
@@ -18,12 +20,12 @@ def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[d
     if not documents:
         return []
     config = current_snapshot().config
+    post = material_http.post if material_http.has_deadline() else partial(httpx.post, timeout=60.0)
     try:
-        resp = httpx.post(
+        resp = post(
             f"{config.rerank_base_url}/rerank",
             headers={"Authorization": f"Bearer {config.rerank_api_key or local_secrets.SILICONFLOW_API_KEY}"},
             json={"model": config.rerank_model, "query": query, "documents": documents, "top_n": top_n or len(documents)},
-            timeout=60.0,
         )
         resp.raise_for_status()
         results = resp.json()["results"]

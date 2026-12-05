@@ -1,13 +1,17 @@
 """按用户的模型配置：DeepSeek 密钥与 MinerU Token 的读取、掩码与生效值。"""
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
 from app import local_secrets
+from app.config import settings
 from app.errors import AppError
 from app.models import User, UserModelSetting
 from app.services.auth import has_verified_email
+from app.services.rag import llm
 from app.services.rag.llm import LlmRuntime, ResolvedApiKey, resolve_llm_runtime
+from app.services.rag.model_logging import private_model_logs
 
 
 def get_setting(db: Session, user_id: str) -> UserModelSetting:
@@ -20,23 +24,58 @@ def get_setting(db: Session, user_id: str) -> UserModelSetting:
     return row
 
 
+def resolve_user_llm_runtime(
+    row: UserModelSetting | None,
+    *,
+    draft_key: str | None = None,
+    draft_base_url: str | None = None,
+) -> LlmRuntime:
+    """解析个人、平台及部署配置，连接测试可覆盖个人输入而不保存。"""
+    personal_key = (draft_key or "").strip() or (
+        row.deepseek_api_key if row else None
+    )
+    if draft_base_url and draft_base_url.strip():
+        base_url = validate_deepseek_base_url(draft_base_url)
+        if not personal_key:
+            raise AppError(
+                "DEEPSEEK_KEY_MISSING",
+                "测试个人 DeepSeek Base URL 需要提供或保存个人 API Key",
+                400,
+            )
+    else:
+        base_url = getattr(row, "deepseek_base_url", None) if row else None
+
+    runtime = resolve_llm_runtime(personal_key)
+    return replace(runtime, base_url=base_url) if personal_key and base_url else runtime
+
+
 def get_effective_llm_runtime(db: Session, user_id: str) -> LlmRuntime:
     """读取个人配置并一次解析完整运行快照，不提交或释放调用者事务。"""
-    row = db.get(UserModelSetting, user_id)
-    if row and row.deepseek_api_key:
-        runtime = resolve_llm_runtime(row.deepseek_api_key)
-        base_url = getattr(row, "deepseek_base_url", None)
-        if base_url:
-            return LlmRuntime(
-                runtime.api_key, base_url, runtime.model, "personal",
-            )
-        return runtime
-    return resolve_llm_runtime(None)
+    return resolve_user_llm_runtime(db.get(UserModelSetting, user_id))
+
+
+def deepseek_model_label(runtime: LlmRuntime) -> str:
+    """仅为部署配置的模型标识使用部署显示名。"""
+    if runtime.model == settings.deepseek_model:
+        return settings.deepseek_display_name
+    return runtime.model
 
 
 def get_effective_deepseek_key(db: Session, user_id: str) -> str:
     """兼容旧调用链的字符串参数，完整凭据及来源仅附于内存对象。"""
     return ResolvedApiKey(get_effective_llm_runtime(db, user_id))
+
+
+def require_deepseek_key(db: Session, user_id: str) -> str:
+    """保留旧调用方的必需凭据语义，同时复用完整运行时解析。"""
+    key = get_effective_deepseek_key(db, user_id)
+    if not key:
+        raise AppError(
+            "DEEPSEEK_KEY_MISSING",
+            "尚未配置 DeepSeek API Key，请到个人中心 → API 配置中填写",
+            400,
+        )
+    return key
 
 
 def validate_deepseek_base_url(value: str) -> str:
@@ -65,15 +104,18 @@ def get_effective_mineru_token(db: Session, user_id: str) -> str:
     return local_secrets.MINERU_DEFAULT_TOKEN
 
 
-def require_deepseek_key(db: Session, user_id: str) -> str:
-    key = get_effective_deepseek_key(db, user_id)
-    if not key:
-        raise AppError(
-            "DEEPSEEK_KEY_MISSING",
-            "尚未配置 DeepSeek API Key，请到个人中心 → API 配置中填写",
-            status_code=400,
+def probe_deepseek(runtime: LlmRuntime) -> str:
+    """对指定快照发送探测请求，鉴权失败时保留该结果。"""
+    with private_model_logs():
+        reply = llm.run_with_model_slot(
+            lambda: llm.get_client(runtime=runtime).chat.completions.create(
+                model=runtime.model,
+                messages=[{"role": "user", "content": "ping"}],
+                temperature=0.0,
+                max_tokens=8,
+            ),
         )
-    return key
+    return (reply.choices[0].message.content or "")[:32]
 
 
 def mask(secret: str | None) -> str | None:

@@ -12,7 +12,6 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from fastapi import BackgroundTasks
 from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -20,9 +19,10 @@ from sqlalchemy.orm import Session
 import conftest
 from app.db import SessionLocal, engine
 from app.models import OpsRun
-from app.services.rag import question_gen, chat_flow
+from app.services.rag import chat_flow
 from test_admin import admin_headers
-from test_generation_runs import resources, body, post_chat, records
+from test_generation_runs import post_chat, records
+from test_generation_runs import resources as resources
 
 
 @pytest.fixture(autouse=True)
@@ -94,57 +94,39 @@ def query_actual(client, headers, expected_status, expected_id=None):
     return row
 
 
-@pytest.mark.parametrize("path", ["chat", "/api/generate", "/api/generate/start"])
-def test_actual_paths_publish_completed_runs_to_admin_queries(
-    client, teacher, resources, db, monkeypatch, path,
+def test_chat_publishes_completed_runs_to_admin_queries(
+    client, teacher, resources, db, monkeypatch,
 ):
     headers = admin_headers(client, db)
-    original = chat_flow.generate_questions if path == "chat" else question_gen.generate_questions
+    original = chat_flow.generate_questions
     seen = []
 
     def generate(*args, **kwargs):
         seen.append(query_actual(client, headers, "running").run_id)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow if path == "chat" else question_gen, "generate_questions", generate)
-    queued = []
-    if path.endswith("start"):
-        monkeypatch.setattr(BackgroundTasks, "add_task", lambda self, fn, *a, **kw:
-                            queued.append((fn, a, kw)))
-    response = (post_chat(client, teacher, resources) if path == "chat" else
-                client.post(path, headers=teacher, json=body(resources)))
-    assert response.status_code in (200, 202), response.text
-    if queued:
-        accepted = query_actual(client, headers, "accepted")
-        assert accepted.task_id == response.json()["task_id"]
-        fn, args, kwargs = queued[0]
-        assert kwargs["run_id"] == accepted.run_id
-        fn(*args, **kwargs)
+    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    response = post_chat(client, teacher, resources)
+    assert response.status_code == 200, response.text
     assert len(seen) == 1
     completed = query_actual(client, headers, "completed", seen[0])
     assert completed.requested_count == completed.delivered_count == 2
     assert completed.batch_id is not None
-    assert completed.session_id == (resources["session_id"] if path == "chat" else None)
+    assert completed.session_id == resources["session_id"]
     assert completed.accepted_at <= completed.started_at <= completed.finished_at
 
 
-@pytest.mark.parametrize("path", ["chat", "/api/generate", "/api/generate/start"])
 def test_actual_failure_is_queryable_without_exception_body(
-    client, teacher, resources, db, monkeypatch, path,
+    client, teacher, resources, db, monkeypatch,
 ):
     headers = admin_headers(client, db)
 
     def reject(*args, **kwargs):
         raise ValueError("synthetic-private-generation-fault")
 
-    monkeypatch.setattr(question_gen, "generate_questions", reject)
     monkeypatch.setattr(chat_flow, "generate_questions", reject)
-    try:
-        response = (post_chat(client, teacher, resources) if path == "chat" else
-                    client.post(path, headers=teacher, json=body(resources)))
-        assert "synthetic-private-generation-fault" not in response.text
-    except ValueError as exc:
-        assert str(exc) == "synthetic-private-generation-fault"
+    response = post_chat(client, teacher, resources)
+    assert "synthetic-private-generation-fault" not in response.text
     row = query_actual(client, headers, "failed")
     assert row.error_code == "GENERATION_ERROR"
     assert row.delivered_count == 0 and row.batch_id is None
@@ -190,7 +172,7 @@ def test_uncertain_business_commit_is_queryable_as_unknown(
 
     monkeypatch.setattr(GenerationRun, "complete_in_transaction", prepare)
     monkeypatch.setattr(Session, "commit", uncertain_commit)
-    response = client.post("/api/generate", headers=teacher, json=body(resources))
+    response = post_chat(client, teacher, resources)
     assert response.status_code == 503
     assert "synthetic-private-commit-fault" not in response.text
     row = query_actual(client, headers, "unknown")

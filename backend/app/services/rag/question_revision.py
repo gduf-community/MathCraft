@@ -14,7 +14,7 @@ from app.schemas.question import OptionItem, Question
 from app.services import question_review
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.question_dedup import QuestionDeduper
-from app.services.rag import embeddings, llm
+from app.services.rag import embeddings, llm, sdk_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -117,16 +117,11 @@ def revise_question(
         "scope": scope,
         "attachmentContext": attachment_context,
     }, ensure_ascii=False)
-    messages = [
-        {"role": "system", "content": _REVISION_PROMPT},
-        {"role": "user", "content": revision.message_content(payload)},
-    ]
-
     try:
         raw = run_checked(
-            cancel_check, llm.chat_json, messages,
-            api_key=api_key, cancel_check=cancel_check, retries=0, budget_escalations=0,
-            thinking_off=True, temperature=0.2,
+            cancel_check, sdk_runtime.run_json_agent, "question_revision", _REVISION_PROMPT,
+            [sdk_runtime.user_input(payload, list(images))], api_key,
+            cancel_check=cancel_check, thinking=False, temperature=0.2,
         )
     except llm.LLMError:
         return None, "修订模型未返回可用结果"

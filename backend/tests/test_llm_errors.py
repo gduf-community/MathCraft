@@ -7,13 +7,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openai import OpenAI
-from sqlalchemy.orm import Session
 
-from app.models import Document, DocumentChunk
-from app.models.base import new_id
 from app.config import settings
 from app.services.rag import fts, llm, vectorstore
-from conftest import create_bank
 
 
 FAKE_KEY = "fake-llm-key-for-error-regression-only"
@@ -208,78 +204,6 @@ def test_llm_stream_iteration_error_is_redacted_and_closed(
     exposed = "".join(traceback.format_exception(caught.value)) + caplog.text
     for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
         assert private not in exposed
-
-
-@pytest.mark.parametrize("failure,expected", FAILURES + [
-    pytest.param("stream", GENERIC_ERROR, id="stream-iteration"),
-])
-def test_generation_sdk_error_is_redacted_in_progress(
-    client: TestClient, teacher: dict[str, str], db: Session,
-    sdk_transport: SdkTransport, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, failure: int | str, expected: str,
-) -> None:
-    """真实出题编排遇到 SDK 错误后，公开 progress 只含固定提示且释放生成锁。"""
-    bank = create_bank(client, teacher)
-    user_id = client.get("/api/auth/me", headers=teacher).json()["user"]["id"]
-    document_id = new_id("doc")
-    chunk_id = new_id("chunk")
-    db.add(Document(
-        id=document_id, bank_id=bank["id"], name="导数.md", format="MD", size_bytes=1,
-        storage_path="fake-unused-document.md", status="ready", uploader_id=user_id,
-    ))
-    db.flush()
-    stem = "函数 $f(x)=x^2$ 在 $x=3$ 处的导数是多少？"
-    exercise = f"# 导数与求导法则\n## 单项选择题\n1. {stem}\nA. 3\nB. 6\nC. 9\nD. 12"
-    db.add(DocumentChunk(
-        id=chunk_id, bank_id=bank["id"], document_id=document_id, chunk_index=0, page=1,
-        text=exercise, tokens="导数 求导 法则", char_count=len(exercise),
-    ))
-    fts.insert_rows(db, [{
-        "chunk_id": chunk_id, "bank_id": bank["id"], "document_id": document_id,
-        "tokens": "导数 求导 法则",
-    }])
-    db.commit()
-    # 向量存储为外部边界；实际 SQL/FTS 检索与出题编排均执行。
-    monkeypatch.setattr(vectorstore, "search", lambda *args, **kwargs: [])
-    assert client.put(
-        "/api/users/me/model-settings", headers=teacher, json={"deepseek_api_key": FAKE_KEY},
-    ).status_code == 200
-    generation_prompts: list[str] = []
-
-    def reject(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        if payload.get("stream"):
-            generation_prompts.append(payload["messages"][-1]["content"])
-            if failure == "stream":
-                return httpx.Response(
-                    200, headers={"content-type": "text/event-stream"},
-                    stream=ResponseStream("sse"),
-                )
-        return _reject(request, 400 if failure == "stream" else failure)
-
-    sdk_transport(reject)
-    body = {
-        "bank_id": bank["id"], "document_id": document_id,
-        "types": [{"type": "single", "count": 1}], "difficulty": "中", "scope": "导数",
-        "source_mode": "variant_data",
-    }
-    started = client.post("/api/generate/start", headers=teacher, json=body)
-    assert started.status_code == 202, started.text
-    task_id = started.json()["task_id"]
-
-    response = client.get(f"/api/generate/progress/{task_id}", headers=teacher)
-
-    assert generation_prompts and all(stem in prompt for prompt in generation_prompts)
-    assert response.status_code == 200
-    progress = response.json()
-    assert progress["done"] is True
-    assert progress["error"] == {"message": expected}
-    assert progress["questions"] == []
-    assert progress["batch_id"] is None
-    for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
-        assert private not in response.text + caplog.text
-    # 同一用户再次请求可受理，说明失败任务没有遗留生成锁。
-    assert client.post("/api/generate/start", headers=teacher, json=body).status_code == 202
 
 
 @pytest.mark.parametrize("mode", ["text", "json", "stream"])

@@ -21,11 +21,10 @@ from app.models.question import Question as QuestionRow
 from app.schemas.question import ExistingQuestion, Question, QuestionType, normalize_latex
 from app.services.generation_cancellation import (
     GenerationCanceled,
-    cancellation_kwargs,
     check_cancellation,
     run_checked,
 )
-from app.services.rag import embeddings, llm
+from app.services.rag import embeddings, sdk_runtime
 
 _RECALL_LIMIT = 5
 _CHOICE_TYPES = frozenset({QuestionType.single, QuestionType.multiple, QuestionType.judge})
@@ -431,8 +430,10 @@ class QuestionDeduper:
         ]
 
     def _request_verdict(self, messages: list[dict[str, str]]) -> object:
-        return llm.chat_json(
-            messages,
-            api_key=self._api_key, retries=0, thinking_off=True, temperature=0.0,
-            **cancellation_kwargs(self._cancel_check),
+        """Use the shared Agents SDK JSON runtime for semantic duplicate review."""
+        check_cancellation(self._cancel_check)
+        return sdk_runtime.run_json_agent(
+            "question_dedup", messages[0]["content"], messages[1]["content"], self._api_key,
+            max_output_tokens=200, temperature=0.0, thinking=False,
+            cancel_check=self._cancel_check, retries=0, budget_escalations=0,
         )
