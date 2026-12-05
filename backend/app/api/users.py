@@ -71,7 +71,7 @@ def update_profile(
 
 @router.post("/avatar", responses={
     400: {"model": ErrorResponse},
-    422: {"model": ErrorResponse},
+    422: {"model": ErrorResponse, "description": "Unprocessable Content"},
     503: {"model": ErrorResponse},
 })
 async def upload_avatar(
@@ -145,7 +145,7 @@ def read_model_settings(
 
 
 @router.put("/model-settings", response_model=ModelSettingsSaved, responses={
-    422: {"model": ErrorResponse},
+    422: {"model": ErrorResponse, "description": "Unprocessable Content"},
 })
 def save_model_settings(
     body: ModelSettingsBody,
@@ -170,7 +170,7 @@ def save_model_settings(
 
 @router.post("/model-settings/test-deepseek", response_model=DeepSeekTestResult, responses={
     400: {"model": ErrorResponse},
-    422: {"model": ErrorResponse},
+    422: {"model": ErrorResponse, "description": "Unprocessable Content"},
 })
 def test_deepseek(
     body: ModelTestBody | None = None,
@@ -203,7 +203,7 @@ def test_deepseek(
     summary="测试 MinerU 连接与鉴权（不验证文件解析）",
     responses={
         400: {"model": ErrorResponse},
-        422: {"model": ErrorResponse},
+        422: {"model": ErrorResponse, "description": "Unprocessable Content"},
     },
 )
 def test_mineru(
