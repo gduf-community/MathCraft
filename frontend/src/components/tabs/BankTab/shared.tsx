@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { useId, useRef, useState } from 'react'
 import { FileUp } from 'lucide-react'
 import type { BankDoc } from '../../../api/banks'
+import type { DocumentReprocessSource } from '../../../api/backend'
 import { openPdfDocument } from '../../../api/documentPreview'
 import { useToast } from '../../../store/ToastContext'
 import { DOCUMENT_ACCEPT } from './uploadFiles'
@@ -84,7 +85,7 @@ export function DocumentFailure({
 }: {
   doc: BankDoc
   reprocessing?: boolean
-  onRetry?: () => void
+  onRetry?: (source: DocumentReprocessSource) => void
 }) {
   const id = useId()
   const [expanded, setExpanded] = useState(false)
@@ -96,12 +97,21 @@ export function DocumentFailure({
     </div>
   }
   const failed = doc.status === 'failed'
-  const reprocess = failed || doc.status === 'ready' ? onRetry : undefined
-  if (!failed && !reprocess) return null
+  const canRetry = !!onRetry && (failed || doc.status === 'ready')
+  if (!failed && !canRetry) return null
+
+  const availability = doc.sourceAvailability
+  const canRetrySimplified = canRetry && doc.isScanned && availability?.original === true
+    && (availability.simplified === false || !!availability.simplifiedError)
+  const retry = (source: DocumentReprocessSource) => {
+    setExpanded(false)
+    onRetry?.(source)
+  }
+  const retryClass = 'min-h-11 rounded px-2 text-primary underline focus-visible:outline-2 focus-visible:outline-primary'
   const errors = [...new Set([
     doc.errorMessage,
-    doc.sourceAvailability?.simplifiedError,
-    doc.sourceAvailability?.originalError,
+    availability?.simplifiedError,
+    availability?.originalError,
   ].filter(Boolean))]
   if (!errors.length) errors.push('未返回具体错误，请稍后重试或联系管理员')
   const details = [
@@ -111,19 +121,17 @@ export function DocumentFailure({
   ].filter(Boolean).join('\n')
   return (
     <div className="mt-2 space-y-2 text-sm">
-      <div className="flex gap-3">
+      <div className="flex flex-wrap items-center gap-x-3">
         {failed && <button type="button" aria-expanded={expanded} aria-controls={id}
           onClick={() => setExpanded((value) => !value)}
           className="rounded px-2 py-1 text-red-700 underline focus-visible:outline-2 focus-visible:outline-primary">
           {expanded ? '收起失败详情' : '展开失败详情'}
         </button>}
-        {reprocess && <button type="button"
-          className="rounded px-2 py-1 text-primary underline focus-visible:outline-2 focus-visible:outline-primary"
-          onClick={() => {
-            setExpanded(false)
-            reprocess()
-          }}>
-          重新解析
+        {canRetry && <button type="button" className={retryClass} onClick={() => retry('original')}>
+          重新解析（原文）
+        </button>}
+        {canRetrySimplified && <button type="button" className={retryClass} onClick={() => retry('simplified')}>
+          重新生成简化稿
         </button>}
       </div>
       {failed && <div id={id} hidden={!expanded}>

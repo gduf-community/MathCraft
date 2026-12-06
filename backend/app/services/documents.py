@@ -70,7 +70,8 @@ def estimate_eta_minutes(filename: str, content: bytes) -> int:
 SIMPLIFIED_SUFFIX = "_知识点简化版"
 SIMPLIFIED_MANIFEST_VERSION = 4
 _PARSE_ERROR = "文档处理失败，请检查文件格式与内容后重新解析；仍失败请联系管理员"
-_SIMPLIFY_ERROR = "简化知识点文档生成失败，请检查文档结构或模型服务后重新解析"
+_SIMPLIFY_ERROR = "简化知识点文档生成失败，请检查文档结构或模型服务后重新生成简化稿"
+_SIMPLIFY_INPUT_ERROR = "无法读取与已发布原文一致的 OCR 缓存，请重新解析原文后再生成简化稿"
 
 
 def is_scanned_artifact(doc: Document) -> bool:
@@ -324,13 +325,19 @@ def queue_reprocess(
     *,
     deepseek_api_key: str | None = None,
     actor: User | None = None,
+    source: RetrievalSource | None = None,
 ) -> Document:
     """先登记后台任务，再提交排队状态，避免调度失败留下不可重试状态。"""
     current = _prepare_requeue(db, doc, actor=actor)
+    if source == "simplified" and not (current.is_scanned and current.original_version):
+        raise AppError("BAD_STATE", "生成简化稿需要已发布的扫描件原文", 400)
     background.add_task(
-        run_ingestion, current.id, mineru_token, deepseek_api_key=deepseek_api_key,
+        run_ingestion, current.id, mineru_token, deepseek_api_key=deepseek_api_key, source=source,
     )
-    _mark_requeued(db, current)
+    if source == "simplified":
+        _set_stage(db, current, "uploaded", "已排队，等待生成简化稿", 0, error_message=None)
+    else:
+        _mark_requeued(db, current)
     return current
 
 
@@ -609,9 +616,10 @@ def _cached_simplified(
 
 def _publish_scanned_sources(
     db: Session, doc: Document, markdown: str, pages: dict[str, int], deepseek_api_key: str | None,
+    *, original_only: bool,
 ) -> None:
     original = _ordered_markdown_chunks(markdown, pages, ocr=True)
-    paragraph_count = len(knowledge_simplify.markdown_paragraphs(markdown))
+    previous_original_error = doc.original_error
     original_version = None
     try:
         if not any(knowledge_simplify.has_effective_content(chunk.text) for chunk in original):
@@ -625,6 +633,19 @@ def _publish_scanned_sources(
         doc.original_error = _source_failure_message(exc, _PARSE_ERROR)
         db.commit()
 
+    if original_only:
+        # 完整入库可将原文失败写入两处。原文修好后清除这条继发错误。
+        if original_version and doc.simplified_error == previous_original_error:
+            doc.simplified_error = None
+        return
+    _publish_simplified_source(db, doc, markdown, original, original_version, deepseek_api_key)
+
+
+def _publish_simplified_source(
+    db: Session, doc: Document, markdown: str, original: list[Chunk],
+    original_version: str | None, deepseek_api_key: str | None,
+) -> None:
+    paragraph_count = len(knowledge_simplify.markdown_paragraphs(markdown))
     try:
         simplified_path = settings.upload_path() / doc.bank_id / f"{doc.id}_simplified.md"
         manifest_name = simplified_path.with_suffix(".manifest.json").name
@@ -674,6 +695,44 @@ def _publish_scanned_sources(
         db.commit()
 
 
+def _read_document_ocr_cache(
+    doc: Document,
+) -> tuple[Path, tuple[str, int, dict[str, int]] | None]:
+    ocr_root = settings.ocr_path().resolve()
+    result_dir = ocr_root / doc.id
+    if result_dir.parent != ocr_root or result_dir.resolve() != result_dir:
+        return result_dir, None
+    return result_dir, mineru.read_cached_without_pdf(
+        result_dir, page_count=doc.page_count, source_sha256=doc.original_sha256,
+    )
+
+
+def _retry_simplified(db: Session, doc: Document, deepseek_api_key: str | None) -> None:
+    _set_stage(db, doc, "chunking", "正在读取已发布原文", 45)
+    original_version = doc.original_version
+    _, cached = _read_document_ocr_cache(doc)
+    if not original_version or cached is None:
+        raise AppError("SIMPLIFY_INPUT_UNAVAILABLE", _SIMPLIFY_INPUT_ERROR, 409)
+    markdown, _, _ = cached
+    original = _ordered_markdown_chunks(markdown, ocr=True)
+    published = db.execute(
+        select(DocumentChunk.paragraph, DocumentChunk.text, DocumentChunk.page)
+        .where(
+            DocumentChunk.document_id == doc.id,
+            DocumentChunk.source_version == original_version,
+            DocumentChunk.has_original.is_(True),
+        )
+        .order_by(DocumentChunk.chunk_index)
+    ).all()
+    if [(chunk.meta["paragraph"], chunk.text) for chunk in original] != [
+        (row.paragraph, row.text) for row in published
+    ]:
+        raise AppError("SIMPLIFY_INPUT_UNAVAILABLE", _SIMPLIFY_INPUT_ERROR, 409)
+    for chunk, row in zip(original, published, strict=True):
+        chunk.meta["page"] = row.page
+    _publish_simplified_source(db, doc, markdown, original, original_version, deepseek_api_key)
+
+
 def _source_failure_message(exc: Exception, fallback: str) -> str:
     if isinstance(exc, (embeddings.EmbeddingError, vectorstore.VectorStoreError)):
         return str(exc)
@@ -703,13 +762,18 @@ def _native_chunks(file_path: Path) -> list[Chunk]:
 @with_snapshot
 def run_ingestion(
     document_id: str, mineru_token: str | None = None, *, deepseek_api_key: str | None = None,
+    source: RetrievalSource | None = None,
 ) -> None:
-    """解析原件，按来源独立发布 SQL、FTS 和向量版本。"""
+    """处理指定来源，独立发布 SQL、FTS 和向量版本。"""
     t0 = time.monotonic()
     with SessionLocal() as db:
         claimed = db.execute(
             update(Document).where(Document.id == document_id, Document.status == "uploaded")
-            .values(status="parsing", stage="正在解析文档", progress=10)
+            .values(
+                status="parsing",
+                stage="准备生成简化稿" if source == "simplified" else "正在解析文档",
+                progress=10,
+            )
             .returning(Document.id)
         ).scalar_one_or_none()
         db.commit()
@@ -720,55 +784,12 @@ def run_ingestion(
             return
         try:
             _require_ingestion(db, document_id)
-            original = original_upload_path(doc)
-            file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
-            missing_pdf = (original is None and is_scanned_artifact(doc)) or (
-                file_path.suffix.lower() == ".pdf" and not file_path.is_file()
-                and (doc.is_scanned or doc.text_source == "ocr")
-            )
-            if missing_pdf:
-                ocr_root = settings.ocr_path().resolve()
-                result_dir = ocr_root / doc.id
-                cached = None
-                if result_dir.resolve() == result_dir and result_dir.parent == ocr_root:
-                    cached = mineru.read_cached_without_pdf(
-                        result_dir, page_count=doc.page_count, source_sha256=doc.original_sha256,
-                    )
-                if cached is None:
-                    message = "原始 PDF 已不存在，且没有通过校验的全文 OCR 缓存"
-                    doc.original_error = message
-                    doc.simplified_error = message
-                    _fail(db, doc, message)
-                    return
-                markdown, doc.page_count, pages = cached
-                doc.is_scanned = True
-            elif not file_path.is_file():
-                message = "源文件不存在"
-                doc.original_error = message
-                doc.simplified_error = message
-                _fail(db, doc, message)
-                return
-
-            elif file_path.suffix.lower() == ".pdf":
-                doc.is_scanned, doc.page_count = mineru.detect_scanned_pdf(file_path)
+            if source == "simplified":
+                _retry_simplified(db, doc, deepseek_api_key)
             else:
-                doc.is_scanned, doc.page_count = False, None
-            if doc.is_scanned:
-                if not missing_pdf:
-                    markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
-                                                         mineru_token)
-                    pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
-                    if doc.original_sha256 is None:
-                        with file_path.open("rb") as pdf:
-                            doc.original_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
-                doc.original_name = original_document_name(doc)
-                _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
-                           text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
-                _publish_scanned_sources(db, doc, markdown, pages, deepseek_api_key)
-            else:
-                _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",
-                           ocr_status="not_needed")
-                _publish_source(db, doc, _native_chunks(file_path), "original", shared=True)
+                _ingest_original(
+                    db, doc, mineru_token, deepseek_api_key, original_only=source == "original",
+                )
 
             message = "；".join(dict.fromkeys(
                 error for error in (doc.original_error, doc.simplified_error) if error
@@ -791,7 +812,16 @@ def run_ingestion(
                 _require_ingestion(db, document_id, lock=True)
             except _IngestionStopped:
                 return
-            if isinstance(exc, AppError) and exc.code == "OCR_TOKEN_MISSING":
+            if source == "simplified":
+                code = "SIMPLIFY_RETRY_FAILED"
+                message = (
+                    _SIMPLIFY_INPUT_ERROR
+                    if isinstance(exc, AppError) and exc.code == "SIMPLIFY_INPUT_UNAVAILABLE"
+                    else _source_failure_message(exc, _SIMPLIFY_ERROR)
+                )
+            elif isinstance(exc, AppError) and exc.code == "SOURCE_FILE_UNAVAILABLE":
+                code, message = exc.code, exc.message
+            elif isinstance(exc, AppError) and exc.code == "OCR_TOKEN_MISSING":
                 code = exc.code
                 message = "未配置 MinerU Token，无法解析扫描版 PDF"
             elif doc.ocr_status == "running":
@@ -801,9 +831,56 @@ def run_ingestion(
                 message = _source_failure_message(exc, _PARSE_ERROR)
             logger.warning("Ingestion failed document=%s type=%s code=%s", document_id,
                            type(exc).__name__, code)
-            doc.original_error = message
-            doc.simplified_error = message
+            if source != "simplified":
+                doc.original_error = message
+            if source != "original":
+                doc.simplified_error = message
             _fail(db, doc, message)
+
+
+def _ingest_original(
+    db: Session, doc: Document, mineru_token: str | None, deepseek_api_key: str | None,
+    *, original_only: bool,
+) -> None:
+    original = original_upload_path(doc)
+    file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
+    missing_pdf = (original is None and is_scanned_artifact(doc)) or (
+        file_path.suffix.lower() == ".pdf" and not file_path.is_file()
+        and (doc.is_scanned or doc.text_source == "ocr")
+    )
+    if missing_pdf:
+        result_dir, cached = _read_document_ocr_cache(doc)
+        if cached is None:
+            raise AppError(
+                "SOURCE_FILE_UNAVAILABLE", "原始 PDF 已不存在，且没有通过校验的全文 OCR 缓存",
+                409,
+            )
+        markdown, doc.page_count, pages = cached
+        doc.is_scanned = True
+    elif not file_path.is_file():
+        raise AppError("SOURCE_FILE_UNAVAILABLE", "源文件不存在", 409)
+    elif file_path.suffix.lower() == ".pdf":
+        doc.is_scanned, doc.page_count = mineru.detect_scanned_pdf(file_path)
+    else:
+        doc.is_scanned, doc.page_count = False, None
+    if doc.is_scanned:
+        if not missing_pdf:
+            markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
+                                                 mineru_token)
+            pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
+            if doc.original_sha256 is None:
+                with file_path.open("rb") as pdf:
+                    doc.original_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
+        doc.original_name = original_document_name(doc)
+        _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
+                   text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
+        _publish_scanned_sources(
+            db, doc, markdown, pages, deepseek_api_key, original_only=original_only,
+        )
+    else:
+        _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",
+                   ocr_status="not_needed")
+        _publish_source(db, doc, _native_chunks(file_path), "original", shared=True)
 
 
 def recover_interrupted_ingestions() -> None:

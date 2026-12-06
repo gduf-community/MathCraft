@@ -105,6 +105,9 @@ def main() -> int:
         "图片与数据操作确认的契约和边界见",
         "[智能体对话与任务设计](design/对话四模式与主线整合.md)。\n\n",
         "扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，",
+        "文档重新处理请求可提交 `source`，`original` 重解析原文，"
+        "`simplified` 仅用已发布的扫描件原文生成简化稿。省略请求体沿用完整入库。"
+        "接口返回 `202` 后可轮询文档详情。"
         "检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。",
         "聊天出题支持 `original`、`variant_data`、`variant_context`、`new`，",
         "取材意图可用文字表达或随消息提交 `source_mode`。结果提供 `classification` 和 `provenance`。",

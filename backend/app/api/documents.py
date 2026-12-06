@@ -17,6 +17,7 @@ from app.models import Document
 from app.models.bank import RetrievalSource
 from app.schemas.auth import ErrorResponse
 from app.schemas.bank import (
+    DocumentReprocessBody,
     DocumentResponse,
     HybridSearchResponse,
     SearchBody,
@@ -114,15 +115,19 @@ def get_document_status(
 def reprocess_document(
     document_id: str,
     background: BackgroundTasks,
+    body: DocumentReprocessBody | None = None,
     access: BankAccess = Depends(require_bank_admin),
     db: Session = Depends(get_db),
 ):
+    """重新处理指定来源。省略请求体时执行完整入库。"""
     doc = _get_document(access.bank.id, document_id, db)
-    mineru_token = get_effective_mineru_token(db, access.member.user_id)
-    deepseek_api_key = get_effective_deepseek_key(db, access.member.user_id)
+    source = body.source if body else None
+    user_id = access.member.user_id
+    mineru_token = get_effective_mineru_token(db, user_id) if source != "simplified" else None
+    deepseek_api_key = get_effective_deepseek_key(db, user_id) if source != "original" else None
     queued = doc_service.queue_reprocess(
         db, background, doc, mineru_token, deepseek_api_key=deepseek_api_key,
-        actor=access.user,
+        actor=access.user, source=source,
     )
     return {
         "document_id": queued.id, "status": queued.status,

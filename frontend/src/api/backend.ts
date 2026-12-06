@@ -359,10 +359,18 @@ export async function uploadDocument(
   }))
 }
 
+export type DocumentReprocessSource = 'original' | 'simplified'
 export type DocumentReprocessResult = Pick<ApiDocument, 'status' | 'stage' | 'progress'>
 
-export async function reprocessDocument(bankId: string, docId: string): Promise<DocumentReprocessResult> {
-  return request(`/api/banks/${bankId}/documents/${docId}/reprocess`, { method: 'POST' })
+export async function reprocessDocument(
+  bankId: string,
+  docId: string,
+  source?: DocumentReprocessSource,
+): Promise<DocumentReprocessResult> {
+  return request(`/api/banks/${bankId}/documents/${docId}/reprocess`, {
+    method: 'POST',
+    body: source === undefined ? undefined : JSON.stringify({ source }),
+  })
 }
 
 export async function deleteDocument(bankId: string, docId: string): Promise<void> {

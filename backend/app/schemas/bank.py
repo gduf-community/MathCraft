@@ -103,6 +103,14 @@ class SearchBody(BaseModel):
     )
 
 
+class DocumentReprocessBody(BaseModel):
+    """指定独立处理的文档来源。"""
+
+    source: RetrievalSource = Field(
+        description="original 重新解析原文，simplified 复用已发布原文生成简化稿",
+    )
+
+
 class DocumentRenameBody(BaseModel):
     name: str = Field(min_length=1, max_length=255)
 

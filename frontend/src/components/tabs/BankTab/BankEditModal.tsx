@@ -293,6 +293,7 @@ export default function BankEditModal({
                 const reprocessing = reprocessingIds.has(d.id)
                 const busy = reprocessing || (d.status && !['ready', 'failed', 'deleting'].includes(d.status))
                 const failed = !reprocessing && d.status === 'failed'
+                const partial = d.sourceAvailability?.original === true && d.sourceAvailability.simplified === false
                 return (
                   <li key={d.id} className="rounded-lg border border-line px-3 py-2">
                     <div className="flex items-center gap-2.5">
@@ -301,10 +302,10 @@ export default function BankEditModal({
                       <span
                         role="status"
                         className={`mr-3 text-xs ${
-                          deleting || deletingNow ? 'text-amber-700' : failed ? 'text-red-500' : busy ? 'text-primary' : 'text-emerald-600'
+                          deleting || deletingNow ? 'text-amber-700' : failed ? 'text-red-500' : busy ? 'text-primary' : partial ? 'text-amber-700' : 'text-emerald-600'
                         }`}
                       >
-                        {deleting || deletingNow ? '删除中' : reprocessing ? '正在提交重试…' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : '可用'}
+                        {deleting || deletingNow ? '删除中' : reprocessing ? '正在提交重试…' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : partial ? '部分可用' : '可用'}
                       </span>
                       <button
                         type="button"
@@ -352,7 +353,7 @@ export default function BankEditModal({
                       <DocumentSources availability={d.sourceAvailability} processing={!!busy} showErrors={!failed} />
                       <OriginalPdfButton bankId={bank.id} doc={d} disabled={deleting || deletingNow} />
                     </div>
-                    <DocumentFailure doc={d} reprocessing={reprocessing} onRetry={bank.canUpload && !deletingNow && !saving ? () => void reprocess(d) : undefined} />
+                    <DocumentFailure doc={d} reprocessing={reprocessing} onRetry={bank.canUpload && !deletingNow && !saving ? (source) => void reprocess(d, source) : undefined} />
                   </li>
                 )
               })}

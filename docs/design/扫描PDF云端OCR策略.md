@@ -4,6 +4,8 @@
 
 > 2026-11-13 更新：MinerU 探测成功判定、安全 OCR 诊断和个人设置页提示已修复；原失败 PDF 已保留缓存各重解析一次，均再次失败在云端解析。上册失败分片的单片复现返回 `parsing failed, please try again later`，没有业务码。实现与验收见第 1.1、3.4、6.1、8.1 节；本结果不代表 OCR 或后续模型链路已通过。
 
+> 按来源重解析的接口见第 3.3 节，处理流程见第 4.1 节，验收见第 8 节。
+
 ## 1. 目标、范围与历史边界
 
 扫描 PDF 通过题库文档上传进入后台任务后，通过 MinerU 云端取得 Markdown，发布原文段落，再生成并发布知识点简化稿。两者可独立检索。当前不提供本地 MinerU、LiteParse、Docling 切换入口。
@@ -92,11 +94,15 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 | --- | --- |
 | `GET /api/banks/{bank_id}/documents` | 文档数组，按创建时间倒序 |
 | `GET /api/banks/{bank_id}/documents/{document_id}` | 单文档 SQL 状态轮询 |
-| `POST /api/banks/{bank_id}/documents/{document_id}/reprocess` | creator/editor，无请求体，仅 ready/failed 可用，202；其他状态 400 BAD_STATE |
+| `POST /api/banks/{bank_id}/documents/{document_id}/reprocess` | creator/editor，接受可选 JSON 请求体。仅 `ready`／`failed` 可受理，成功返回 `202`，其他状态返回 `400 BAD_STATE` |
 | `GET /api/banks/{bank_id}/documents/{document_id}/download` | 读当前 storage_path；inline 默认 false；MD inline 为纯文本 |
 | `DELETE /api/banks/{bank_id}/documents/{document_id}` | creator/editor，204；删除不等于完整回收所有 OCR/原件派生产物 |
 
 列表/详情字段为 `id/bank_id/name/format/size_bytes/page_count/is_scanned/status/stage/progress/chunk_count/ocr_status/error_message/created_at`。内部 ocr_error/ocr_task_id/ocr_result_path/text_source 不在该公开载荷中。OpenAPI 的多处成功响应尚未细化 schema，字段需结合当前路由读取。
+
+省略请求体时运行完整流程。`{"source":"original"}` 对扫描 PDF 仅处理原文，普通文档仍发布两种来源共用的索引。`{"source":"simplified"}` 仅适用于已发布原文的扫描 PDF，否则返回 `400 BAD_STATE`。同一文档的各模式沿用现有入库互斥，排队或处理期间拒绝再次提交。`202` 表示已排队，结果通过文档详情轮询。
+
+题库编辑和查看弹窗对有编辑权限且状态为 `ready`／`failed` 的文档显示「重新解析（原文）」。扫描 PDF 已发布原文，且简化稿缺失或有简化错误时，同时显示「重新生成简化稿」。删除、重试提交或入库处理期间隐藏重试操作。
 
 ### 3.4 MinerU 连接／鉴权探测修复契约
 
@@ -142,6 +148,14 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 `doc.ocr_task_id="local"` 是取得 OCR 结果时写入的本地标记。客户端将最近一次申请成功的批次编号写入对应 OCR 目录的 `last_batch_id.txt`，供失败后只读核查。该文件只保存受限格式的编号，云端任务仍需通过正常流程提交和轮询。
 
+### 4.1 按来源重解析
+
+扫描 PDF 的原文重解析沿用上节的 OCR 缓存校验和 MinerU 回退流程。原文切片、向量和全文索引写入成功后，仅切换原文发布版本。已有简化稿继续使用此前的发布版本及其原文回链。
+
+简化重试读取当前已发布的原文段落，按第 4 节的规则校验该文档的整本 OCR 缓存。将缓存 Markdown 转为原文段落后，逐段核对段落序号与正文，并确认两边的段落一一对应。缓存缺失、校验失败或段落不一致时，后台任务记录简化错误，文档详情提示先执行「重新解析（原文）」。已有发布内容继续可读。
+
+校验通过后，使用 OCR 缓存生成简化稿或复用有效的简化缓存。以已发布原文段落的可靠页码生成页码范围，并将 `original_source_version` 设为当前原文发布版本，同时记录对应的原文段落范围。本轮只发布简化稿，保留原文索引、发布版本及 OCR 状态。简化重试全程使用现有 OCR 产物。
+
 ## 5. 原文段落与简化稿
 
 原文段落依次保留 OCR Markdown 的正文、公式、题目和随文解答。能与 MinerU 页序可靠对应的段落记录 PDF 页码，其余按章节和段落序号定位。
@@ -160,7 +174,7 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 当前 `_fail` 会把 running 的 ocr_status 改为 failed；OCR 已 done 后的简化或嵌入失败仍可保留 done。progress=100 也可表示失败。应组合 status、stage、error_message 判断，不能只看 OCR 子状态或百分比。
 
-入库使用进程内 BackgroundTasks，进度写 SQL 与 Redis `ingest:task:{document_id}`（默认 7200 秒），详情从 SQL 读取。重启时结束未完成的入库。已有发布来源的文档继续提供查询，其余标记为失败。当前无完整入库互斥、取消和任务版本防旧写保障。
+入库使用进程内 BackgroundTasks，进度写 SQL 与 Redis `ingest:task:{document_id}`（默认 7200 秒），详情从 SQL 读取。重启时结束未完成的入库。已有发布来源的文档继续提供查询，其余标记为失败。同一文档的重解析沿用现有入库互斥。持久化调度、取消和任务版本防旧写见第 7 节。
 
 每种来源在切片和向量写入成功后发布。检索按已发布版本过滤。
 
@@ -204,10 +218,13 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 | 三个入口与操作者 | 新建并上传、已有库上传、重解析均在受理时选取本次操作者的有效 DeepSeek Key 并传给 run_ingestion；共享资料不取原上传者或创建者的个人 Key |
 | 个人优先与服务端兜底 | 个人和部署默认同时存在时用个人 Key；仅个人 Key 存在且无简化缓存时能完成假模型简化；无个人值或清除后沿用部署默认，两者皆无时沿用缺配置处理 |
 | 简化全阶段传参 | 目录提取、线程池概括、缺失小节补写及最终模型调用收到同一有效 Key；受理后修改设置不改写在途任务的已传入值 |
-| 缓存与兼容 | 既有 OCR／简化缓存继续复用，简化命中可跳过 LLM；普通文档不新增简化调用；请求响应、权限及管理员配置规则不变，无页面新字段或迁移 |
+| 缓存与兼容 | 既有 OCR／简化缓存通过校验后可复用，简化缓存命中可跳过模型调用。普通文档继续共用来源索引，省略重解析请求体继续走完整流程 |
 | 简化成功 | 同一文档独立发布原文段落和简化稿，可分别检索 |
 | 简化失败 | 原文段落继续可用。简化稿保留已发布版本，并报告本轮错误 |
-| 重解析与重启 | ready/failed 才能重解析；恢复原件依赖固定路径；处理中重启变 failed，uploaded 缺口明确 |
+| 重解析与重启 | 仅 `ready`／`failed` 可重解析，受理返回 `202`，同一文档的各模式互斥。重启后收尾未完成的入库，已发布来源仍可查询 |
+| 仅重解析原文 | 扫描 PDF 只发布原文并保留已有简化稿。普通文档仍发布两种来源共用的索引 |
+| 仅重试简化 | 要求扫描 PDF 且原文已发布。校验 OCR 缓存并核对原文段落序号和正文，使用已发布的页码并回链当前原文版本，保留原文索引和 OCR 状态。缓存缺失、无效或段落不一致时提示先重新解析原文 |
+| 重解析界面 | 编辑和查看弹窗按第 3.3 节的权限、文档状态和来源可用情况显示两项操作 |
 | 一致性 | 未发布版本不可检索。单来源发布失败保留该来源此前的已发布版本 |
 
 自动化回归只使用假模型、假凭据和隔离数据。当前 [conftest.py](../../backend/tests/conftest.py) 使用每测试独立 `fakeredis.FakeRedis` 替换 cache.get_redis，不需要连接或清空本机 Redis 15 号库。

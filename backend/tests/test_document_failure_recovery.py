@@ -414,7 +414,81 @@ def test_post_ocr_failure_redacts_details_and_keeps_completed_ocr(
     for secret in (_FAKE_SECRET, _FAKE_PRIVATE, "Bearer", "fake-token", "fake-signature"):
         assert secret not in exposed
     assert "简化" in result["simplified_error"]
-    assert "重新解析" in result["simplified_error"]
+    assert "重新生成简化稿" in result["simplified_error"]
+
+
+def test_source_reprocess_repairs_original_then_simplified(
+    client, teacher, db, monkeypatch, document_store,
+):
+    """原文和简化稿可以先后独立恢复，并保持已发布原文的回链。"""
+    def unexpected(*args, **kwargs):
+        pytest.fail("调用了与本次处理目标无关的服务")
+
+    def ocr_failure(*args, **kwargs):
+        raise httpx.ConnectError("test-only OCR failure")
+
+    monkeypatch.setattr(mineru, "extract_pdf", ocr_failure)
+    url = _upload_scan(client, teacher, create_bank(client, teacher)["id"])
+    assert client.post(
+        f"{url}/reprocess", headers=teacher, json={"source": "simplified"},
+    ).status_code == 400
+
+    matching_input = "# 假 OCR\n\n导数的定义。"
+
+    def extract(token, file_path, result_dir, *args, **kwargs):
+        mineru._publish_markdown(result_dir, matching_input, mineru._cache_identity(file_path, 1))
+        return matching_input, result_dir
+
+    with monkeypatch.context() as original_only:
+        original_only.setattr(mineru, "extract_pdf", extract)
+        original_only.setattr(knowledge_simplify, "build_simplified_markdown", unexpected)
+        original_only.setattr(document_api, "get_effective_deepseek_key", unexpected)
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "original"})
+    assert response.status_code == 202
+    original = client.get(url, headers=teacher).json()
+    assert original["original_status"] == "ready"
+    assert original["simplified_status"] == "unavailable"
+    assert original["simplified_error"] is None
+    assert original["ocr_status"] == "done"
+
+    doc = db.get(Document, original["id"])
+    result_dir = Path(doc.ocr_result_path)
+    file_path = Path(doc.storage_path)
+    identity = mineru._cache_identity(file_path, 1)
+
+    def regenerate(text, name, progress, *, api_key, source_ranges):
+        assert text == matching_input
+        source_ranges[4] = (2, 2)
+        return "# 知识点简化版\n\n---\n\n## 导数\n\n导数是差商的极限。", {}
+
+    with monkeypatch.context() as simplified_only:
+        simplified_only.setattr(mineru, "extract_pdf", unexpected)
+        simplified_only.setattr(mineru, "detect_scanned_pdf", unexpected)
+        simplified_only.setattr(document_api, "get_effective_mineru_token", unexpected)
+        simplified_only.setattr(knowledge_simplify, "build_simplified_markdown", unexpected)
+        mineru._publish_markdown(result_dir, "# 假 OCR\n\n不同的原文。", identity)
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "simplified"})
+        assert response.status_code == 202
+        mismatch = client.get(url, headers=teacher).json()
+        assert mismatch["original_version"] == original["original_version"]
+        assert mismatch["ocr_status"] == "done"
+        assert mismatch["original_error"] is None
+        assert "重新解析原文后再生成简化稿" in mismatch["simplified_error"]
+
+        mineru._publish_markdown(result_dir, matching_input, identity)
+        simplified_only.setattr(knowledge_simplify, "build_simplified_markdown", regenerate)
+        file_path.unlink()
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "simplified"})
+    assert response.status_code == 202
+    repaired = client.get(url, headers=teacher).json()
+    assert repaired["original_version"] == original["original_version"]
+    assert repaired["simplified_status"] == "ready"
+    assert repaired["simplified_error"] is None
+    assert repaired["ocr_status"] == "done"
+    linked = db.query(DocumentChunk).filter_by(source_version=repaired["simplified_version"]).all()
+    assert linked
+    assert all(row.original_source_version == original["original_version"] for row in linked)
+    assert all(row.original_paragraph_start == row.original_paragraph_end == 2 for row in linked)
 
 
 def test_reprocess_clears_stale_database_and_cache_state(
