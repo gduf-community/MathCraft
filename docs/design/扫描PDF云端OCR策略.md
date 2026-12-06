@@ -111,6 +111,19 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 通过只表示本次探测的连接／鉴权检查通过，不能保证上传、任务解析、额度、结果完整性或内容可用。设置页保留 DeepSeek 的连接测试提示，MinerU 独立显示“鉴权通过，实际解析仍受额度和任务结果影响”；默认 Token 状态也不得写成实际解析可用。接口仍使用既有 `ok/limits` 成功响应及既有失败契约，不增加请求／响应字段或前端类型。
 
+### 3.5 MinerU 出站代理
+
+连接与鉴权探测、单文件解析和分片解析通过同一入口创建 HTTPX 客户端。每次解析复用该客户端申请上传链接、向签名地址上传文件、轮询和下载结果。代理策略覆盖 MinerU API、上传目标和结果 CDN。
+
+| 配置 | 请求行为 |
+| --- | --- |
+| `MINERU_PROXY_URL` 未设置或为空 | 保持 `trust_env=True`，按 HTTPX 自动模式使用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等进程代理变量及 Windows 系统手动代理。标准 `NO_PROXY` 随自动模式生效。无适用代理时由应用直连，TUN 由系统路由 |
+| 显式设置 `MINERU_PROXY_URL` | 接受 `http://` 或 `https://` 代理 URL。专用代理覆盖进程与系统代理，所有 MinerU 请求都经该代理，`NO_PROXY` 不影响此覆盖。代理失败时沿用既有错误分类，不自动直连 |
+
+`MINERU_PROXY_URL` 由后端进程环境或 `backend/.env` 提供，进程环境优先。修改后按 [README 的后端启动步骤](../../README.md#5-启动后端)重启。代理 URL 可能包含用户名和密码，日志、对外错误及诊断信息均不得输出配置值。验收覆盖自动模式的代理与绕过规则、专用代理对所有请求的覆盖、失败时无直连回退，以及错误输出中无代理配置值。
+
+结果下载报 `ConnectError` 或 TLS EOF 时，检查代理到结果 CDN 域名的分流规则和连通性。连接与鉴权探测只访问 MinerU API 域名。
+
 ## 4. 核心流程、分片与缓存
 
 1. 保存源文件和 uploaded 文档行，向 FastAPI BackgroundTasks 传入 document_id、有效 MinerU Token，以及请求受理时按操作者解析的有效 DeepSeek Key。

@@ -2,10 +2,13 @@
 from collections.abc import Callable
 from types import SimpleNamespace
 
+import httpcore
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
+from app.config import settings
 from app.services import mineru, model_settings
 from app.services.rag import llm
 
@@ -13,6 +16,7 @@ from app.services.rag import llm
 FAKE_MINERU_TOKEN = "fake-mineru-token-for-regression-tests-only"
 FAKE_MINERU_BASE_URL = "https://mineru.example.test/api/v4"
 MineruResponseStub = Callable[[httpx.Response], list[httpx.Request]]
+_HTTP_CLIENT = httpx.Client
 
 
 @pytest.fixture
@@ -27,13 +31,10 @@ def mineru_response(monkeypatch: pytest.MonkeyPatch) -> MineruResponseStub:
             requests.append(request)
             return response
 
-        def fake_get(
-            url: str, *, headers: dict[str, str], timeout: float,
-        ) -> httpx.Response:
-            with httpx.Client(transport=httpx.MockTransport(handle)) as http_client:
-                return http_client.get(url, headers=headers, timeout=timeout)
+        def make_client(**kwargs: object) -> httpx.Client:
+            return _HTTP_CLIENT(transport=httpx.MockTransport(handle), **kwargs)
 
-        monkeypatch.setattr(httpx, "get", fake_get)
+        monkeypatch.setattr(httpx, "Client", make_client)
         return requests
 
     return install
@@ -196,15 +197,17 @@ def test_mineru_ping_redacts_transport_errors(
     private_url = "https://private.example.test/fake-probe?secret=fake-probe-secret"
     attempted: list[str] = []
 
-    def fail_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        attempted.append(url)
+    def fail_request(request: httpx.Request) -> httpx.Response:
+        attempted.append(str(request.url))
         raise error_type(
             f"Bearer {FAKE_MINERU_TOKEN} {private_url}",
             request=httpx.Request("GET", private_url),
         )
 
     monkeypatch.setattr(mineru, "BASE_URL", FAKE_MINERU_BASE_URL)
-    monkeypatch.setattr(httpx, "get", fail_get)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: _HTTP_CLIENT(
+        transport=httpx.MockTransport(fail_request), **kwargs,
+    ))
 
     ok, detail = mineru.ping_token(FAKE_MINERU_TOKEN)
 
@@ -213,6 +216,39 @@ def test_mineru_ping_redacts_transport_errors(
     assert expected_detail in detail
     for private in (FAKE_MINERU_TOKEN, private_url, "fake-probe-secret", "Bearer"):
         assert private not in detail + caplog.text
+
+
+@pytest.mark.parametrize(
+    "discovered,override,expected_host",
+    [
+        ({}, "", "mineru.example.test"),
+        ({"https": "http://system.example.test:8080"}, "", "system.example.test"),
+        ({"https": "http://system.example.test:8080", "no": "mineru.example.test"},
+         "", "mineru.example.test"),
+        ({"https": "http://system.example.test:8080", "no": "mineru.example.test"},
+         "http://explicit.example.test:8080", "explicit.example.test"),
+    ],
+)
+def test_mineru_probe_uses_expected_connection_route(
+    monkeypatch: pytest.MonkeyPatch, discovered: dict[str, str], override: str,
+    expected_host: str,
+) -> None:
+    """从实际 HTTPX 调用观察连接目标，保护系统代理、绕过规则和专用配置。"""
+    attempted: list[str] = []
+
+    def reject_connect(_backend: object, host: str, **_kwargs: object) -> None:
+        attempted.append(host)
+        raise httpcore.ConnectError("fake connection error")
+
+    monkeypatch.setattr(httpx._utils, "getproxies", lambda: discovered)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", reject_connect)
+    monkeypatch.setattr(settings, "mineru_proxy_url", SecretStr(override))
+    monkeypatch.setattr(mineru, "BASE_URL", FAKE_MINERU_BASE_URL)
+
+    ok, _ = mineru.ping_token(FAKE_MINERU_TOKEN)
+
+    assert ok is False
+    assert attempted == [expected_host]
 
 
 @pytest.mark.parametrize(

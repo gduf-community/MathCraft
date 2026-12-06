@@ -16,10 +16,12 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
+from urllib.parse import urlsplit
 
 import httpx
 import pymupdf as fitz
 
+from app.config import settings
 from app.services.generation_cancellation import check_cancellation, run_checked
 
 
@@ -81,6 +83,7 @@ _REASONS = {
     "missing": "结果文件缺失",
     "task_retry": "云端返回解析失败，建议稍后重试",
     "credential": "Token 格式错误",
+    "proxy_config": "代理地址无效，请检查 MINERU_PROXY_URL",
 }
 _CODE_REASONS = {
     "A0202": "Token 错误", "A0211": "Token 已过期",
@@ -139,13 +142,33 @@ def detect_scanned_pdf(file_path: Path) -> tuple[bool, int]:
     return is_scanned, page_count
 
 
+def _http_client(timeout: float, operation: str) -> httpx.Client:
+    proxy = settings.mineru_proxy_url.get_secret_value().strip()
+    try:
+        if proxy:
+            parsed = urlsplit(proxy)
+            port = parsed.port
+            if (
+                parsed.scheme not in ("http", "https") or not parsed.hostname
+                or port == 0 or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                or any(char.isspace() for char in proxy)
+            ):
+                raise ValueError("invalid proxy origin")
+        return httpx.Client(timeout=timeout, proxy=proxy or None, trust_env=True)
+    except (httpx.InvalidURL, ValueError):
+        raise MinerUError(
+            "MinerU 代理配置无效", operation=operation, reason="proxy_config",
+        ) from None
+
+
 def ping_token(token: str) -> tuple[bool, str]:
     """只读验证连接及鉴权；找不到探测任务不代表文件解析成功。"""
     try:
-        with _at_stage("probe"):
-            resp = httpx.get(
+        headers = _authorization(token, "probe")
+        with _at_stage("probe"), _http_client(30.0, "probe") as client:
+            resp = client.get(
                 f"{BASE_URL}/extract-results/batch/00000000-0000-0000-0000-000000000000",
-                headers=_authorization(token, "probe"), timeout=30.0,
+                headers=headers,
             )
             _check_code(resp, operation="probe", allow_missing_task=True)
         return True, "MinerU 连接及鉴权通过；未验证实际解析，仍受额度、文件和任务结果影响"
@@ -518,7 +541,7 @@ def extract_pdf(
         return cached
 
     headers = _authorization(token)
-    with httpx.Client(timeout=120.0) as client:
+    with _http_client(120.0, "submit") as client:
         # 1. 申请上传链接
         data = _batch_request(
             client, headers, files=[{"name": file_path.name, "is_ocr": True}],
@@ -704,7 +727,7 @@ def _extract_pdf_in_parts(
     if pending:
         names = {parts[idx].name: idx for idx in pending}
         headers = _authorization(token)
-        with httpx.Client(timeout=180.0) as client:
+        with _http_client(180.0, "submit") as client:
             data = _batch_request(
                 client, headers, files=[{"name": name, "is_ocr": True} for name in names],
                 cancel_check=cancel_check,

@@ -112,6 +112,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 | `AUTH_JWT_SECRET`、`AUTH_CODE_SECRET` | 由初始化脚本生成，保留生成值 |
 | `DEEPSEEK_API_KEY` | 可填部署默认 Key，也可登录后在“个人中心 → API 配置”保存个人 Key |
 | `AGENT_MODEL_CONCURRENCY` | 单进程内 Agents SDK 与普通对话模型客户端共享的请求并发上限，默认 `8`。修改后需重启后端 |
+| `MINERU_PROXY_URL` | MinerU 专用 HTTP(S) 代理，留空时使用 HTTPX 自动代理 |
 | `SMTP_*` | 使用邮箱验证码登录、找回密码或绑定邮箱时配置 |
 
 上述复制命令仅在缺少 `app/local_secrets.py` 时创建占位配置，已有文件保留。首次账号密码登录无需真实模型凭据，使用模型功能前再配置对应服务。
@@ -119,6 +120,8 @@ if (-not (Test-Path app/local_secrets.py)) {
 已有 `.env` 不会被模板覆盖，需手动核对开发开关。后端环境配置以 [backend/app/config.py](backend/app/config.py) 为准，进程环境变量优先于固定位置的 `backend/.env`；修改后需重启后端。唯一可复制的后端环境模板为 [backend/.env.example](backend/.env.example)，根 [.env.example](.env.example) 仅作配置入口指引，当前前后端均不读取根 `.env`。
 
 MinerU Token 在“个人中心 → API 配置”保存，个人配置优先；部署默认 Token 使用 `app/local_secrets.py` 的 `MINERU_DEFAULT_TOKEN`。旧 `MINERU_MODE`、`MINERU_API_BASE_URL`、`MINERU_API_TOKEN` 不生效，已有本机文件不会自动迁移。嵌入和重排模型仍由管理员“模型与检索”维护。
+
+`MINERU_PROXY_URL` 留空时使用 HTTPX 自动模式（`trust_env=True`），遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等标准进程代理变量及 Windows 系统手动代理设置。`NO_PROXY` 按 HTTPX 自动模式生效。没有适用的代理时由应用直接连接，TUN 流量由系统路由。显式填写 `http://` 或 `https://` 代理 URL 后，MinerU 的探测、申请上传链接、上传、轮询和结果下载均通过统一 HTTPX 客户端使用该代理，优先于进程及系统代理，不受 `NO_PROXY` 影响。代理请求失败时不会自动回退到直连。代理 URL 可能含凭据，避免打印或分享配置值。
 
 平台生成模型凭据支持管理员接口 `/api/admin/llm-settings`，使用 `cryptography` 加密保存。调用优先使用个人 Key，其次为平台凭据，最后为部署默认；个人 Key 被模型服务拒绝时可回退平台配置。加密主密钥位于上传目录父级的 `secret.key`（默认 `backend/data/secret.key`），备份数据库时一并备份该文件。
 
@@ -148,6 +151,8 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 ```
 
 上述 PowerShell 启动方式为当前终端及后端子进程指定本地临时目录，避免 Windows 默认临时目录不可写时导致 Chroma 初始化或向量写入失败。Chroma 使用进程内本地持久存储，无需另外启动向量数据库服务；临时目录不替代 `CHROMA_DIR` 中的正式索引。
+
+调整 `MINERU_PROXY_URL` 或标准代理环境变量时，先按 `Ctrl+C` 停止后端。修改 `backend/.env` 中的专用代理，或在启动后端的终端中更新进程环境变量，再从 `backend/` 重新运行上述命令。
 
 启动后可访问：
 
@@ -194,6 +199,7 @@ Agent 对话支持上传 PDF、DOCX、Markdown 和 PNG、JPEG、WebP 图片。�
 
 - 登录按钮显示“认证配置不可用”：确认认证密钥已初始化，开发配置为 `APP_ENV=development`、`TURNSTILE_ENABLED=false`，按上述回环地址与 `--no-proxy-headers` 启动，然后重启后端、刷新页面。检查启动环境变量是否覆盖 `.env`。
 - 前端请求失败：确认后端 8000 端口和 Redis 均已启动；邮件、向量、OCR 等依赖的状态可从健康检查查看。
+- MinerU 下载结果时出现 `ConnectError` 或 TLS EOF：检查代理对结果 CDN 域名的分流和连通性。MinerU API 连通只验证 API 域名，详见 [扫描 PDF 云端 OCR 策略](docs/design/扫描PDF云端OCR策略.md)。
 - Chroma 在 Windows 报 `code 14`：核对启动进程的 `TEMP/TMP` 是否可写，处理步骤见 [后端说明](backend/README.md)。
 - 删除资料提示 `DATABASE_BUSY` 或 `DELETION_PENDING`：短暂写锁会有限重试；已登记删除的资源进入不可用状态，重试或重启后继续清理，见 [删除与恢复边界](docs/design/数据一致性与故障恢复设计.md)。
 - 删除资料的全文索引清理出现 `SQLITE_CANTOPEN / 14`：更新后重启后端以应用 SQLite 内存临时存储配置；数据库与 WAL 仍保存在磁盘。该错误与写锁竞争分别处理，见 [后端排错说明](backend/README.md#常见问题)。

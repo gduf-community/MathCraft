@@ -2,7 +2,7 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import SecretStr, model_validator
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -114,6 +114,7 @@ class Settings(BaseSettings):
 
     # 硅基流动（向量与重排，密钥在 app/local_secrets.py，不提供配置入口）
     siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
+    mineru_proxy_url: SecretStr = SecretStr("")
 
     # 存储
     chroma_dir: str = "data/chroma"
