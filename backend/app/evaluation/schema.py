@@ -9,7 +9,7 @@ from app.schemas.question import OptionItem, QuestionProvenance
 NominationOutcome = Literal["produced", "invalid_output", "filtered", "model_error"]
 ApprovedData = Literal["public", "redacted"]
 RerankOutcome = Literal["applied", "fallback", "skipped", "empty"]
-CaseKind = Literal["qa", "generation", "agent", "conversation"]
+CaseKind = Literal["qa", "generation", "agent", "conversation", "retrieval"]
 QAOutcome = Literal["answered", "no_context", "refused", "invalid_output", "model_error"]
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -181,6 +181,15 @@ class EvaluationCase(Record):
             return self
         if self.turns or self.actual_output is not None or self.expected_tools is not None:
             raise ValueError("agent labels and conversation turns require their respective case kinds")
+        if self.kind == "retrieval":
+            if (
+                not self.retrieval or self.qa is not None or self.delivery is not None
+                or self.nominations
+            ):
+                raise ValueError("retrieval case requires only retrieval evidence")
+            if self.expected_output is not None or self.expected_outcome is not None or self.trajectory:
+                raise ValueError("retrieval case cannot contain answer references or SDK spans")
+            return self
         if self.kind == "qa":
             if self.qa is None or self.nominations or self.delivery is not None:
                 raise ValueError("QA case requires only QA evidence")

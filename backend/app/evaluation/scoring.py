@@ -52,7 +52,9 @@ class Score(TypedDict):
     reason: str | None
 
 
-def _score(judge: Judge, metric: Metric, sample: Sample) -> Score:
+def _score(judge: Judge | None, metric: Metric, sample: Sample) -> Score:
+    if judge is None:
+        return _skipped("judge_not_requested")
     try:
         score = judge.score(metric, sample)
         if not 0.0 <= score <= 1.0:
@@ -96,7 +98,7 @@ def _retrieval_reports(case: EvaluationCase) -> list[dict[str, object]]:
     return reports
 
 
-def _qa_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
+def _qa_report(case: EvaluationCase, judge: Judge | None) -> dict[str, object]:
     assert case.qa is not None
     qa = case.qa
     context = _context(qa.material)
@@ -128,7 +130,7 @@ def _qa_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
     }
 
 
-def _generation_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
+def _generation_report(case: EvaluationCase, judge: Judge | None) -> dict[str, object]:
     assert case.delivery is not None
     candidates = {
         candidate.id: (nomination, candidate)
@@ -205,7 +207,7 @@ def _tool_correctness(case: EvaluationCase) -> Score:
     return {"status": "scored", "score": float(matches), "reason": None}
 
 
-def _agent_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
+def _agent_report(case: EvaluationCase, judge: Judge | None) -> dict[str, object]:
     statuses = {
         status: sum(span.status == status for span in case.trajectory)
         for status in ("incomplete", "completed", "error", "canceled")
@@ -250,7 +252,9 @@ def _agent_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
     }
 
 
-def _case_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
+def _case_report(case: EvaluationCase, judge: Judge | None) -> dict[str, object]:
+    if case.kind == "retrieval":
+        return {"id": case.id, "kind": case.kind, "retrieval": _retrieval_reports(case)}
     if case.kind in ("agent", "conversation"):
         return {"id": case.id, "kind": case.kind, **_agent_report(case, judge)}
     return {
@@ -259,7 +263,7 @@ def _case_report(case: EvaluationCase, judge: Judge) -> dict[str, object]:
     }
 
 
-def evaluate(dataset: EvaluationDataset, judge: Judge, judge_model: str) -> dict[str, object]:
+def evaluate(dataset: EvaluationDataset, judge: Judge | None, judge_model: str | None) -> dict[str, object]:
     """Produce a JSON-ready report with no raw prompts, materials or answers."""
     return {"version": 1, "judge": judge_model, "cases": [
         _case_report(case, judge) for case in dataset.cases

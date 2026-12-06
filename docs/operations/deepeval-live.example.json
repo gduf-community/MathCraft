@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "approved_data": "public",
+  "documents": {
+    "math1-2024": "papers/2024-math1.pdf",
+    "math1-2025": "papers/2025-math1.pdf"
+  },
+  "cases": [
+    {
+      "id": "math1-2024-original",
+      "kind": "generation",
+      "document": "math1-2024",
+      "message": "从 2024 年数学一试卷的选择题中提取 1 道中等难度原题，保留题干和选项，并给出答案、解析和原文出处。",
+      "source_mode": "original"
+    },
+    {
+      "id": "math1-2025-variant",
+      "kind": "generation",
+      "document": "math1-2025",
+      "message": "以 2025 年数学一试卷中的一道计算类解答题为母题，改动数据，生成 1 道中等难度解答题。保留主要考点，并给出完整推导和答案。",
+      "source_mode": "variant_data"
+    },
+    {
+      "id": "math1-2024-retrieval",
+      "kind": "retrieval",
+      "document": "math1-2024",
+      "message": "查找 2024 年数学一试卷选择题部分第 1 题的题干和选项。",
+      "source": "original"
+    },
+    {
+      "id": "math1-2025-qa",
+      "kind": "qa",
+      "document": "math1-2025",
+      "message": "请根据 2025 年数学一试卷讲解第 1 道选择题。先说明题目条件和考点，再逐步解释如何确定正确选项，并指出依据来自试卷的哪一部分。"
+    }
+  ]
+}
