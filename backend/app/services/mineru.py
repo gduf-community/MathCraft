@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import time
 import zipfile
@@ -17,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import urlsplit
+from urllib.request import getproxies, getproxies_environment, proxy_bypass
 
 import httpx
 import pymupdf as fitz
@@ -142,6 +144,38 @@ def detect_scanned_pdf(file_path: Path) -> tuple[bool, int]:
     return is_scanned, page_count
 
 
+class _WindowsProxyTransport(httpx.HTTPTransport):
+    """使用系统代理排除列表决定每个请求的路由。"""
+
+    def __init__(self, proxy: str, direct: httpx.HTTPTransport) -> None:
+        super().__init__(proxy=proxy)
+        self._direct = direct
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if proxy_bypass(request.url.netloc.decode("ascii")):
+            return self._direct.handle_request(request)
+        return super().handle_request(request)
+
+
+def _windows_system_client(timeout: float) -> httpx.Client | None:
+    if sys.platform != "win32" or getproxies_environment():
+        return None
+    proxies = getproxies()
+    routes = {
+        f"{scheme}://": proxies[scheme]
+        for scheme in ("http", "https", "all")
+        if proxies.get(scheme)
+    }
+    if not routes:
+        return None
+    direct = httpx.HTTPTransport()
+    mounts = {
+        route: _WindowsProxyTransport(proxy if "://" in proxy else f"http://{proxy}", direct)
+        for route, proxy in routes.items()
+    }
+    return httpx.Client(timeout=timeout, transport=direct, mounts=mounts)
+
+
 def _http_client(timeout: float, operation: str) -> httpx.Client:
     proxy = settings.mineru_proxy_url.get_secret_value().strip()
     try:
@@ -154,6 +188,10 @@ def _http_client(timeout: float, operation: str) -> httpx.Client:
                 or any(char.isspace() for char in proxy)
             ):
                 raise ValueError("invalid proxy origin")
+        else:
+            windows_client = _windows_system_client(timeout)
+            if windows_client is not None:
+                return windows_client
         return httpx.Client(timeout=timeout, proxy=proxy or None, trust_env=True)
     except (httpx.InvalidURL, ValueError):
         raise MinerUError(

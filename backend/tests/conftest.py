@@ -78,10 +78,15 @@ import app.models  # noqa: F401
 from app.models import User, UserModelSetting
 from app.models.base import new_id
 from app.services.auth import hash_password
-from app.services import cache
+from app.services import cache, mineru
 from app.services import question_review, question_symbolic
 from app.services.rag import embeddings, llm, question_gen, rerank, sdk_runtime, slots
 from sdk_model_support import FakeSdkModel, SdkCall
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mineru_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mineru, "getproxies", lambda: {})
 
 
 # ---------------- 外部模型打桩 ----------------

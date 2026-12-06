@@ -117,7 +117,7 @@ readonly 可以查看状态、下载和检索/出题，不能上传或重解析�
 
 | 配置 | 请求行为 |
 | --- | --- |
-| `MINERU_PROXY_URL` 未设置或为空 | 保持 `trust_env=True`，按 HTTPX 自动模式使用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等进程代理变量及 Windows 系统手动代理。标准 `NO_PROXY` 随自动模式生效。无适用代理时由应用直连，TUN 由系统路由 |
+| `MINERU_PROXY_URL` 未设置或为空 | 保持 `trust_env=True`，按 HTTPX 自动模式使用 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等进程代理变量与标准 `NO_PROXY`。没有进程代理配置时，使用 Windows 系统手动代理与排除域名。自动模式按请求地址应用 Windows 排除规则，上传、轮询与 ZIP 下载可走不同线路。无适用代理时由应用直连，TUN 由系统路由 |
 | 显式设置 `MINERU_PROXY_URL` | 接受 `http://` 或 `https://` 代理 URL。专用代理覆盖进程与系统代理，所有 MinerU 请求都经该代理，`NO_PROXY` 不影响此覆盖。代理失败时沿用既有错误分类，不自动直连 |
 
 `MINERU_PROXY_URL` 由后端进程环境或 `backend/.env` 提供，进程环境优先。修改后按 [README 的后端启动步骤](../../README.md#5-启动后端)重启。代理 URL 可能包含用户名和密码，日志、对外错误及诊断信息均不得输出配置值。验收覆盖自动模式的代理与绕过规则、专用代理对所有请求的覆盖、失败时无直连回退，以及错误输出中无代理配置值。

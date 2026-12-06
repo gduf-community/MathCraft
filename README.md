@@ -121,7 +121,7 @@ if (-not (Test-Path app/local_secrets.py)) {
 
 MinerU Token 在“个人中心 → API 配置”保存，个人配置优先；部署默认 Token 使用 `app/local_secrets.py` 的 `MINERU_DEFAULT_TOKEN`。旧 `MINERU_MODE`、`MINERU_API_BASE_URL`、`MINERU_API_TOKEN` 不生效，已有本机文件不会自动迁移。嵌入和重排模型仍由管理员“模型与检索”维护。
 
-`MINERU_PROXY_URL` 留空时使用 HTTPX 自动模式（`trust_env=True`），遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等标准进程代理变量及 Windows 系统手动代理设置。`NO_PROXY` 按 HTTPX 自动模式生效。没有适用的代理时由应用直接连接，TUN 流量由系统路由。显式填写 `http://` 或 `https://` 代理 URL 后，MinerU 的探测、申请上传链接、上传、轮询和结果下载均通过统一 HTTPX 客户端使用该代理，优先于进程及系统代理，不受 `NO_PROXY` 影响。代理请求失败时不会自动回退到直连。代理 URL 可能含凭据，避免打印或分享配置值。
+`MINERU_PROXY_URL` 留空时使用 HTTPX 自动模式（`trust_env=True`），遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等标准进程代理变量。未设置进程代理变量时使用 Windows 系统手动代理及其排除域名。`NO_PROXY` 按 HTTPX 自动模式生效。没有适用的代理时由应用直接连接，TUN 流量由系统路由。显式填写 `http://` 或 `https://` 代理 URL 后，MinerU 的探测、申请上传链接、上传、轮询和结果下载均通过统一 HTTPX 客户端使用该代理，优先于进程及系统代理，不受 `NO_PROXY` 影响。代理请求失败时不会自动回退到直连。代理 URL 可能含凭据，避免打印或分享配置值。
 
 平台生成模型凭据支持管理员接口 `/api/admin/llm-settings`，使用 `cryptography` 加密保存。调用优先使用个人 Key，其次为平台凭据，最后为部署默认；个人 Key 被模型服务拒绝时可回退平台配置。加密主密钥位于上传目录父级的 `secret.key`（默认 `backend/data/secret.key`），备份数据库时一并备份该文件。
 

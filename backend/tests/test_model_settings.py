@@ -240,6 +240,7 @@ def test_mineru_probe_uses_expected_connection_route(
         attempted.append(host)
         raise httpcore.ConnectError("fake connection error")
 
+    monkeypatch.setattr(mineru, "getproxies_environment", lambda: discovered)
     monkeypatch.setattr(httpx._utils, "getproxies", lambda: discovered)
     monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", reject_connect)
     monkeypatch.setattr(settings, "mineru_proxy_url", SecretStr(override))
@@ -249,6 +250,45 @@ def test_mineru_probe_uses_expected_connection_route(
 
     assert ok is False
     assert attempted == [expected_host]
+
+
+@pytest.mark.parametrize("routing", ["system", "environment", "dedicated"])
+def test_mineru_windows_proxy_exclusion(
+    monkeypatch: pytest.MonkeyPatch, routing: str,
+) -> None:
+    """系统排除只分流目标 CDN，并服从进程代理和专用代理的优先级。"""
+    api = "mineru.example.test"
+    cdn = "cdn.example.test"
+    system = "http://system.example.test:8080"
+    environment = "http://env.example.test:8080"
+    dedicated = "http://dedicated.example.test:8080"
+    attempted: list[str] = []
+
+    def reject_connect(_backend: object, host: str, **_kwargs: object) -> None:
+        attempted.append(host)
+        raise httpcore.ConnectError("fake connection error")
+
+    env = {"https": environment} if routing == "environment" else {}
+    proxy = SecretStr(dedicated if routing == "dedicated" else "")
+    monkeypatch.setattr(mineru, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mineru, "getproxies_environment", lambda: env)
+    monkeypatch.setattr(mineru, "getproxies", lambda: {"https": system})
+    monkeypatch.setattr(mineru, "proxy_bypass", lambda host: host == cdn)
+    monkeypatch.setattr(httpx._utils, "getproxies", lambda: env)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", reject_connect)
+    monkeypatch.setattr(settings, "mineru_proxy_url", proxy)
+
+    with mineru._http_client(1, "probe") as client:
+        for host in (api, cdn):
+            with pytest.raises(httpx.ConnectError):
+                client.get(f"https://{host}/")
+
+    expected = {
+        "system": ["system.example.test", cdn],
+        "environment": ["env.example.test", "env.example.test"],
+        "dedicated": ["dedicated.example.test", "dedicated.example.test"],
+    }
+    assert attempted == expected[routing]
 
 
 @pytest.mark.parametrize(
