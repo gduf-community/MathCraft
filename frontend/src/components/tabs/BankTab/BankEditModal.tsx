@@ -23,6 +23,7 @@ import { DocumentSources } from '../../ui/DocumentSources'
 import DocPreviewModal from './DocPreviewModal'
 import { useDocUpload } from './useDocUpload'
 import { useDocDeletion } from './useDocDeletion'
+import { useDocReprocess } from './useDocReprocess'
 
 export default function BankEditModal({
   bank,
@@ -61,6 +62,7 @@ export default function BankEditModal({
       showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
     }
   }, [bank.id, setDocsWithVersion, showToast])
+  const { reprocess, reprocessingIds } = useDocReprocess(bank.id, setDocsWithVersion, onChanged, refreshDocs)
   const { start, busy: uploading } = useDocUpload(bank.id, () => {
     onChanged()
     void refreshDocs()
@@ -288,20 +290,21 @@ export default function BankEditModal({
               {docs.map((d) => {
                 const deleting = d.status === 'deleting'
                 const deletingNow = pendingIds.has(d.id)
-                const busy = d.status && !['ready', 'failed', 'deleting'].includes(d.status)
-                const failed = d.status === 'failed'
+                const reprocessing = reprocessingIds.has(d.id)
+                const busy = reprocessing || (d.status && !['ready', 'failed', 'deleting'].includes(d.status))
+                const failed = !reprocessing && d.status === 'failed'
                 return (
                   <li key={d.id} className="rounded-lg border border-line px-3 py-2">
                     <div className="flex items-center gap-2.5">
                       <FormatBadge format={d.format} />
                       <span className="flex-1 truncate text-sm text-ink">{d.name}</span>
                       <span
-                        title={failed ? d.stage ?? '' : undefined}
+                        role="status"
                         className={`mr-3 text-xs ${
                           deleting || deletingNow ? 'text-amber-700' : failed ? 'text-red-500' : busy ? 'text-primary' : 'text-emerald-600'
                         }`}
                       >
-                        {deleting || deletingNow ? '删除中' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : '可用'}
+                        {deleting || deletingNow ? '删除中' : reprocessing ? '正在提交重试…' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : '可用'}
                       </span>
                       <button
                         type="button"
@@ -346,26 +349,10 @@ export default function BankEditModal({
                     </div>
                     {!deleting && !deletingNow && ['DOCX', 'XLSX'].includes(d.format.toUpperCase()) && <p className="mt-1 text-xs text-ink-3">暂不支持内联预览，请使用下载按钮。</p>}
                     <div className="flex flex-wrap items-center gap-x-2">
-                      <DocumentSources availability={d.sourceAvailability} />
+                      <DocumentSources availability={d.sourceAvailability} processing={!!busy} showErrors={!failed} />
                       <OriginalPdfButton bankId={bank.id} doc={d} disabled={deleting || deletingNow} />
                     </div>
-                    <DocumentFailure doc={d} onRetry={bank.canUpload && !deletingNow && !saving ? async () => {
-                      try {
-                        const queued = await bankApi.reprocessDoc(bank.id, d.id)
-                        assertCurrentSession(session.current)
-                        setDocsWithVersion(previous => previous.map(doc => doc.id === d.id
-                          ? { ...doc, ...queued, errorMessage: null, ocrStatus: null } : doc))
-                        onChanged()
-                        showToast(`「${d.name}」已重新排队解析`, 'success')
-                        const version = documentVersion.current
-                        const fresh = await bankApi.getBankDetail(bank.id)
-                        assertCurrentSession(session.current)
-                        if (version !== documentVersion.current) return
-                        setDocsWithVersion(fresh.docs)
-                      } catch (err) {
-                        showToast(err instanceof Error ? err.message : '重新解析失败', 'error')
-                      }
-                    } : undefined} />
+                    <DocumentFailure doc={d} reprocessing={reprocessing} onRetry={bank.canUpload && !deletingNow && !saving ? () => void reprocess(d) : undefined} />
                   </li>
                 )
               })}

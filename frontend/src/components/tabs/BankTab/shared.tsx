@@ -78,12 +78,17 @@ export function DocumentDropZone({
   )
 }
 
-/** 错误正文可选中复制，按钮暴露展开状态，重试在受理后由父级刷新。 */
-export function DocumentFailure({ doc, onRetry }: { doc: BankDoc; onRetry?: () => Promise<void> }) {
+/** 错误正文可选中复制，按钮暴露展开状态，重新提交时暂停显示上一轮详情。 */
+export function DocumentFailure({
+  doc, reprocessing = false, onRetry,
+}: {
+  doc: BankDoc
+  reprocessing?: boolean
+  onRetry?: () => void
+}) {
   const id = useId()
   const [expanded, setExpanded] = useState(false)
-  const [retrying, setRetrying] = useState(false)
-  const retryLock = useRef(false)
+  if (reprocessing) return null
   if (doc.status === 'deleting') {
     return <div className="mt-2 space-y-1 text-xs text-amber-700" role="status">
       <p>{doc.stage || '资料正在删除，尚未完成清理，可点击继续清理重试。'}</p>
@@ -93,6 +98,17 @@ export function DocumentFailure({ doc, onRetry }: { doc: BankDoc; onRetry?: () =
   const failed = doc.status === 'failed'
   const reprocess = failed || doc.status === 'ready' ? onRetry : undefined
   if (!failed && !reprocess) return null
+  const errors = [...new Set([
+    doc.errorMessage,
+    doc.sourceAvailability?.simplifiedError,
+    doc.sourceAvailability?.originalError,
+  ].filter(Boolean))]
+  if (!errors.length) errors.push('未返回具体错误，请稍后重试或联系管理员')
+  const details = [
+    ...errors,
+    doc.stage && `处理阶段：${doc.stage}`,
+    doc.ocrStatus && `OCR 状态：${doc.ocrStatus}`,
+  ].filter(Boolean).join('\n')
   return (
     <div className="mt-2 space-y-2 text-sm">
       <div className="flex gap-3">
@@ -101,21 +117,19 @@ export function DocumentFailure({ doc, onRetry }: { doc: BankDoc; onRetry?: () =
           className="rounded px-2 py-1 text-red-700 underline focus-visible:outline-2 focus-visible:outline-primary">
           {expanded ? '收起失败详情' : '展开失败详情'}
         </button>}
-        {reprocess && <button type="button" disabled={retrying}
-          className="rounded px-2 py-1 text-primary underline focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
-          onClick={async () => {
-            if (retryLock.current) return
-            retryLock.current = true
-            setRetrying(true)
-            try { await reprocess() } finally { retryLock.current = false; setRetrying(false) }
+        {reprocess && <button type="button"
+          className="rounded px-2 py-1 text-primary underline focus-visible:outline-2 focus-visible:outline-primary"
+          onClick={() => {
+            setExpanded(false)
+            reprocess()
           }}>
-          {retrying ? '重新排队中…' : '重新解析'}
+          重新解析
         </button>}
       </div>
       {failed && <div id={id} hidden={!expanded}>
         <p className="mb-1 text-xs text-ink-3">可选择下方文本复制错误详情</p>
         <textarea readOnly aria-label={`${doc.name}的失败详情`} rows={4}
-          value={[doc.errorMessage || '未返回具体错误，请稍后重试或联系管理员', doc.stage && `处理阶段：${doc.stage}`, doc.ocrStatus && `OCR 状态：${doc.ocrStatus}`].filter(Boolean).join('\n')}
+          value={details}
           className="w-full select-text rounded border border-red-200 bg-red-50 p-2 text-red-700 focus-visible:outline-2 focus-visible:outline-primary" />
       </div>}
     </div>

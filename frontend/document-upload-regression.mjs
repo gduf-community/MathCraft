@@ -96,7 +96,11 @@ async function mount(mode = 'create', memberRole = 'creator', documents = []) {
       canManageMembers:memberRole === 'creator', canEdit:memberRole === 'creator',
       docs:documents.map(doc => ({id:doc.id, name:doc.name, format:doc.format, size:'10 B',
         status:doc.status, stage:doc.stage, progress:doc.progress,
-        errorMessage:doc.error_message, ocrStatus:doc.ocr_status})), members:[]}
+        errorMessage:doc.error_message, ocrStatus:doc.ocr_status,
+        sourceAvailability:doc.original_status === undefined ? undefined : {
+          original:doc.original_status === 'ready', originalError:doc.original_error,
+          simplified:doc.simplified_status === 'ready', simplifiedError:doc.simplified_error,
+        }})), members:[]}
     h.defaults = {
       createBank:name => ({...h.apiBank, name}),
       createBankWithDocument:(name, file) => ({bank:{...h.apiBank, name},
@@ -351,7 +355,9 @@ function fixture(id, format = 'TXT', status = 'ready') {
   for (const mode of ['edit', 'view']) {
     const partial = {...fixture('markdown', 'MD'), original_status:'ready',
       simplified_status:'unavailable', simplified_error:'合成简化稿解析错误'}
-    const documents = [fixture('failed', 'PDF', 'failed'), fixture('plain', 'TXT'), partial, fixture('word', 'DOCX'), fixture('sheet', 'XLSX')]
+    const failed = {...fixture('failed', 'PDF', 'failed'), original_status:'unavailable',
+      simplified_status:'unavailable', original_error:'上次原文读取失败', simplified_error:'上次简化稿失败'}
+    const documents = [failed, fixture('plain', 'TXT'), partial, fixture('word', 'DOCX'), fixture('sheet', 'XLSX')]
     const page = await mount(mode, 'creator', documents)
     const mapped = await page.evaluate(async () => (await window.uploadApi.getBankDetail('synthetic-bank')).docs[0])
     assert.equal(mapped.errorMessage, documents[0].error_message)
@@ -389,10 +395,36 @@ function fixture(id, format = 'TXT', status = 'ready') {
     const reprocessFailed = row('failed').getByRole('button', {name:'重新解析', exact:true})
     await reprocessFailed.click()
     await toast(page, 'error', '合成重试失败')
+    await row('failed').getByRole('button', {name:'展开失败详情'}).click()
+    await page.evaluate(() => { window.uploadHarness.held.reprocessDocument = true })
     await reprocessFailed.click()
+    const failedRow = row('failed')
+    await failedRow.getByText('正在提交重试…', {exact:true}).waitFor()
+    assert.equal(await detail.isVisible(), false)
+    assert.equal(await failedRow.getByText('入库失败', {exact:true}).count(), 0)
+    await page.evaluate(() => {
+      const h = window.uploadHarness
+      h.held.reprocessDocument = false
+      h.finish('reprocessDocument')
+    })
     await toast(page, 'success', '重新排队')
-    await page.getByText('重新排队 0%', {exact:true}).waitFor()
+    await failedRow.getByText('重新排队 0%', {exact:true}).waitFor()
+    await page.waitForFunction(() => window.uploadHarness.calls.some(call => call.name === 'listDocuments'))
+    await failedRow.getByText('上次原文读取失败', {exact:true}).waitFor({state:'hidden'})
+    assert.equal(await failedRow.getByText('上次简化稿失败', {exact:true}).count(), 0)
     assert.equal(await page.evaluate(() => window.uploadHarness.changed), 1)
+    await page.evaluate(() => {
+      const h = window.uploadHarness
+      h.apiDocs = h.apiDocs.map(doc => doc.id === 'failed' ? {
+        ...doc, status:'failed', error_message:'本次 OCR 下载失败', ocr_status:'failed',
+        original_error:'本次 OCR 下载失败', simplified_error:'本次 OCR 下载失败',
+      } : doc)
+    })
+    await failedRow.getByText('入库失败', {exact:true}).waitFor()
+    assert.equal(await detail.isVisible(), false)
+    await failedRow.getByRole('button', {name:'展开失败详情'}).click()
+    assert.equal((await detail.inputValue()).match(/本次 OCR 下载失败/g)?.length, 1)
+    assert.doesNotMatch(await detail.inputValue(), /上次/)
     const readyRow = row('markdown')
     await readyRow.getByText('合成简化稿解析错误').waitFor()
     await readyRow.getByRole('button', {name:'重新解析', exact:true}).click()
