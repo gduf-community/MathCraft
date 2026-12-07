@@ -271,7 +271,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     })
     assert.equal(await page.evaluate(() => window.mergeApp.messages.length), 2)
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').length), 1)
-    await page.evaluate(() => window.mergeHarness.finish('listQuestions', {items:[{id:'history-question'}]}))
+    await page.evaluate(() => window.mergeHarness.finish('listQuestions', {items:[{id:'history-question'}], total:1}))
     await page.waitForFunction(() => !window.mergeApp.sessionLoading)
     await page.evaluate(() => window.mergeApp.sendChat('继续历史会话'))
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').at(-1).args[0]), target.id)
@@ -304,7 +304,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
           session:window.mergeApp.activeSessionId, loading:window.mergeApp.sessionLoading,
           mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode, modeVisible:window.mergeApp.modeVisible}))
         await page.evaluate(phase => window.mergeHarness.finish(phase,
-          phase === 'getChatSession' ? {mode:'qa', messages:[{role:'assistant', text:'late result'}]} : {items:[{id:'late-question'}]}), phase)
+          phase === 'getChatSession' ? {mode:'qa', messages:[{role:'assistant', text:'late result'}]} : {items:[{id:'late-question'}], total:1}), phase)
         await settleRender(page)
         assert.deepEqual(await page.evaluate(() => ({messages:window.mergeApp.messages, questions:window.mergeApp.questions,
           session:window.mergeApp.activeSessionId, loading:window.mergeApp.sessionLoading,
@@ -708,7 +708,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
         const app = window.mergeApp, h = window.mergeHarness
         if (action === 'openSession') {
           h.backend.getChatSession = () => ({mode:'qa', messages:[{role:'assistant', text:'new session', batch_id:'new-batch'}]})
-          h.backend.listQuestions = () => ({items:[{id:'new-question', starred:false}]})
+          h.backend.listQuestions = () => ({items:[{id:'new-question', starred:false}], total:1})
           await app.openSession(target)
         }
         if (action === 'selectDoc') {

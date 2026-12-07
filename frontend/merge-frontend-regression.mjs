@@ -154,7 +154,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       members:[{id:'member-A', userId:'A', name:'合成用户', role:memberRole, isMe:true, isCreator:memberRole === 'creator'}]}
     const defaults = {
       listChatSessions: () => h.sessions ?? [],
-      getChatSession: id => ({session_id:id, mode:'generate', messages:[]}), listQuestions: () => ({items:[]}),
+      getChatSession: id => ({session_id:id, mode:'generate', messages:[]}), listQuestions: () => ({items:[], total:0}),
       listBanks: () => h.banks ?? [h.apiBank], latestBatch: () => ({batch_id:null, questions:[]}),
       getModelSettings: () => ({deepseek_model:'fake-deepseek', deepseek_key_configured:true,
         deepseek_key_masked:'sk-****kOJl', mineru_token_configured:false, mineru_token_masked:null,
@@ -873,8 +873,10 @@ async function prepareConfirmation(page, entity, action = 'delete') {
             questions:[{id:'old-question', stem:'旧回执中的题'}],
           })}
         }
-        h.backend.listQuestions = ({batch_id}) => ({items:batch_id === newReply.batch_id
-          ? [{id:'new-question', stem:'最后一批的题'}] : []})
+        h.backend.listQuestions = ({batch_id}) => {
+          const items = batch_id === newReply.batch_id ? [{id:'new-question', stem:'最后一批的题'}] : []
+          return {items, total:items.length}
+        }
         await window.mergeApp.openSession(session)
       }, {session, recovery})
       await page.getByLabel('出题意图').selectOption('variant_context')

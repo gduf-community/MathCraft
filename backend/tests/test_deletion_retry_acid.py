@@ -222,7 +222,7 @@ def test_mutation_rechecks_state_after_dependency_before_gate(
             documents.queue_upload(db, background, bank_id, owner.id,
                                    "new.md", b"new material", None)
         else:
-            reprocess_document(doc_id, background, access, db)
+            reprocess_document(doc_id, background, access=access, db=db)
     db.rollback()
     db.expire_all()
     assert background.tasks == []
