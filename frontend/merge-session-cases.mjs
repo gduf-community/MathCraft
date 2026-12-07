@@ -185,11 +185,13 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       }, {mode, target})
       await page.waitForFunction(mode => !window.mergeApp.sessionLoading && window.mergeApp.mode === mode
         && window.mergeApp.sessionMode === mode, mode)
-      assert.equal(await page.evaluate(() => window.mergeApp.modeVisible), false)
-      assert.equal(await page.getByRole('group', {name:'对话模式'}).count(), 0)
+      const modes = page.getByRole('group', {name:'对话模式'})
+      const selectedLabel = {generate:'出题模式', creative:'出题模式', qa:'知识答疑', data:'数据管理'}[mode]
+      assert.equal(await modes.getByRole('button', {pressed:true}).textContent(), selectedLabel)
       await page.getByRole('textbox', {name:'出题消息'}).fill('沿用历史上下文继续')
       await page.getByRole('button', {name:'发送', exact:true}).click()
       await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeHarness.calls.some(c => c.name === 'sendChatMessage'))
+      assert.equal(await modes.getByRole('button', {name:selectedLabel}).isEnabled(), true)
       await page.evaluate(() => window.mergeApp.retryChat('historic-user'))
       await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').length === 2)
       const requests = await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').map(c => ({
@@ -230,16 +232,30 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     assert.equal(request[8]?.modeSuggestionId, 'creative-suggestion')
   }, 'history')
 
-  await providerCase('empty restored QA session keeps the controller visible with QA selected', async page => {
+  await providerCase('empty restored QA session switches mode in place and waits for the server response', async page => {
     await prepare(page)
     await page.evaluate(async target => {
-      window.mergeHarness.backend.getChatSession = () => ({mode:'qa', messages:[]})
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({mode:'qa', messages:[]})
+      h.held.sendChatMessage = true
       await window.mergeApp.openSession(target)
     }, target)
     await page.waitForFunction(() => !window.mergeApp.sessionLoading && window.mergeApp.mode === 'qa')
-    assert.equal(await page.getByRole('group', {name:'对话模式'}).isVisible(), true)
-    assert.equal(await page.getByRole('button', {name:'知识答疑', exact:true}).getAttribute('aria-pressed'), 'true')
-    assert.equal(await page.evaluate(() => window.mergeApp.sessionMode), 'qa')
+    const modes = page.getByRole('group', {name:'对话模式'})
+    await modes.getByRole('button', {name:'数据管理'}).click()
+    await page.waitForFunction(() => window.mergeHarness.pending.sendChatMessage?.length === 1)
+    assert.equal(await modes.getByRole('button', {pressed:true}).textContent(), '知识答疑')
+    assert.equal(await modes.locator('button:disabled').count(), 3)
+    const request = await page.evaluate(() => window.mergeHarness.calls.find(c => c.name === 'sendChatMessage').args)
+    assert.deepEqual(request.slice(0, 2), [target.id, '已切换到数据管理'])
+    assert.deepEqual(request.slice(4, 7), [[], 'data', true])
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.finish('sendChatMessage', h.chatReply({mode:'data', reply:'已切换到「数据管理」模式。请继续。'}))
+    })
+    await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeApp.sessionMode === 'data')
+    assert.equal(await modes.getByRole('button', {pressed:true}).textContent(), '数据管理')
+    assert.equal(await modes.locator('button:enabled').count(), 3)
   })
 
   await providerCase('history loading guards synchronous context send/retry/edit and UI until questions finish', async page => {
@@ -259,6 +275,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     await page.waitForFunction(() => window.mergeApp.sessionLoading)
     await page.getByRole('textbox', {name:'出题消息'}).fill('加载中草稿')
     assert.equal(await page.getByRole('button', {name:'发送', exact:true}).isDisabled(), true)
+    assert.equal(await page.getByRole('group', {name:'对话模式'}).locator('button:disabled').count(), 3)
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'sendChatMessage').length), 1)
     await page.evaluate(() => window.mergeHarness.finish('getChatSession', {mode:'generate', messages:[
       {id:'history-user', role:'user', text:'历史问题'},
@@ -302,13 +319,13 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
         await settleRender(page)
         const before = await page.evaluate(() => ({messages:window.mergeApp.messages, questions:window.mergeApp.questions,
           session:window.mergeApp.activeSessionId, loading:window.mergeApp.sessionLoading,
-          mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode, modeVisible:window.mergeApp.modeVisible}))
+          mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode}))
         await page.evaluate(phase => window.mergeHarness.finish(phase,
           phase === 'getChatSession' ? {mode:'qa', messages:[{role:'assistant', text:'late result'}]} : {items:[{id:'late-question'}], total:1}), phase)
         await settleRender(page)
         assert.deepEqual(await page.evaluate(() => ({messages:window.mergeApp.messages, questions:window.mergeApp.questions,
           session:window.mergeApp.activeSessionId, loading:window.mergeApp.sessionLoading,
-          mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode, modeVisible:window.mergeApp.modeVisible})), before)
+          mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode})), before)
       })
     }
   }

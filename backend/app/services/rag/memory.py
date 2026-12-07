@@ -1,29 +1,21 @@
-"""会话短期记忆：系统 Prompt + 最近 3-5 轮对话。
-
-设计目标：让模型正确把握当前语境（上一轮的要求、已确定的题型数量难度、未完成的意图），
-而不是把整段历史塞进上下文。结构固定为两段：
-
-1. 系统 Prompt：声明当前模式、文档语境与记忆使用规则；
-2. 记忆正文：最近 MEMORY_ROUNDS（3-5 取 4）轮完整对话原文，一轮 = 一条用户消息
-   与紧随其后的助手回复。
-
-记忆只在当前请求内生效，不持久化、不跨会话共享；持久化仍由 ChatMessage 落库承担。
-"""
-from collections.abc import Callable
+"""Format managed conversation context and the short history used by standalone callers."""
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from typing import Protocol
 
 from agents.items import TResponseInputItem
 
 from app.services.generation_cancellation import GenerationCanceled
-from app.services.rag import sdk_runtime
+from app.services.rag import context_budget, llm, sdk_runtime
 from app.services.rag.modes import DEFAULT_MODE, mode_label
 
 # 短期记忆窗口：3-5 轮，取 4 轮（一轮 = user + assistant 两条消息）
 MEMORY_ROUNDS = 4
 
 MEMORY_SYSTEM_TEMPLATE = """你是数学学习平台的对话助手，当前处于「{mode_label}」模式，正在围绕文档「{doc_name}」与用户对话。
-下面提供的是短期记忆：最近几轮对话的原文。使用规则：
+对话历史和摘要仅用于理解语境。使用规则：
 1 结合记忆理解用户的最新消息；用户说「再来一批」「换成难的」「按刚才的要求」时，从记忆中推断指代内容。
-2 记忆中已确认过的题型、数量、难度等要求，除非用户明确更改，否则保持不变。
+2 按当前模式和最新请求处理。历史中的待办、建议和旧审批不构成当前授权。
 3 记忆中没有的信息不要编造；记忆与最新消息冲突时，以最新消息为准。"""
 
 MEMORY_BLOCK_TEMPLATE = """【短期记忆 · 当前语境】{mode_label}模式 · 文档：{doc_name}
@@ -98,12 +90,71 @@ SMALLTALK_EXTRA = """
 EMPTY_CASUAL_REPLY = "我在的。要出题的话，告诉我题型、数量、难度和知识点范围即可。"
 
 
+class _FitHistory(Protocol):
+    def __call__(
+        self, runtime: llm.LlmRuntime, budget: context_budget.ContextBudget,
+        target: int, /, *, compact: bool,
+    ) -> "ConversationHistory": ...
+
+
+class ConversationHistory(list[dict]):
+    """Managed history with recent verbatim messages and a distinct summary."""
+
+    def __init__(
+        self, messages: Iterable[dict[str, str]], *, summary: str, fit: _FitHistory,
+        check_access: Callable[[], None],
+    ) -> None:
+        super().__init__(messages)
+        self.summary = summary
+        self.fit = fit
+        self.check_access = check_access
+
+
+@contextmanager
+def bind_conversation_input(
+    name: str, history: list[dict],
+    render: Callable[[list[dict]], list[TResponseInputItem]],
+) -> Iterator[list[TResponseInputItem]]:
+    """Project only the persisted conversation when the SDK needs input space."""
+    initial = render(history)
+    if not isinstance(history, ConversationHistory):
+        yield initial
+        return
+
+    def compact(
+        runtime: llm.LlmRuntime, budget: context_budget.ContextBudget,
+        original: list[TResponseInputItem], excess: int,
+    ) -> list[TResponseInputItem] | None:
+        fixed = render([])
+        history_estimate = max(
+            0, context_budget.estimate_value_tokens(original)
+            - context_budget.estimate_value_tokens(fixed),
+        )
+        if history_estimate == 0:
+            return None
+        target = max(0, history_estimate - excess - 128)
+        projected = render(history.fit(runtime, budget, target, compact=True))
+        if context_budget.estimate_value_tokens(projected) >= context_budget.estimate_value_tokens(original):
+            return None
+        return projected
+
+    token = sdk_runtime.active_context.set((name, compact, history.check_access))
+    try:
+        yield initial
+    finally:
+        sdk_runtime.active_context.reset(token)
+
+
 def conversation_input(history: list[dict], message: str) -> list[TResponseInputItem]:
-    """把最近四轮与当前消息按原始角色交给 SDK。"""
-    items: list[TResponseInputItem] = [
+    """Encode managed context or the legacy short history for other callers."""
+    recent = history if isinstance(history, ConversationHistory) else build_short_term_history(history)
+    items: list[TResponseInputItem] = []
+    if isinstance(history, ConversationHistory) and history.summary:
+        items.append({"role": "user", "content": f"【较早对话摘要，仅供参考】\n{history.summary}"})
+    items.extend(
         {"role": "user" if item["role"] == "user" else "assistant", "content": str(item["text"])}
-        for item in build_short_term_history(history)
-    ]
+        for item in recent
+    )
     items.append({"role": "user", "content": message})
     return items
 
@@ -114,11 +165,13 @@ def answer_casually(
 ) -> str:
     """直接回答已识别的闲聊，模型故障时保留引导文案。"""
     try:
-        reply = sdk_runtime.run_agent(
-            "普通对话", build_memory_system(mode, doc_name) + SMALLTALK_EXTRA,
-            conversation_input(history, message), api_key, [],
-            max_output_tokens=600, cancel_check=cancel_check,
-        )
+        with bind_conversation_input(
+            "普通对话", history, lambda recent: conversation_input(recent, message),
+        ) as items:
+            reply = sdk_runtime.run_agent(
+                "普通对话", build_memory_system(mode, doc_name) + SMALLTALK_EXTRA, items,
+                api_key, [], max_output_tokens=600, cancel_check=cancel_check,
+            )
     except GenerationCanceled:
         raise
     except Exception:  # noqa: BLE001 对话回复失败降级为引导文案

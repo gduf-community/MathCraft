@@ -97,7 +97,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                     preserved[table] = connection.execute(select(table)).all()
                     assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["chaptergen20261207"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["chatcontext20261207"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
@@ -113,6 +113,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         for table, column in (
             ("questions", "target_chapter_json"), ("generation_batches", "chapter_delivery_json"),
             ("chat_messages", "chapter_delivery_json"), ("documents", "chapter_contents_json"),
+            ("chat_sessions", "context_summary_json"), ("chat_messages", "context_reply_to_id"),
         ):
             assert any(
                 item["name"] == column and item["nullable"]
@@ -121,7 +122,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["chaptergen20261207"]
+            )).scalars().all() == ["chatcontext20261207"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             for table, rows in preserved.items():
                 assert connection.execute(select(table)).all() == rows

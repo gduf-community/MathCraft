@@ -52,10 +52,11 @@ from app.services.rag import chat_flow, question_revision
 from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag import data_approvals
+from app.services.rag.conversation_context import ConversationContextManager
 from app.services.rag.data_agent import decide_operation
 from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
-from app.services.rag.memory import answer_casually, build_short_term_history
+from app.services.rag.memory import answer_casually
 from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
 from app.services.rag.skills import ChatContext, get_skill
 from app.services.rag.slots import normalize_difficulty_slots
@@ -81,6 +82,7 @@ class _TurnState:
     preserve_session_state: bool = False
     mode_suggestion: "_ModeSuggestion | None" = None
     continuing_mode_suggestion: bool = False
+    conversation_context: ConversationContextManager | None = None
 
 
 class _ModeSuggestion(BaseModel):
@@ -1212,6 +1214,14 @@ def _run_message(
         if _is_canceled(session_id, run_id):
             raise ChatCanceled
 
+    def check_context_access() -> None:
+        with SessionLocal() as reader:
+            try:
+                auth.assert_version(reader, user_id, state.auth_version)
+                generation.validate_resources(reader, user_id, bank_id, document_id)
+            except AppError as exc:
+                raise ChatCanceled from exc
+
     _write_progress(session_id, run_id, 1, "正在准备")
     confirmation = body.original_shortage_confirmation
     shortage_choice = confirmation.choice if confirmation is not None else None
@@ -1222,22 +1232,11 @@ def _run_message(
             raise ChatCanceled
         prior_shortage = json.loads(card.original_shortage_json)
         db.rollback()
-    history_query = db.query(ChatMessage).filter(ChatMessage.session_id == session_id)
-    if user_message_id is not None:
-        if retry_input is not None:
-            original = db.get(ChatMessage, user_message_id)
-            assert original is not None and original.session_id == session_id
-            history_query = history_query.filter(ChatMessage.created_at < original.created_at)
-        else:
-            history_query = history_query.filter(ChatMessage.id != user_message_id)
-    history = build_short_term_history([
-        {"role": m.role, "text": m.content}
-        for m in history_query.order_by(
-            ChatMessage.created_at.desc(), case((ChatMessage.role == "user", 0), else_=1).desc(),
-            ChatMessage.id.desc(),
-        ).limit(12).all()[::-1]
-    ])
-    db.rollback()
+    state.conversation_context = ConversationContextManager(
+        db, s, user_message_id=user_message_id, is_retry=retry_input is not None,
+        cancel_check=check_canceled, check_access=check_context_access,
+    )
+    history = state.conversation_context.prepare(api_key, body.message)
     confirms_parent = product_mode(state.mode) == "generate" and chat_flow.confirms_knowledge_only(
         state.slots, body.message, body.source_mode,
     )
@@ -1255,6 +1254,7 @@ def _run_message(
         and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
     )
+    history = state.conversation_context.prepare(api_key, body.message)
     suggested = product_mode(detected["intent"])
     cross_mode = suggested in MODES and suggested != product_mode(state.mode)
     if not guard_skip and cross_mode and detected["confidence"] == "high":
@@ -1459,6 +1459,8 @@ def _commit_turn(
     s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
     if s.bank_id != bank_id or s.document_id != document_id:
         raise ChatCanceled
+    if state.conversation_context is not None and failure_code is None:
+        state.conversation_context.publish(s)
     if result.get("confirm"):
         result["confirm"] = data_approvals.publish_preview(
             db, result["confirm"]["id"], session_id, user_id,
@@ -1501,6 +1503,7 @@ def _commit_turn(
     )
     frozen_input = _freeze_attachment_input(body, s) if failed_text_generation else None
     saved_message_id = user_message_id
+    parent_message_id = user_message_id
     if user_message_id is None:
         content = body.message
         if body.source_clarification_id:
@@ -1512,7 +1515,11 @@ def _commit_turn(
         if body.original_shortage_confirmation is not None:
             content = _SHORTAGE_CHOICE_TEXT[body.original_shortage_confirmation.choice]
         message_id = state.mode_suggestion.message_id if state.mode_suggestion else new_id("msg")
-        db.add(ChatMessage(id=message_id, session_id=session_id, role="user", content=content))
+        parent_message_id = message_id
+        db.add(ChatMessage(
+            id=message_id, session_id=session_id, role="user", content=content,
+            context_included=not body.switch_only,
+        ))
         if (failed_text_generation or body.source_clarification_id or state.mode_suggestion
                 or body.original_shortage_confirmation):
             db.flush()
@@ -1537,6 +1544,8 @@ def _commit_turn(
             result["slot_state"].pop("original_shortage_message_id", None)
         db.add(ChatMessage(id=assistant_message_id, session_id=session_id, role="assistant",
                            content=result["reply"], batch_id=batch_id,
+                           context_reply_to_id=parent_message_id,
+                           context_included=not body.switch_only,
                            original_shortage_json=shortage_json,
                            chapter_delivery_json=result["chapter_delivery"].model_dump_json()
                            if result.get("chapter_delivery") else None,

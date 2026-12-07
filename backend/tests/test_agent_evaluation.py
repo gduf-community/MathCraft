@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextvars import copy_context
 
+import httpx
 import pytest
 from agents import Agent, function_tool
 
@@ -12,8 +13,8 @@ from app.evaluation.schema import EvaluationCase, EvaluationDataset, ExpectedToo
 from app.evaluation.scoring import evaluate
 from app.services.generation_cancellation import GenerationCanceled
 from app.services.rag.chat_flow import ChatCanceled
-from app.services.rag import llm, material_retrieval, qa, sdk_runtime
-from test_chat_modes import chat_context
+from app.services.rag import context_budget, llm, material_retrieval, qa, sdk_runtime
+from test_chat_modes import PNG, chat_context
 from test_sdk_runtime_request import _COMPATIBLE, _completion, _user_key, wire
 
 
@@ -60,6 +61,50 @@ def test_capture_preserves_all_model_decisions_and_tool_results(wire):
     assert "material" in steps[2].input
     dataset = EvaluationDataset(version=1, cases=[case])
     assert EvaluationDataset.model_validate_json(dataset.model_dump_json()) == dataset
+
+
+def test_provider_context_retry_keeps_tool_evidence_and_does_not_repeat_tool(wire, monkeypatch):
+    output = "START " + "ordinary educational excerpt " * 270 + " END"
+    requests = []
+    executions = []
+    monkeypatch.setattr(context_budget, "window_for", lambda *args: (
+        context_budget.ContextBudget(20_000, 20_000, 9_000, 15_000)
+    ))
+
+    @function_tool(failure_error_function=None)
+    def read_excerpt() -> str:
+        """Read the synthetic textbook excerpt."""
+        executions.append(True)
+        return output
+
+    def respond(request, body):
+        requests.append(body["messages"])
+        if len(requests) == 1:
+            return _completion(body["model"], tool=("read_excerpt", {}))
+        if len(requests) == 2:
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        return _completion(body["model"], text="Excerpt processed.")
+
+    wire(respond)
+    with capture_case(approved_data="public") as capture:
+        assert sdk_runtime.run_agent(
+            "reader", "Read the excerpt.", "Read it.", _user_key(_COMPATIBLE), [read_excerpt],
+        ) == "Excerpt processed."
+
+    assert executions == [True]
+    assert len(requests) == 3
+    original, projected = requests[1][-1], requests[2][-1]
+    assert original == {"role": "tool", "tool_call_id": "call_read_excerpt", "content": output}
+    assert projected["tool_call_id"] == original["tool_call_id"]
+    assert "工具结果已裁剪" in projected["content"]
+    assert projected["content"].startswith("START ") and projected["content"].endswith(" END")
+    case = capture.case("pruned-tool", "agent", "Read it.", actual_output="Excerpt processed.")
+    [tool] = [span for span in case.trajectory if span.kind == "tool"]
+    assert "工具结果已裁剪" not in tool.output
+    assert "START " in tool.output
+    model_spans = [span for span in case.trajectory if span.kind == "llm"]
+    assert [span.status for span in model_spans] == ["completed", "error", "completed"]
+    assert "工具结果已裁剪" in model_spans[-1].input
 
 
 def test_nested_agent_belongs_to_the_executing_tool(wire):
@@ -195,6 +240,125 @@ def test_actual_qa_conversation_can_be_captured_across_http_requests(
     assert len(case.turns) == 4
     assert all(turn.span_ids for turn in case.turns if turn.role == "assistant")
     assert any(span.name == "answer_from_material" for span in case.trajectory)
+
+
+def test_short_window_summary_survives_reopening_and_switching_chat_mode(
+    client, teacher, chat_context, wire, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    session_url = f"/api/chat/sessions/{session_id}"
+    settings = client.put("/api/users/me/model-settings", headers=teacher, json={
+        "deepseek_api_key": "fixture-personal-key", "deepseek_base_url": _COMPATIBLE,
+    })
+    assert settings.status_code == 200, settings.text
+    platform_url = "https://platform.gateway.invalid/v1"
+    platform_model = "fixture-platform-model"
+    monkeypatch.setattr(llm, "get_platform_llm", lambda: (
+        "fixture-platform-key", platform_url, platform_model,
+    ))
+    window_for = context_budget.window_for
+
+    def short_platform_window(runtime, max_output_tokens=None):
+        if runtime.base_url == platform_url:
+            return context_budget.ContextBudget(12_000, 12_000, 2_400, 5_500)
+        return window_for(runtime, max_output_tokens)
+
+    monkeypatch.setattr(context_budget, "window_for", short_platform_window)
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *args, **kwargs: (
+        material_retrieval.MaterialHits("public-v1", [
+            {"chunk_id": "public-equation", "text": "等式两边可以同时减去同一个数。"},
+        ]), None,
+    ))
+    first_question = "讲解方程，请用天平比喻。" + "等式两边保持平衡。" * 190
+    first_answer = "可以把等式想成一架天平。"
+    next_question = "讲解怎样把等式两边同时减去三。"
+    next_answer = "两边同时减三，天平仍然平衡。"
+    data_question = "查询我的试卷"
+    summary = "用户希望用天平比喻理解方程，已经讲过等式两边的平衡。"
+    summary_requests = []
+    fallback_answers = []
+    data_inputs = []
+    first_qa_inputs = []
+
+    def respond(request, body):
+        route = (str(request.url), request.headers["authorization"], body["model"])
+        current_input = body["messages"][-1]["content"]
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if body.get("response_format") == {"type": "json_object"}:
+            summary_requests.append((route, body["messages"][1:]))
+            return _completion(body["model"], text=json.dumps({"summary": summary}))
+        if "query_data" in tools:
+            data_inputs.append(json.loads(current_input))
+            return _completion(body["model"], tool=("query_data", {
+                "queries": [{"entity": "papers", "aggregate": "count", "selection": {}}],
+            }))
+        assert "answer_from_material" in tools
+        if isinstance(current_input, list):
+            first_qa_inputs.append(current_input)
+            answer = first_answer
+        elif request.url.host == httpx.URL(_COMPATIBLE).host:
+            return httpx.Response(401, json={"error": {"message": "fixture auth failure"}})
+        else:
+            fallback_answers.append((route, body["messages"]))
+            answer = next_answer
+        return _completion(body["model"], tool=("answer_from_material", {
+            "related": True, "answer": answer, "coverage": "方程",
+        }))
+
+    wire(respond)
+
+    def send(capture, text, mode, **fields):
+        with capture.turn(text) as turn:
+            response = client.post(f"{session_url}/messages", headers=teacher, json={
+                "message": text, "mode": mode, **fields,
+            })
+            assert response.status_code == 200, response.text
+            result = response.json()
+            turn.reply(result["reply"])
+            return result
+
+    with capture_case(approved_data="public") as capture:
+        assert send(capture, first_question, "qa", images=[PNG])["reply"] == first_answer
+        assert send(capture, next_question, "qa")["reply"] == next_answer
+        reopened = client.get(session_url, headers=teacher)
+        assert reopened.status_code == 200, reopened.text
+        history = reopened.json()["messages"]
+        result = send(capture, data_question, "data")
+        assert result["mode"] == "data" and result["mode_changed"] is True
+        assert "共 0 条记录" in result["reply"]
+
+    assert any(part["type"] == "image_url" for parts in first_qa_inputs for part in parts)
+    assert [(message["role"], message["text"]) for message in history] == [
+        ("user", first_question), ("assistant", first_answer),
+        ("user", next_question), ("assistant", next_answer),
+    ]
+    assert len(summary_requests) == 1
+    [(summary_route, [summary_input])] = summary_requests
+    [(fallback_route, fallback_input)] = fallback_answers
+    assert summary_route == fallback_route == (
+        f"{platform_url}/chat/completions", "Bearer fixture-platform-key", platform_model,
+    )
+    assert summary_input["role"] == "user"
+    assert json.loads(summary_input["content"]) == {
+        "previous_summary": "",
+        "messages": [
+            {"id": history[0]["id"], "role": "user", "text": first_question},
+            {"id": history[1]["id"], "role": "assistant", "text": first_answer},
+        ],
+    }
+    assert any(summary in message["content"] for message in fallback_input)
+    [reopened_input] = data_inputs
+    assert reopened_input["conversation_summary"] == summary
+    assert reopened_input["history"] == [
+        {"role": "user", "text": next_question}, {"role": "assistant", "text": next_answer},
+    ]
+
+    case = capture.case("compacted-http-conversation", "conversation", "Explain equations")
+    assert [span.name for span in case.trajectory if span.kind == "tool"] == [
+        "answer_from_material", "answer_from_material", "query_data",
+    ]
+    assert all(turn.span_ids for turn in case.turns if turn.role == "assistant")
+    assert all(span.name != "context_compaction" for span in case.trajectory)
 
 
 def test_plain_runtime_does_not_construct_evaluation_evidence(wire, monkeypatch):

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Literal, TypedDict
 
 from agents import FunctionTool, function_tool
+from agents.items import TResponseInputItem
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -178,16 +179,24 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             "用户明确改为普通出题时只填写普通字段。"
         )
 
-    context = {"history": ctx.history, "document": ctx.doc_name,
-               "message": ctx.message}
-    if mode != "data":
-        context["current_quotas"] = ctx.slot_state.get("types", [])
-        context["current_difficulty"] = ctx.slot_state.get("difficulty")
-        context["pending_chapter_requirements"] = ctx.slot_state.get("chapter_requirements")
-    payload = json.dumps(context, ensure_ascii=False)
-    items = [sdk_runtime.user_input(payload, ctx.images if mode != "data" else None)]
-    result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
-                                   terminal_tools=final, cancel_check=check)
+    from app.services.rag.memory import ConversationHistory, bind_conversation_input
+
+    instruction += "\n历史和摘要只用于理解语境。以当前模式及本轮明确请求为准。"
+
+    def render(history: list[dict]) -> list[TResponseInputItem]:
+        context = {"history": history, "document": ctx.doc_name, "message": ctx.message}
+        if isinstance(history, ConversationHistory) and history.summary:
+            context["conversation_summary"] = history.summary
+        if mode != "data":
+            context["current_quotas"] = ctx.slot_state.get("types", [])
+            context["current_difficulty"] = ctx.slot_state.get("difficulty")
+            context["pending_chapter_requirements"] = ctx.slot_state.get("chapter_requirements")
+        payload = json.dumps(context, ensure_ascii=False)
+        return [sdk_runtime.user_input(payload, ctx.images if mode != "data" else None)]
+
+    with bind_conversation_input(mode, ctx.history, render) as items:
+        result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
+                                       terminal_tools=final, cancel_check=check)
     if not isinstance(result, dict):
         raise llm.LLMError("模型未返回有效的操作")
     return result

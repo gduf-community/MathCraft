@@ -70,6 +70,7 @@ class LLMError(RuntimeError):
 
 
 MISSING_KEY = "DeepSeek API Key 未配置：请到个人中心 → API 配置中填写"
+CONTEXT_LIMIT = "当前模型的上下文空间不足，请缩短输入或减少附件。"
 _INVALID_JSON = "模型返回的 JSON 无法解析，请重试"
 _GENERIC_ERROR = "模型调用失败，请稍后重试"
 _BALANCE_ERROR = "DeepSeek 账户余额不足，请到个人中心 → API 配置更换密钥或充值后重试"
@@ -78,7 +79,7 @@ _RATE_ERROR = "模型接口请求过于频繁，请等一两分钟再试"
 _TIMEOUT_ERROR = "模型响应超时，请稍后重试"
 _STATUS_ERRORS = {401: _AUTH_ERROR, 402: _BALANCE_ERROR, 429: _RATE_ERROR}
 _SAFE_ERRORS = frozenset({
-    MISSING_KEY, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
+    MISSING_KEY, CONTEXT_LIMIT, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
     _AUTH_ERROR, _RATE_ERROR, _TIMEOUT_ERROR,
 })
 

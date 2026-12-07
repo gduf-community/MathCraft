@@ -8,7 +8,8 @@ from pydantic import BaseModel
 from app.services.generation_cancellation import GenerationCanceled, check_cancellation
 from app.services.rag import sdk_runtime
 from app.services.rag.memory import (
-    EMPTY_CASUAL_REPLY, SMALLTALK_EXTRA, build_memory_system, conversation_input,
+    EMPTY_CASUAL_REPLY, SMALLTALK_EXTRA, bind_conversation_input, build_memory_system,
+    conversation_input,
 )
 from app.services.rag.modes import DEFAULT_MODE, MODES, product_mode
 
@@ -101,11 +102,15 @@ def detect_intent(
     if decision is not None:
         return decision
     try:
-        output = sdk_runtime.run_agent(
-            "对话意图", build_memory_system(current, doc_name) + _ROUTING_RULES + SMALLTALK_EXTRA,
-            conversation_input(history or [], message), api_key, [record_intent],
-            terminal_tools=[record_intent.name], cancel_check=cancel_check,
-        )
+        with bind_conversation_input(
+            "对话意图", history if history is not None else [],
+            lambda recent: conversation_input(recent, message),
+        ) as items:
+            output = sdk_runtime.run_agent(
+                "对话意图", build_memory_system(current, doc_name) + _ROUTING_RULES + SMALLTALK_EXTRA,
+                items, api_key, [record_intent],
+                terminal_tools=[record_intent.name], cancel_check=cancel_check,
+            )
     except GenerationCanceled:
         raise
     except Exception:  # noqa: BLE001 意图识别失败时保留当前模式

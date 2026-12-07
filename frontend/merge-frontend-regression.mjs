@@ -685,12 +685,15 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await check.waitFor()
     await page.getByRole('textbox', {name:'出题消息'}).fill('刷新后的草稿')
     assert.equal(await send.isDisabled(), true)
+    const modes = page.getByRole('group', {name:'对话模式'})
+    assert.equal(await modes.locator('button:disabled').count(), 3)
     await page.evaluate(() => {
       window.mergeHarness.backend.cancelChat = () => ({status:'canceled', execution_finished:false, result:null})
     })
     await check.click()
     await page.getByText('本轮仍在处理，请稍后查看状态', {exact:true}).first().waitFor()
     assert.equal(await send.isDisabled(), true)
+    assert.equal(await modes.locator('button:disabled').count(), 3)
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.backend.getChatTurn = () => ({status:'canceled', execution_finished:true, result:null})
@@ -698,6 +701,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     })
     await check.click()
     await check.waitFor({state:'hidden'})
+    assert.equal(await modes.locator('button:enabled').count(), 3)
     await send.click()
     await page.getByText('新请求已发送', {exact:true}).first().waitFor()
     const { sent, canceled } = await page.evaluate(() => ({
@@ -764,6 +768,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     }, session)
     const approval = page.getByRole('alertdialog', {name:'高危操作确认'})
     const preview = approval.getByText('新名称：期末 B', {exact:true})
+    const modes = page.getByRole('group', {name:'对话模式'})
     await reopen()
     await preview.waitFor()
     await page.reload()
@@ -772,12 +777,14 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await reopen()
     await preview.waitFor()
     assert.equal(await page.evaluate(() => window.mergeApp.pendingConfirm.id), pendingConfirmation.id)
+    assert.equal(await modes.locator('button:disabled').count(), 3)
 
     await page.evaluate(() => window.mergeApp.startNewChat())
     pendingConfirmation = null
     await reopen()
     await settleRender(page)
     assert.equal(await approval.count(), 0)
+    assert.equal(await modes.locator('button:enabled').count(), 3)
     pendingConfirmation = undefined
     await reopen()
     await settleRender(page)
@@ -842,7 +849,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
         return window.mergeApp.openSession(session)
       }, session)
       await settleRender(page)
-      assert.equal(await modes.count(), 0)
+      assert.equal(await modes.getByRole('button', {pressed:true}).textContent(), '知识答疑')
       assert.equal(await page.evaluate(() => window.mergeApp.modeSuggested), null)
     }, 'attachments')
   }
@@ -1041,7 +1048,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await check.waitFor({state:'hidden'})
     await page.getByText('已切换到知识答疑并解释附件', {exact:true}).waitFor()
     await page.getByRole('alert').filter({hasText:'后续请求失败，可重试'}).waitFor()
-    assert.equal(await modes.count(), 0)
+    assert.equal(await modes.getByRole('button', {pressed:true}).textContent(), '知识答疑')
     assert.deepEqual(await page.evaluate(() => ({
       mode:window.mergeApp.mode, sessionMode:window.mergeApp.sessionMode, suggested:window.mergeApp.modeSuggested,
       history:window.mergeApp.messages.map(message => message.id),

@@ -398,8 +398,6 @@ interface AppState {
   setMode: (m: ChatMode) => void
   /** 后端已确认生效的会话模式 */
   sessionMode: ChatMode
-  /** 分段控制器是否显示：新会话、模式不一致、切换中显示，AI 确认后隐藏 */
-  modeVisible: boolean
   /** 最近一次意图识别建议的模式（仅提示，不自动切换） */
   modeSuggested: ChatMode | null
   modeSuggestionId: string | null
@@ -531,7 +529,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
   const [mode, setModeState] = useState<ChatMode>('generate')
   const [sessionMode, setSessionMode] = useState<ChatMode>('generate')
-  const [modeVisible, setModeVisible] = useState(true)
   const [modeSuggested, setModeSuggested] = useState<ChatMode | null>(null)
   const [modeSuggestionId, setModeSuggestionId] = useState<string | null>(null)
   const [pendingSourceClarification, setPendingSourceClarification] =
@@ -740,7 +737,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setPendingOriginalShortageMessageId(null)
     setModeState('generate')
     setSessionMode('generate')
-    setModeVisible(true)
     setModeSuggested(null)
     setModeSuggestionId(null)
     setPendingSourceClarification(null)
@@ -1155,10 +1151,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   )
 
   const setMode = useCallback((next: ChatMode) => {
+    const session = chatSessionRef.current
     if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current || pendingChatPause.current || questionDeletionFlight.current
-      || chatBusyRef.current || confirmRequestRef.current || pendingConfirmRef.current) return
+      || chatBusyRef.current || confirmRequestRef.current || pendingConfirmRef.current || chatStatusRequest.current
+      || (session && unconfirmedChatTurnsRef.current.has(session.id))) return
     setModeState(next)
-    setModeVisible(true)
   }, [sessionIsCurrent])
 
   const restoreChatMode = useCallback((detail: api.BackendChatDetail) => {
@@ -1168,7 +1165,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setModeSuggested(suggested)
     setModeSuggestionId(detail.mode_suggestion_id ?? null)
     setPendingSourceClarification(detail.pending_source_clarification ?? null)
-    setModeVisible(suggested !== null || detail.messages.length === 0)
   }, [])
 
   const applyChatQuestions = useCallback((res: api.ChatMessageResult, previewVersion: number) => {
@@ -1201,7 +1197,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (appendReply) {
       setModeState(res.mode)
       setSessionMode(res.mode)
-      setModeVisible(res.kind !== 'reply')
       setModeSuggested(
         res.kind === 'mode_mismatch' && res.suggested_template
         && isChatMode(res.suggested_template) ? res.suggested_template : null,
@@ -1448,6 +1443,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
       return
     }
+    if (opts?.switchOnly && (!sessionAtSend || sessionAtSend.bankId !== selectedKbId
+      || sessionAtSend.docId !== selectedDocId || chatStatusRequest.current)) return
     const sendMode = opts?.mode ?? mode
     const useDraftSource = !revision && isGenerationMode(sendMode) && !opts?.retryOf
       && !opts?.switchOnly && opts?.consumeDraft !== false
@@ -1976,7 +1973,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const version = chatVersionRef.current
       sessionLoadingRef.current = true
       const isActive = () => sessionIsCurrent() && version === chatVersionRef.current
-      setModeVisible(false)
       setActiveSessionId(sessionId)
       setSessionLoading(true)
       try {
@@ -2048,7 +2044,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setActiveSessionId(null)
           setModeState('generate')
           setSessionMode('generate')
-          setModeVisible(true)
         }
       } finally {
         // 仅由当前这一次加载负责收尾；用户已切走时交给新的加载流程管理
@@ -2879,7 +2874,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     mode,
     setMode,
     sessionMode,
-    modeVisible,
     modeSuggested,
     modeSuggestionId,
     pendingSourceClarification,

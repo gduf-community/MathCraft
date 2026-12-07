@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,6 +36,7 @@ class ChatSession(Base, TimestampMixin):
     pending_images_json: Mapped[str | None] = mapped_column(Text)
     question_revision_json: Mapped[str | None] = mapped_column(Text)
     pending_user_message_id: Mapped[str | None] = mapped_column(String(40))
+    context_summary_json: Mapped[str | None] = mapped_column(Text)
     run_id: Mapped[str | None] = mapped_column(String(40))
     canceled_run_id: Mapped[str | None] = mapped_column(String(40))
     run_status: Mapped[str] = mapped_column(
@@ -64,6 +66,10 @@ class ChatMessage(Base):
     question_revision_json: Mapped[str | None] = mapped_column(Text)
     original_shortage_json: Mapped[str | None] = mapped_column(Text)
     chapter_delivery_json: Mapped[str | None] = mapped_column(Text)
+    context_included: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true(),
+    )
+    context_reply_to_id: Mapped[str | None] = mapped_column(String(40))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

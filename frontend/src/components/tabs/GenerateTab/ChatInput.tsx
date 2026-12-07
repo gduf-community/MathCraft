@@ -72,7 +72,7 @@ export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
     selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
-    mode, setMode, sessionMode, modeSuggested, modeSuggestionId, modeVisible, messages, confirmBusy, pendingConfirm,
+    mode, setMode, sessionMode, modeSuggested, modeSuggestionId, activeSessionId, confirmBusy, pendingConfirm,
     pendingSourceClarification, sourceChoiceReady,
     sessionLoading, questionsClearing,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
@@ -83,6 +83,7 @@ export default function ChatInput() {
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (confirmBusy || pendingConfirm !== null))
+  const modeSwitchDisabled = interactionBusy || chatStatusUnconfirmed || checkingChatStatus
   const showSource = !revising && isGenerationMode(mode) && Boolean(selectedDocId)
   const canSend = (inputDraft.trim().length > 0 || (!revising && (chatAttachments.length > 0
     || (showSource && sourceChoiceReady))))
@@ -102,12 +103,13 @@ export default function ChatInput() {
   }
 
   const onModeChange = (next: typeof mode) => {
-    if (interactionBusy || chatStatusUnconfirmed) return
+    if (revising || modeSwitchDisabled) return
     // 统一按钮仍按服务端建议续跑被冻结的旧模式请求。
     const target = next === 'generate' && isGenerationMode(modeSuggested) ? modeSuggested
       : next === 'generate' && isGenerationMode(sessionMode) ? sessionMode : next
-    setMode(target)
-    if (messages.length > 0 && (target !== sessionMode || target === modeSuggested)) {
+    if (!activeSessionId || (target === sessionMode && target !== modeSuggested)) {
+      setMode(target)
+    } else {
       void sendChat(`已切换到${CHAT_MODE_LABELS[target]}`, [], { switchOnly: true, mode: target,
         modeSuggestionId: target === modeSuggested ? modeSuggestionId ?? undefined : undefined })
     }
@@ -118,10 +120,9 @@ export default function ChatInput() {
       <div className="relative">
         {/* 高危操作审批弹窗：附着在输入框上方，确认后才执行 */}
         {!revising && pendingConfirm && <ConfirmOverlay />}
-        {/* 分段控制器嵌在输入框左上边缘，底边压住卡片顶边框 */}
-        {!revising && !sessionLoading && modeVisible && !pendingConfirm && (
-          <div className="absolute bottom-full left-1 z-10 max-w-[calc(100%_-_0.5rem)]">
-            <SegmentedControl value={mode} onChange={onModeChange} disabled={interactionBusy || chatStatusUnconfirmed} />
+        {!revising && (
+          <div className="relative z-10 mx-1">
+            <SegmentedControl value={mode} onChange={onModeChange} disabled={modeSwitchDisabled} />
           </div>
         )}
         <div className="rounded-xl bg-white p-2.5 shadow-[0_-2px_16px_rgba(30,90,180,0.05)]">

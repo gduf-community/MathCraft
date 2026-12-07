@@ -17,7 +17,7 @@ from app.models.bank import RetrievalSource
 from app.services.generation_cancellation import check_cancellation, run_checked
 from app.services.rag import llm, material_retrieval, sdk_runtime
 from app.services.rag.chat_attachment_context import attachment_reference_section
-from app.services.rag.memory import build_memory_system, conversation_input
+from app.services.rag.memory import bind_conversation_input, build_memory_system, conversation_input
 from app.services.rag.prompts import QA_SYSTEM
 from app.services.rag.vectorstore import VectorStoreError
 from app.services.run_events import question_stage
@@ -218,16 +218,20 @@ def answer_question(
                 material.append(Material(kind="attachment", text=attachment))
         sections.append(f"【问题】{message}")
         text = "\n\n".join(sections)
-        messages = conversation_input(history, text)
-        messages[-1] = sdk_runtime.user_input(text, images)
+        def render(recent: list[dict]) -> list[TResponseInputItem]:
+            messages = conversation_input(recent, text)
+            messages[-1] = sdk_runtime.user_input(text, images)
+            return messages
+
         tools = make_tools(record_excerpt, tool_scope) if make_tools else []
         if tool_scope is None:
             tools = [tool for tool in tools if tool.name != "search_material"]
         try:
-            data = run_checked(
-                cancel_check, answer_with_sdk, messages, instructions=system, api_key=api_key,
-                tools=tools, cancel_check=cancel_check,
-            )
+            with bind_conversation_input("qa", history, render) as messages:
+                data = run_checked(
+                    cancel_check, answer_with_sdk, messages, instructions=system, api_key=api_key,
+                    tools=tools, cancel_check=cancel_check,
+                )
         except llm.LLMError:
             observation.decision("failed", "model_error")
             finish("model_error", None)
