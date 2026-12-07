@@ -75,3 +75,38 @@ def test_simplify_locates_chapters_when_ocr_keeps_only_body_section_headings(mon
 
     assert all(f"### {title}\n\n{body}" in markdown for title, body in sections.items())
     assert set(source_ranges.values()) == {(2, 3), (4, 5), (6, 7)}
+
+
+def test_missing_ocr_section_preserves_other_linked_summaries(monkeypatch):
+    """目录存在但正文缺节时，简化稿仍保留相邻小节的原文定位。"""
+    from app.services import documents
+
+    chapter = "第七章 线性变换"
+    titles = ["§ 5 对角矩阵", "§ 6 线性变换的值域与核", "§ 7 不变子空间"]
+    toc = {"chapters": [{"title": chapter, "sections": [{"title": t} for t in titles]}]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+    source = (
+        f"## 目录\n{chapter} …… 185\n"
+        + "\n".join(f"{title} …… {203 + i}" for i, title in enumerate(titles))
+        + f"\n\n### {titles[0]}\n\n对角矩阵定义。"
+        + f"\n\n### {titles[2]}\n\n不变子空间定义。"
+    )
+
+    def summarize(messages, **kwargs):
+        assert titles[1] not in messages[-1]["content"]
+        return (
+            f"### {titles[0]}\n\n对角矩阵定义。\n\n### {titles[2]}\n\n不变子空间定义。",
+            {},
+        )
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    ranges: dict[int, tuple[int, int]] = {}
+    markdown, _ = simplify.build_simplified_markdown(source, source_ranges=ranges)
+
+    assert f"### {titles[1]}\n\n（本节未检索到原文片段）\n\n### {titles[2]}" in markdown
+    chunks = documents._simplified_chunks(
+        markdown, ranges, documents._ordered_markdown_chunks(source, ocr=True),
+        "original-v1", len(simplify.markdown_paragraphs(source)),
+    )
+    assert [chunk.text for chunk in chunks] == ["对角矩阵定义。", "不变子空间定义。"]
+    assert [chunk.meta["original_paragraph_start"] for chunk in chunks] == [2, 4]

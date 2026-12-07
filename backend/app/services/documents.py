@@ -397,20 +397,28 @@ def _ordered_markdown_chunks(
     in_contents = False
     blocks = knowledge_simplify.markdown_paragraphs(markdown)
     occurrences = Counter(" ".join(block.split()) for block in blocks)
-    chapter_bodies: set[int] = set()
+    body_starts: set[int] = set()
     if ocr:
-        has_body = False
+        has_chapter_body = has_section_body = False
         for index in range(len(blocks) - 1, -1, -1):
             block = blocks[index]
-            has_body |= knowledge_simplify.has_effective_content(block)
+            has_body = knowledge_simplify.has_effective_content(block)
+            has_chapter_body |= has_body
+            has_section_body |= has_body
             heading = HEADING.match(block.partition("\n")[0])
-            if heading and (
-                _OCR_CHAPTER.match(heading[2]) or len(heading[1]) <= 2
-                and not (_OCR_SECTION.match(heading[2]) or _OCR_EXERCISES.match(heading[2]))
+            if not heading:
+                continue
+            level, title = len(heading[1]), heading[2]
+            is_section = bool(_OCR_SECTION.match(title))
+            if _OCR_CHAPTER.match(title) or (
+                level <= 2 and not (is_section or _OCR_EXERCISES.match(title))
             ):
-                if has_body:
-                    chapter_bodies.add(index + 1)
-                has_body = False
+                if has_chapter_body:
+                    body_starts.add(index + 1)
+                has_chapter_body = False
+            elif is_section and has_section_body and not knowledge_simplify.has_toc_page(title):
+                body_starts.add(index + 1)
+            has_section_body = False
     for paragraph, block in enumerate(blocks, 1):
         lines = block.splitlines()
         if heading := HEADING.match(lines[0]):
@@ -421,7 +429,7 @@ def _ordered_markdown_chunks(
                     continue
                 level = _ocr_heading_level(level, title, headings)
                 if in_contents:
-                    if paragraph not in chapter_bodies:
+                    if paragraph not in body_starts:
                         continue
                     in_contents = False
             headings = [(depth, text) for depth, text in headings if depth < level]

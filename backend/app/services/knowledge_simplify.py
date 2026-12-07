@@ -330,10 +330,15 @@ def is_contents_title(title: str) -> bool:
     return bool(_CONTENTS_TITLE.fullmatch(title.strip()))
 
 
+def has_toc_page(title: str) -> bool:
+    """识别以目录引导符和页码结尾的 OCR 标题。"""
+    return bool(_TOC_PAGE_LEADER.search(title))
+
+
 def _is_body_line(line: str) -> bool:
     text = re.sub(r"</?[^>]+>|!\[[^\]]*\]\([^)]*\)", "", line).strip()
     if (not text or text.startswith(("#", "<!--", "![")) or _PAGE_FOLIO.fullmatch(text)
-            or _TOC_PAGE_LEADER.search(text) or _NAVIGATION_ENTRY.match(text)
+            or has_toc_page(text) or _NAVIGATION_ENTRY.match(text)
             or is_contents_title(text) or _PLACEHOLDER.search(text)
             or _BARE_NUMBERED_TITLE.fullmatch(text)
             or re.fullmatch(r"(?:[-*+]\s+)?\[[^]]+\]\(#[^)]+\)", text)):
@@ -585,7 +590,7 @@ def _section_parts(section: dict, corpus: str) -> list[dict]:
     """把长小节按正文顺序拆开，优先在段落或换行处分段。"""
     bounds = section.get("_slice")
     if not bounds:
-        return [section]
+        return []
     start, end = bounds
     parts = []
     while end - start > SECTION_SLICE_LIMIT:
@@ -608,8 +613,8 @@ def _plan_batches(chapter: dict, corpus: str) -> list[list[dict]]:
     used = 0
     for section in chapter.get("sections") or []:
         for part in _section_parts(section, corpus):
-            bounds = part.get("_slice")
-            length = bounds[1] - bounds[0] if bounds else 800
+            start, end = part["_slice"]
+            length = end - start
             if current and (
                 len(current) >= SECTION_BATCH or used + length > BATCH_INPUT_LIMIT
                 or current[-1]["title"] == section["title"]
@@ -628,12 +633,9 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
     """概括一章中的若干节，输出仅含 ### 节标题与 #### 知识点。"""
     blocks = []
     for section in sections:
-        sl = section.get("_slice")
-        if not sl:
-            blocks.append(f"## 节：{section['title']}（本节未定位到正文）")
-        else:
-            blocks.append(f"## 节：{section['title']}\n\n{corpus[sl[0]:sl[1]]}")
-    batch_input = "\n\n".join(blocks) or "（未检索到正文片段）"
+        start, end = section["_slice"]
+        blocks.append(f"## 节：{section['title']}\n\n{corpus[start:end]}")
+    batch_input = "\n\n".join(blocks)
     toc_json = json.dumps(
         {"title": chapter["title"],
          "sections": [{"title": s["title"], "points": s.get("points") or []} for s in sections]},
@@ -664,7 +666,7 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     """完整简化流程：清洗 → 提目录 → 按节定位 → 按章概括 → 组装。
 
     返回 (简化文档 Markdown, LLM 用量统计)。目录提取失败或 LLM 服务不可用时抛异常，
-    由调用方决定失败或回退策略。on_progress(已完成章数, 总章数) 用于汇报概括进度。
+    无法定位正文的小节保留提示。on_progress 汇报已概括章数及待概括的章数。
     api_key 为本次操作者的有效凭据，显式传入并发子任务；为空时沿用服务端默认。
     """
     original_paragraphs = markdown_paragraphs(ocr_markdown)
@@ -692,13 +694,17 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
             bounds = section.get("_slice")
             if not bounds or not has_effective_content(corpus[slice(*bounds)]):
                 logger.warning(
-                    "Simplification rejected chapter=%d section=%d attempts=0 type=MissingSource",
+                    "Simplification skipped chapter=%d section=%d attempts=0 type=MissingSource",
                     ci + 1, si + 1,
                 )
-                raise SimplifyContentError("section source has no effective content")
+                section["_slice"] = None
         for bi, batch in enumerate(_plan_batches(chapter, corpus)):
             tasks.append((ci, bi, chapter, batch))
             chapter_totals[ci] += 1
+
+    if not tasks:
+        raise SimplifyContentError("no section has effective source content")
+    chapters_to_summarize = sum(total > 0 for total in chapter_totals)
 
     batch_results: dict[tuple[int, int], dict[str, str]] = {}
     chapter_done = [0] * len(chapters)
@@ -720,7 +726,7 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
             if chapter_done[ci] == chapter_totals[ci]:
                 done_chapters += 1
                 if on_progress is not None:
-                    on_progress(done_chapters, len(chapters))
+                    on_progress(done_chapters, chapters_to_summarize)
 
     segments: dict[tuple[int, str], list[tuple[str, tuple[int, int]]]] = {}
     for ci, bi, chapter, batch in tasks:
@@ -765,6 +771,9 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
         paragraphs.append(f"## {chapter['title']}")
         for section in chapter["sections"]:
             paragraphs.append(f"### {section['title']}")
+            if not section["_slice"]:
+                paragraphs.append("（本节未检索到原文片段）")
+                continue
             for body, bounds in segments[ci, _norm_title(_clean_heading(section["title"]))]:
                 for paragraph in markdown_paragraphs(body):
                     paragraphs.append(paragraph)
