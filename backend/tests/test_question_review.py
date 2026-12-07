@@ -480,6 +480,7 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
         QuestionType.judge: "判断得到红色的概率是否大于一半。",
         QuestionType.blank: "得到红色的概率为____。",
         QuestionType.compute: "计算得到红色的概率。",
+        QuestionType.proof: "证明得到红色的概率大于得到白色的概率。",
         QuestionType.essay: "说明得到红色与得到白色的概率为何不同。",
     }[qtype]
     bag = "袋中有两个红球和一个白球，等可能地取出一球。"

@@ -1,0 +1,534 @@
+"""Resolve chapter boundaries from pinned published document chunks."""
+import json
+import re
+import unicodedata
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, field
+from hashlib import sha256
+from typing import TypedDict
+
+from sqlalchemy import select
+
+from app.db import SessionLocal
+from app.models.bank import Document, RetrievalSource
+from app.services.generation_cancellation import check_cancellation
+from app.services.knowledge_simplify import has_effective_content, is_contents_title
+from app.services.rag import retrieval
+from app.services.rag.material_retrieval import MaterialScope
+
+_NUMBER = r"[0-9零〇一二两三四五六七八九十百千]+"
+_CHAPTER = re.compile(
+    rf"^(?:第\s*(?P<zh>{_NUMBER})\s*章"
+    r"|(?:chapter|chap\.)\s+(?P<en>[0-9]+)\b)"
+    r"\s*[:：.．、\-—]?\s*(?P<title>.*)$",
+    re.IGNORECASE,
+)
+_CHAPTER_NUMBER = re.compile(rf"^(?P<number>{_NUMBER})(?:\s*章)?$")
+_SELECTOR_SEPARATOR = re.compile(r"[\s:、.]+")
+_APPENDIX = re.compile(r"^(?:附\s*[录錄]|appendix\b)(?P<suffix>.*)$", re.IGNORECASE)
+_APPENDIX_LABEL = re.compile(
+    r"^(?:[\s:、.\-—]|[A-Z一二三四五六七八九\d]+(?:[\s:、.\-—]|$)|[A-Z](?=[\u3400-\u9fff]))",
+)
+_TERMINATOR = re.compile(
+    r"^(?:参考文献|索引|后记|[上中下]册|第\s*[0-9一二三四五六七八九十]+\s*[篇卷].*|"
+    r"(?:part|volume)\s+[0-9IVX]+(?:\s+.*)?|bibliography|references|index|epilogue)$",
+    re.IGNORECASE,
+)
+_FRONT_MATTER = re.compile(
+    r"^(?:[前序]言|序|导读|绪论|preface|foreword|introduction)$", re.IGNORECASE,
+)
+_HEADING = re.compile(r"^#{1,6}\s+")
+_CONTEXT = re.compile(r"^\[([^\]\n]+)\][ \t]+")
+_PAGE_CONTEXT = re.compile(r"^第\s*\d+\s*页$")
+_TOC_BULLET = re.compile(r"^(?:[-*+]|\d{1,3}[.)])\s+")
+_TOC_LINK = re.compile(r"^\[(?P<label>[^\]]+)\]\(#[^)]+\)$")
+_TOC_PAGE = re.compile(r"(?:[.·…⋯。]{2,}|\s{2,})\s*\d+\s*$")
+_NAVIGATION = re.compile(r"[.·…⋯。]{2,}|^\s*[-*+]\s+|\]\(#|\s{2,}\d+\s*$")
+_PATH_SEPARATOR = re.compile(r"\s+(?:/|>|·)\s+")
+_DIGITS = "零一二三四五六七八九"
+
+
+@dataclass(frozen=True)
+class Chapter:
+    """A chapter located in a pinned document, in reading order."""
+
+    id: str
+    title: str
+    order: int
+    original_available: bool
+    simplified_available: bool
+
+
+@dataclass(frozen=True)
+class ChapterCatalog:
+    """Verified chapters and the state of whole-document coverage."""
+
+    chapters: tuple[Chapter, ...]
+    issues: tuple[str, ...]
+
+    @property
+    def complete(self) -> bool:
+        """Whether all chapter boundaries and document coverage were verified."""
+        return bool(self.chapters) and not self.issues
+
+    @property
+    def whole_book_supported(self) -> bool:
+        """Whether a request for the whole document can use the catalog."""
+        return self.complete
+
+    @property
+    def reason(self) -> str | None:
+        """Explain why the catalog needs a narrower scope."""
+        return "；".join(self.issues) if self.issues else None
+
+
+class ChapterRetrievalKwargs(TypedDict):
+    """Arguments shared by chapter-scoped retrieval entry points."""
+
+    document_id: str
+    source: RetrievalSource
+    version: str | None
+    chunk_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChapterMaterial:
+    """Ordered evidence and candidate IDs for one chapter."""
+
+    chapter: Chapter
+    document_id: str
+    original_version: str | None
+    simplified_version: str | None
+    original_blocks: list[dict]
+    simplified_blocks: list[dict]
+    issues: tuple[str, ...]
+
+    def retrieval_kwargs(self, source: RetrievalSource) -> ChapterRetrievalKwargs:
+        """Bind retrieval to the pinned source and chunks wholly inside this chapter."""
+        blocks = self.original_blocks if source == "original" else self.simplified_blocks
+        return {
+            "document_id": self.document_id,
+            "source": source,
+            "version": self.original_version if source == "original" else self.simplified_version,
+            "chunk_ids": tuple(block["chunk_id"] for block in blocks if block["chapter_indexable"]),
+        }
+
+
+@dataclass
+class _Span:
+    number: int
+    title: str
+    original: list[dict] = field(default_factory=list)
+    simplified: list[dict] = field(default_factory=list)
+
+    def has_body(self) -> bool:
+        return any(block["chapter_body"] for block in self.original)
+
+
+def _normalize(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).strip()
+
+
+def _number(value: str) -> int:
+    if value.isdecimal():
+        return int(value)
+    value = value.replace("〇", "零").replace("两", "二")
+    if all(char in _DIGITS for char in value):
+        return int("".join(str(_DIGITS.index(char)) for char in value))
+    total = digit = 0
+    for char in value:
+        if char in "十百千":
+            total += (digit or 1) * 10 ** ("十百千".index(char) + 1)
+            digit = 0
+        elif char in _DIGITS:
+            digit = _DIGITS.index(char)
+        else:
+            return 0
+    return total + digit
+
+
+def _chapter_heading(line: str) -> tuple[int, str] | None:
+    title = " ".join(_HEADING.sub("", _normalize(line)).strip("*# ").split())
+    match = _CHAPTER.fullmatch(title)
+    if not match or _NAVIGATION.search(line) or len(title) > 100:
+        return None
+    if re.search(r"[。；!?！？]", match["title"]) or match["title"].startswith(("的", "中，")):
+        return None
+    number = _number(match["zh"] or match["en"])
+    return (number, title) if number > 0 else None
+
+
+def matches_chapter_selector(chapter_title: str, selector: str) -> bool:
+    """Match a normalized full title, chapter number, or the title after its number."""
+    chapter_title = _normalize(chapter_title)
+    selector = _normalize(selector)
+    key = _SELECTOR_SEPARATOR.sub("", selector).casefold()
+    if not key:
+        return False
+    if key == _SELECTOR_SEPARATOR.sub("", chapter_title).casefold():
+        return True
+    chapter = _CHAPTER.fullmatch(chapter_title)
+    if chapter is None:
+        return False
+    number = _number(chapter["zh"] or chapter["en"])
+    if numbered := _CHAPTER.fullmatch(selector):
+        if _number(numbered["zh"] or numbered["en"]) != number:
+            return False
+        key = _SELECTOR_SEPARATOR.sub("", numbered["title"]).casefold()
+        if not key:
+            return True
+    elif bare := _CHAPTER_NUMBER.fullmatch(selector):
+        return _number(bare["number"]) == number
+    return key == _SELECTOR_SEPARATOR.sub("", chapter["title"]).casefold()
+
+
+def _same_chapter_title(first: str, second: str) -> bool:
+    return matches_chapter_selector(first, second) and matches_chapter_selector(second, first)
+
+
+def _toc_chapter(line: str) -> tuple[int, str] | None:
+    label = _TOC_BULLET.sub("", _normalize(line)).strip("* ")
+    label = _TOC_PAGE.sub("", label).strip("* ")
+    if link := _TOC_LINK.fullmatch(label):
+        label = link["label"]
+    return _chapter_heading(label)
+
+
+def capture_chapter_contents(blocks: Iterable[tuple[str, str]]) -> list[str] | None:
+    """Read explicit TOC titles from source text and parser heading paths before chunking."""
+    contents: list[str] = []
+    active = False
+    structured = False
+    pending: str | None = None
+    for text, section in blocks:
+        contents_section = any(is_contents_title(part) for part in _PATH_SEPARATOR.split(section))
+        if structured and not contents_section:
+            break
+        if contents_section:
+            structured = active = True
+        for line in text.splitlines():
+            line = _normalize(line)
+            if is_contents_title(_HEADING.sub("", line).strip("*# ")):
+                active = True
+                continue
+            if not active:
+                continue
+            if entry := _toc_chapter(line):
+                if pending is not None:
+                    contents.append(pending)
+                    pending = None
+                if structured or _NAVIGATION.search(line) or _TOC_BULLET.match(line):
+                    contents.append(entry[1])
+                else:
+                    pending = entry[1]
+            elif not structured and has_effective_content(line) and not (
+                _NAVIGATION.search(line) or _TOC_BULLET.match(line)
+            ):
+                if contents and pending and _same_chapter_title(contents[0], pending):
+                    return contents
+                return None
+    return contents if structured and contents else None
+
+
+def _published_contents(scope: MaterialScope) -> list[tuple[int, str]]:
+    statement = select(Document.chapter_contents_json).where(
+        Document.id == scope.document_id,
+        Document.bank_id == scope.bank_id,
+        Document.original_version == scope.original_version,
+    )
+    with SessionLocal() as db:
+        payload = db.scalar(statement)
+    if payload is None:
+        return []
+    try:
+        titles = json.loads(payload)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(titles, list):
+        return []
+    contents: list[tuple[int, str]] = []
+    for title in titles:
+        if not isinstance(title, str) or (entry := _chapter_heading(title)) is None:
+            return []
+        contents.append(entry)
+    return contents
+
+
+def _is_appendix_heading(line: str, *, structured: bool = False) -> bool:
+    normalized = _normalize(line)
+    marked = _HEADING.match(normalized)
+    heading = _HEADING.sub("", normalized).strip("*# ")
+    appendix = _APPENDIX.fullmatch(heading)
+    if appendix is None or len(heading) > 100 or _NAVIGATION.search(line):
+        return False
+    suffix = appendix["suffix"]
+    if re.search(r"[。；!?！？]", suffix):
+        return False
+    return structured or marked is not None or not suffix or bool(_APPENDIX_LABEL.match(suffix))
+
+
+def _line_context(line: str, section: str) -> tuple[str, list[str]]:
+    prefix = _CONTEXT.match(line)
+    if prefix is None:
+        return line, []
+    if _PAGE_CONTEXT.fullmatch(prefix[1]):
+        return line[prefix.end():], []
+    path = prefix[1]
+    if (
+        " > " in path or path == section or section.startswith(path + " > ")
+        or is_contents_title(path) or _chapter_heading(path)
+        or _is_appendix_heading(path, structured=True)
+    ):
+        return line[prefix.end():], _PATH_SEPARATOR.split(path)
+    return line, []
+
+
+def _append_piece(
+    span: _Span, row: dict, lines: list[str], body: bool, *, indexable: bool,
+) -> None:
+    if not lines:
+        return
+    text = "\n".join(lines).strip()
+    span.original.append({
+        **row,
+        "text": text,
+        "section": (row["section"] or span.title) if indexable else span.title,
+        "chapter_indexable": indexable and text == row["text"],
+        "chapter_body": body,
+        "source_boundary": False,
+    })
+
+
+def _close_boundary(span: _Span | None) -> None:
+    if span is not None and span.original:
+        span.original[-1]["source_boundary"] = True
+
+
+def _overlap(previous: str, current: str) -> int:
+    # Overlapping historical chunks can repeat a heading or the text before it.
+    # Require enough exact text to distinguish a repeated line from a copied suffix.
+    minimum = 12
+    if len(current) < minimum:
+        return 0
+    prefix = current[:minimum]
+    start = previous.find(prefix, max(0, len(previous) - min(len(current), 1024)))
+    while start >= 0:
+        if current.startswith(previous[start:]):
+            return len(previous) - start
+        start = previous.find(prefix, start + 1)
+    return 0
+
+
+def _scan_original(
+    rows: list[dict], cancel_check: Callable[[], None] | None,
+    *, published_contents: Collection[tuple[int, str]] = (),
+) -> tuple[list[_Span], list[str]]:
+    spans: list[_Span] = []
+    issues: list[str] = []
+    active: _Span | None = None
+    previous_index = -1
+    previous_text = ""
+    toc: list[tuple[int, str]] = []
+    in_contents = False
+    outside_body = False
+    in_front_matter = False
+
+    for row in rows:
+        check_cancellation(cancel_check)
+        if row["chunk_index"] != previous_index + 1:
+            active = None
+            previous_text = ""
+            issues.append("原文切片顺序存在缺口")
+        previous_index = row["chunk_index"]
+        raw = row["text"]
+        overlap = _overlap(previous_text, raw)
+        previous_text = raw
+        lines = raw[overlap:].splitlines()
+        pending: list[str] = []
+        body = False
+        divided = False
+        for line in lines:
+            source_line, path = _line_context(line.strip(), row["section"])
+            heading = _HEADING.sub("", _normalize(source_line)).strip("*# ")
+            context = next((item for part in path if (item := _chapter_heading(part))), None)
+            chapter = _chapter_heading(source_line)
+            if context and not chapter and (active is None or context[0] != active.number):
+                chapter = context
+
+            contents_title = is_contents_title(heading)
+            contents_path = bool(path and is_contents_title(path[-1]))
+            if contents_title or contents_path:
+                if not in_contents and spans:
+                    issues.append("目录出现在正文章节之后，无法确认整书章节覆盖")
+                if active is not None:
+                    _append_piece(active, row, pending, body, indexable=False)
+                    active = None
+                pending, body, divided = [], False, True
+                in_contents = True
+                in_front_matter = False
+                if contents_title:
+                    continue
+            navigation = _NAVIGATION.search(source_line) or _TOC_BULLET.match(source_line)
+            if in_contents and navigation:
+                if entry := _toc_chapter(source_line):
+                    toc.append(entry)
+                    continue
+                if active is None:
+                    continue
+            if (
+                _is_appendix_heading(source_line)
+                or any(_is_appendix_heading(part, structured=True) for part in path)
+                or (_TERMINATOR.fullmatch(heading) and not context)
+            ):
+                if active is not None:
+                    _append_piece(active, row, pending, body, indexable=False)
+                    _close_boundary(active)
+                active = None
+                pending, body, divided = [], False, True
+                in_front_matter = True
+                in_contents = False
+                continue
+            if chapter is not None:
+                number, title = chapter
+                if active is not None:
+                    if pending:
+                        _append_piece(active, row, pending, body, indexable=False)
+                        divided = True
+                    _close_boundary(active)
+                    if not active.has_body() and in_contents:
+                        toc.append((active.number, active.title))
+                in_front_matter = False
+                pending, body = [], False
+                active = _Span(number, title)
+                spans.append(active)
+            elif active is None:
+                in_front_matter |= bool(_FRONT_MATTER.fullmatch(heading))
+                if not in_contents and not in_front_matter and has_effective_content(source_line):
+                    outside_body = True
+                divided = True
+                continue
+            if active is not None:
+                if chapter is None or context == chapter:
+                    body |= has_effective_content(source_line)
+                    if body:
+                        in_contents = False
+                pending.append(line)
+        if active is not None:
+            _append_piece(
+                active, row, pending, body,
+                indexable=not divided and not overlap and pending == lines,
+            )
+
+    _close_boundary(active)
+    valid = [span for span in spans if span.has_body()]
+    empty = {span.number for span in spans if not span.has_body()}
+    counts = Counter(span.number for span in valid)
+    if any(count > 1 for count in counts.values()):
+        issues.append("原文出现重复章号，无法唯一定位")
+    valid = [span for span in valid if counts[span.number] == 1]
+    numbers = [span.number for span in valid]
+    stored = dict(published_contents)
+    catalog = list(published_contents) if stored else toc
+    if not valid:
+        issues.append("原文没有可核验的章标题和正文")
+    elif not catalog:
+        issues.append("固定的原文版本缺少可核对的章目录，无法确认整书章节覆盖")
+    elif numbers != list(range(1, len(numbers) + 1)) or [n for n, _ in catalog] != numbers:
+        issues.append("固定的原文目录与可核验正文章号不一致")
+    elif any(not _same_chapter_title(span.title, title)
+             for span, (_, title) in zip(valid, catalog, strict=True)):
+        issues.append("固定的原文目录与可核验正文标题不一致")
+    elif stored and any(n not in stored or not _same_chapter_title(stored[n], title)
+                        for n, title in toc):
+        issues.append("已发布目录与原文切片保留的目录不一致")
+    if empty - set(numbers):
+        issues.append("部分章节缺少可核验的正文")
+    if outside_body:
+        issues.append("存在无法归属章节的正文")
+    return valid, list(dict.fromkeys(issues))
+
+
+def _attach_simplified(
+    spans: list[_Span], rows: list[dict], source: MaterialScope,
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    if source.original_version == source.simplified_version:
+        shared = {row["chunk_id"]: row for row in rows}
+        for span in spans:
+            for block in span.original:
+                check_cancellation(cancel_check)
+                if row := shared.get(block["chunk_id"]):
+                    span.simplified.append({**block, "source": row["source"]})
+        return
+
+    paragraphs: dict[int, _Span | None] = {}
+    for span in spans:
+        for block in span.original:
+            if isinstance(paragraph := block["paragraph"], int):
+                paragraphs[paragraph] = (
+                    span if paragraph not in paragraphs and block["chapter_indexable"] else None
+                )
+    positions = sorted(paragraphs)
+    for row in rows:
+        check_cancellation(cancel_check)
+        start, end = row["original_paragraph_start"], row["original_paragraph_end"]
+        if not (
+            row["original_source_version"] == source.original_version
+            and isinstance(start, int) and isinstance(end, int) and 0 < start <= end
+        ):
+            continue
+        left, right = bisect_left(positions, start), bisect_right(positions, end)
+        # Every paragraph in the published range must exist and belong to one chapter.
+        if right - left != end - start + 1:
+            continue
+        span = paragraphs[positions[left]]
+        if span is None or any(paragraphs[p] is not span for p in positions[left:right]):
+            continue
+        headings = _PATH_SEPARATOR.split(row["section"]) + row["text"].splitlines()
+        if any(
+            _is_appendix_heading(heading)
+            or ((chapter := _chapter_heading(heading)) is not None and chapter[0] != span.number)
+            for heading in headings
+        ):
+            continue
+        span.simplified.append({**row, "chapter_indexable": True})
+
+
+def load_snapshot(
+    scope: MaterialScope, cancel_check: Callable[[], None] | None = None,
+) -> tuple[ChapterCatalog, dict[str, ChapterMaterial]]:
+    """Read the catalog and all chapter material from the same pinned sources."""
+    check_cancellation(cancel_check)
+    if not (scope.bank_id and scope.document_id and scope.original_version):
+        return ChapterCatalog((), ("缺少已固定的原文版本",)), {}
+    original = retrieval.ordered_blocks(
+        scope.bank_id, scope.document_id, source="original", version=scope.original_version,
+    )
+    if not original:
+        return ChapterCatalog((), ("固定的原文版本没有可读取的正文",)), {}
+    spans, issues = _scan_original(
+        original, cancel_check, published_contents=_published_contents(scope),
+    )
+    if spans and scope.simplified_version:
+        simplified = retrieval.ordered_blocks(
+            scope.bank_id, scope.document_id, source="simplified", version=scope.simplified_version,
+        )
+        _attach_simplified(spans, simplified, scope, cancel_check)
+
+    materials: dict[str, ChapterMaterial] = {}
+    for order, span in enumerate(spans, 1):
+        check_cancellation(cancel_check)
+        identity = f"{scope.document_id}\n{scope.original_version}\n{span.number}"
+        chapter_id = "ch_" + sha256(identity.encode()).hexdigest()[:24]
+        chapter = Chapter(
+            chapter_id, span.title, order, bool(span.original), bool(span.simplified),
+        )
+        material_issues = () if span.simplified else ("本章没有与固定原文版本对齐的简化稿",)
+        materials[chapter_id] = ChapterMaterial(
+            chapter, scope.document_id, scope.original_version, scope.simplified_version,
+            span.original, span.simplified, material_issues,
+        )
+    chapters = tuple(material.chapter for material in materials.values())
+    return ChapterCatalog(chapters, tuple(issues)), materials

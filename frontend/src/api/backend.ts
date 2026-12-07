@@ -5,6 +5,7 @@ import type {
   DocumentStatus,
   ExamWindow,
   FavoriteGroup,
+  GenerationSourceMode,
   KbDocument,
   KnowledgeBase,
   OptionItem,
@@ -20,6 +21,7 @@ import type {
   StudySpace,
   TeacherProfile,
 } from '../types'
+import type { ChapterDelivery, TargetChapter } from '../types/chapter'
 
 import { apiUrl } from './urls'
 import { downloadDocument as downloadPreviewDocument, fetchDocumentText as fetchPreviewText, openPdfDocument as openPdfPreview } from './documentPreview'
@@ -425,6 +427,8 @@ export interface ApiQuestion {
   docName?: string
   classification?: QuestionClassification | null
   provenance?: QuestionProvenance | null
+  target_chapter?: TargetChapter | null
+  source_mode?: GenerationSourceMode | null
   bank_id?: string
   document_id?: string
   batch_id?: string
@@ -451,18 +455,30 @@ export function mapQuestion(q: ApiQuestion): Question {
     docName: q.doc_name ?? q.docName ?? '',
     classification: q.classification ?? undefined,
     provenance: q.provenance ?? undefined,
+    targetChapter: q.target_chapter ?? undefined,
+    sourceMode: q.source_mode ?? undefined,
   }
+}
+
+export interface LatestGenerationBatch {
+  batch_id: string | null
+  questions: ApiQuestion[]
+  chapter_delivery?: ChapterDelivery | null
 }
 
 export async function latestBatch(
   bankId?: string,
   documentId?: string,
   signal?: AbortSignal,
-): Promise<{ batch_id: string | null; questions: ApiQuestion[] }> {
+): Promise<LatestGenerationBatch> {
   const params = new URLSearchParams()
   if (bankId) params.set('bank_id', bankId)
   if (documentId) params.set('document_id', documentId)
   return request(`/api/generate/batches/latest?${params.toString()}`, { signal })
+}
+
+export function getGenerationBatch(batchId: string, signal?: AbortSignal): Promise<LatestGenerationBatch> {
+  return request(`/api/generate/batches/${encodeURIComponent(batchId)}`, { signal })
 }
 
 export async function listQuestions(params: {

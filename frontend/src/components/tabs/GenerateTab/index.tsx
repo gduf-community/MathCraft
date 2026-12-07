@@ -7,6 +7,7 @@ import { CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { isGenerationMode } from '../../../types'
 import { useApp } from '../../../store/AppContext'
 import { Latex } from '../../../lib/latex'
+import { ChapterDeliveryReport } from '../../ui/ChapterDeliveryReport'
 import { OriginalShortageNotice } from '../../ui/OriginalShortageNotice'
 import RobotAvatar from './RobotAvatar'
 import ChatInput from './ChatInput'
@@ -176,6 +177,11 @@ export default function GenerateTab() {
                         ) : null}
                         {m.role === 'assistant' ? <Latex text={m.text} /> : m.text}
                       </div>
+                      {m.role === 'assistant' && m.chapter_delivery && (
+                        <div className="mt-2">
+                          <ChapterDeliveryReport delivery={m.chapter_delivery} />
+                        </div>
+                      )}
                       {m.role === 'assistant' && m.original_shortage && (
                         <OriginalShortageNotice
                           shortage={m.original_shortage}

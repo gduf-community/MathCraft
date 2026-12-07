@@ -55,6 +55,7 @@ class QuestionType(str, Enum):
     judge = "judge"        # 判断题
     blank = "blank"        # 填空题
     compute = "compute"    # 计算题
+    proof = "proof"        # 证明题
     essay = "essay"        # 简答题
 
 
@@ -108,6 +109,13 @@ class ExistingQuestion(BaseModel):
 
 
 SourceMode = Literal["original", "variant_data", "variant_context", "new"]
+
+
+class ChapterReference(BaseModel):
+    """The document chapter a question is intended to assess."""
+
+    id: str
+    title: str
 QuestionClassification = Literal["original", "variant", "innovative"]
 OriginalShortageChoice = Literal["original_only", "fill_with_variants"]
 
@@ -188,6 +196,8 @@ class Question(BaseModel):
     docName: str = ""
     classification: QuestionClassification | None = None
     provenance: QuestionProvenance | None = None
+    target_chapter: ChapterReference | None = None
+    source_mode: SourceMode | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -255,6 +265,8 @@ class GenerateParams(BaseModel):
     existing_stems: list[str] = []
     existing_questions: list[ExistingQuestion] = Field(default_factory=list, exclude=True)
     refill_reasons: tuple[str, ...] = Field(default=(), exclude=True)
+    detailed_analysis: bool = False
+    target_chapter: ChapterReference | None = None
 
     @property
     def requires_variant(self) -> bool:

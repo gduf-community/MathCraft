@@ -18,6 +18,7 @@ class GenerationBatch(Base):
     document_id: Mapped[str] = mapped_column(String(40), nullable=False)
     mode: Mapped[str] = mapped_column(String(16), nullable=False)       # parametric / chat
     params_json: Mapped[Optional[str]] = mapped_column(Text)            # 题型、难度、范围等
+    chapter_delivery_json: Mapped[str | None] = mapped_column(Text)
     hyde_text: Mapped[Optional[str]] = mapped_column(Text)              # 本次使用的假设段落
     question_count: Mapped[int] = mapped_column(default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="done", nullable=False)  # running / done / failed
@@ -45,5 +46,6 @@ class Question(Base, TimestampMixin):
     source_mode: Mapped[Optional[str]] = mapped_column(String(32))
     classification: Mapped[Optional[str]] = mapped_column(String(16))
     provenance_json: Mapped[Optional[str]] = mapped_column(Text)
+    target_chapter_json: Mapped[str | None] = mapped_column(Text)
     retrieval_chunk_ids: Mapped[Optional[str]] = mapped_column(Text)            # 命中 chunk id，逗号分隔
     created_by: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), nullable=False, index=True)

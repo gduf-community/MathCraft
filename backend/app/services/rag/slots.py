@@ -94,9 +94,13 @@ DIFFICULTY_TOKENS = (
     ("较难", "高"), ("很难", "高"), ("困难", "高"), ("偏难", "高"), ("难题", "高"),
     ("难", "高"), ("高", "高"), ("中", "中"), ("低", "低"),
 )
-TYPE_ALIASES = {"选择": "single", "单选": "single", "多选": "multiple", "判断": "judge", "填空": "blank", "计算": "compute", "简答": "essay", "解答": "essay"}
+TYPE_ALIASES = {
+    "选择": "single", "单选": "single", "多选": "multiple", "判断": "judge",
+    "填空": "blank", "计算": "compute", "证明": "proof", "证明题": "proof", "求证": "proof",
+    "简答": "essay", "解答": "essay",
+}
 TYPE_LABELS = {"single": "选择题", "multiple": "多选题", "judge": "判断题",
-               "blank": "填空题", "compute": "计算题", "essay": "简答题"}
+               "blank": "填空题", "compute": "计算题", "proof": "证明题", "essay": "简答题"}
 
 
 def extract_slots(message: str, history: list[dict], api_key: str | None = None,
@@ -346,7 +350,7 @@ def missing_keys(state: dict) -> list[str]:
 
 
 FOLLOWUP_LINES = {
-    "types": "生成哪些题型（选择题、多选题、判断题、填空题、计算题、简答题）",
+    "types": "生成哪些题型（选择题、多选题、判断题、填空题、计算题、证明题、简答题）",
     "difficulty": "题目的难度（低、中、高）",
     "scope": "考查哪些知识点，或书中哪些章节",
 }

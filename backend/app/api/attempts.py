@@ -6,6 +6,7 @@ from app.db import get_db
 from app.deps import require_student
 from app.errors import AppError
 from app.models import PaperAttempt, User
+from app.schemas.auth import ErrorResponse
 from app.schemas.paper import (
     AttemptCreateBody,
     AttemptPayloadRead,
@@ -62,6 +63,7 @@ def start_attempt(
     "/attempts/{attempt_id}/submit",
     response_model=AttemptSubmitRead,
     response_model_exclude_unset=True,
+    responses={503: {"model": ErrorResponse, "description": "证明题暂时无法评分，可重新交卷"}},
 )
 def submit_attempt(
     attempt_id: str,

@@ -6,9 +6,9 @@ from dataclasses import dataclass, field, replace
 from sqlalchemy.orm import Session
 
 from app.models.ops_run import RunErrorCode
-from app.schemas.api import GenerationReviewGroup
+from app.schemas.api import ChapterDelivery, GenerationReviewGroup
 from app.schemas.question import GenerateParams, OriginalShortage, Question
-from app.services import generation, question_review
+from app.services import chapter_generation, generation, question_review
 from app.services.generation import GenerationEvents
 from app.services.generation_lifecycle import error_code
 from app.services.question_dedup import QuestionDeduper
@@ -83,6 +83,54 @@ class PreparedQuestionTurn:
     failure_code: RunErrorCode | None = None
     shortage: OriginalShortage | None = None
     approved_originals: list[Question] = field(default_factory=list)
+    chapter_delivery: ChapterDelivery | None = None
+
+
+def _prepare_chapter_turn(
+    ctx: ChatContext, request: dict, check: Callable[[], None], review_progress: Progress,
+) -> PreparedQuestionTurn:
+    slots = dict(ctx.slot_state)
+    result = PreparedQuestionTurn("", slots, False)
+    try:
+        plan = ctx.chapter_plan
+        if plan is None:
+            requirements = chapter_generation.requirements_from_request(slots, request)
+            slots["chapter_requirements"] = requirements.model_dump(mode="json", exclude_none=True)
+            if request.get("difficulty"):
+                slots["chapter_difficulty"] = request["difficulty"]
+            requirements = chapter_generation.apply_source_selection(
+                requirements, request, ctx.source_mode,
+            )
+            slots["chapter_requirements"] = requirements.model_dump(mode="json", exclude_none=True)
+            ctx.progress_cb(4, "正在定位章节并规划出题")
+            plan = chapter_generation.build_plan(ctx, requirements, request, check)
+            if ctx.freeze_chapter_plan is not None:
+                ctx.freeze_chapter_plan(plan)
+        result.params = chapter_generation.batch_params(plan)
+        if ctx.on_generate is not None:
+            ctx.on_generate(result.params)
+        result.questions, result.chapter_delivery, result.failure_code = (
+            chapter_generation.execute_plan(ctx, plan, check, review_progress)
+        )
+    except chapter_generation.ChapterClarification as exc:
+        result.reply = str(exc)
+        return result
+    except LLMError as exc:
+        result.reply = friendly_error(exc)
+        result.failure_code = error_code(exc)
+        return result
+    delivered = len(result.questions)
+    complete = sum(chapter.complete for chapter in result.chapter_delivery.chapters)
+    chapters = len(result.chapter_delivery.chapters)
+    result.reply = f"共交付 {delivered} 道题，{complete}/{chapters} 章完成。"
+    if not delivered and result.failure_code == RunErrorCode.MODEL_ERROR:
+        result.reply += "模型暂不可用，请重试此请求。"
+    result.done = result.failure_code is None
+    if result.done:
+        slots.pop("chapter_requirements", None)
+        slots.pop("chapter_difficulty", None)
+        slots["types"] = []
+    return result
 
 
 def prepare_question_turn(
@@ -93,6 +141,8 @@ def prepare_question_turn(
     """Resolve the generation, clarification, shortage or failure before committing a turn."""
     generation_params: GenerateParams | None = None
     initial_events = GenerationEvents()
+    if ctx.chapter_plan is not None:
+        return _prepare_chapter_turn(ctx, {}, cancel_check, review_progress)
 
     def begin(params: GenerateParams) -> None:
         nonlocal generation_params
@@ -111,6 +161,9 @@ def prepare_question_turn(
             friendly_error(exc), ctx.slot_state, False, generation_params,
             failure_code=error_code(exc),
         )
+
+    if "chapter_request" in result:
+        return _prepare_chapter_turn(ctx, result["chapter_request"], cancel_check, review_progress)
 
     raw_failure = result.get("generation_error")
     failure_code = RunErrorCode(raw_failure) if raw_failure is not None else None

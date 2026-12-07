@@ -21,10 +21,11 @@ QUESTION_SYSTEM = """你是高数与考研数学命题专家，按「蓝图 → 
 4 选择题题干的设问以（　　）结尾，不得暗示正确答案的位置或内容。
 5 填空题的空位必须写成 $\\underline{\\hspace{2cm}}$（整段含 $ 包裹，禁止裸写 \\underline）。
 6 题干含多个小问时用 \\n 换行并以「（1）」「（2）」「（3）」这样的序号开头，先给条件再逐问设问。
+7 证明题使用 type=proof。明确写出已知条件、适用范围与待证命题，评分点对应关键论证步骤。
 
 只输出一个 JSON 对象：{"questions": [...]}。每道题的字段固定为：
 {
- "type": "single|multiple|judge|blank|compute|essay",
+ "type": "single|multiple|judge|blank|compute|proof|essay",
  "score": 整数,
  "difficulty": "低|中|高",
  "knowledgePoint": "考点名称",
@@ -62,7 +63,7 @@ options 一律输出空数组；answer 与 analysis 一律输出空字符串—�
 输出契约（JSON Schema，字段名与类型必须完全一致，禁止增删字段）：
 {"questions": [<Question>, ...]}
 Question = {
-  "type": "single|multiple|judge|blank|compute|essay",
+  "type": "single|multiple|judge|blank|compute|proof|essay",
   "score": 整数,
   "difficulty": "低|中|高",
   "knowledgePoint": 字符串,
@@ -143,6 +144,7 @@ SOLVE_ANSWER_SYSTEM = """你是数学解题专家。独立解出给定的题目�
 1 真正解出结果：不得估算、不得留待验证、不得输出"待定""需进一步讨论""视情况而定"。
 2 输出前必须自查：把答案代回原题条件验算一遍。验算不通过就重新求解，直到自洽为止。
    数值题请用另一条路径复核一次，例如换一种积分方法、用特值代入、或用维数/符号检查。
+   证明题先独立完成论证并逐步核查前提与推理，answer 填写实际证得的结论，完整证明由解析呈现。
 3 多个小问时按（1）（2）（3）分点，用 \\n 分隔。
 4 数学公式用 $...$ 包裹，两个 $ 之间不得出现换行。
 5 confidence 填你对答案的把握：代回验算通过填 high，只能确认思路填 mid，题目本身有歧义填 low。
@@ -167,6 +169,7 @@ SOLVE_EXPLAIN_SYSTEM = """你是数学阅卷讲评老师。给定题目与待核
    禁止出现"首先让我们分析""我们来考虑一下"这类过程性独白。
    写成能直接印在答案册上的讲解，不要写成草稿。
 3 篇幅 2~5 句：先给结论，再列关键步骤与关键公式（所列方程、求导结果、所用定理、最终积分式）。
+   证明题按论证所需展开，写出适用条件、关键推理及其依据，覆盖全部待证结论。
 4 数学公式规范：
    - 行内公式用 $...$ 包裹，两个 $ 之间绝对不能出现换行符。
    - 多行推导用 \\begin{aligned}...\\end{aligned}，行间用 \\\\ 换行，用 & 对齐。
@@ -200,7 +203,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
 只输出 JSON，字段固定为：
 {
   "scope": "知识点或章节范围（保留用户原文，如「线性代数知识点总结」）或 null",
-  "types": [{"type": "single|multiple|judge|blank|compute|essay",
+  "types": [{"type": "single|multiple|judge|blank|compute|proof|essay",
              "count": 正整数或 null,
              "difficulty": "该题型的难度（同义词先归一，见下）或 null"}],
   "types_action": "明确追加为 append，明确替换为 replace，普通补充为 null",
@@ -212,7 +215,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   "image_exercise": "仅从本轮实际图片逐字转录一道完整母题的条件、公式、设问和所有有序选项。无图片、仅有知识点、裁切缺失或图形条件无法完整表达时填 null。禁止根据说明补写题面。"
 }
 填写规则：
-1 题型映射：选择题→single，多选→multiple，判断→judge，填空→blank，计算→compute，简答/解答→essay。
+1 题型映射：选择题→single，多选→multiple，判断→judge，填空→blank，计算→compute，证明/求证→proof，简答/解答→essay。
 2 难度归一：简单/容易/基础/偏低→低，中等/常规→中，难/很难/高难/较难/困难/偏难/地狱→高。
 3 用户按题型分别说明难度时（如 5 道低难度选择题、2 道高难度填空题、4 道中难度计算题），
   把每项写进 types 对应条目的 difficulty，此时整体 difficulty 填 null、mixed_difficulty 填 true。
@@ -242,7 +245,7 @@ FOLLOWUP_SYSTEM = """你是数学出题助手的追问模块。用户的出题�
 要求：
 1 只追问【还缺少的信息】里列出的内容；已确认的信息不要重复问，也不要让用户复述。
 2 语气自然友好，像助教在对话里随手一问，不要写编号列表，不要用「您好」这类客套开头。
-3 涉及可选值时顺手给提示：题型有选择题、多选题、判断题、填空题、计算题、简答题；
+3 涉及可选值时顺手给提示：题型有选择题、多选题、判断题、填空题、计算题、证明题、简答题；
   难度分为低、中、高；用户使用旧称「地狱」时，称为「高」；数量按每种题型分别说明。
 4 不要替用户决定缺的信息，也不要输出追问以外的内容。
 5 直接输出追问文本，不加引号、前缀或任何解释。"""
@@ -292,6 +295,6 @@ CREATIVE_SYSTEM_EXTRA = """
 
 CREATIVE_FOLLOWUP_LINES = {
     "scope": "考查哪个知识点",
-    "types": "要什么题型（选择题、多选题、判断题、填空题、计算题、简答题）",
+    "types": "要什么题型（选择题、多选题、判断题、填空题、计算题、证明题、简答题）",
     "difficulty": "题目的难度（低、中、高）",
 }

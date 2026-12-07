@@ -10,7 +10,7 @@ from app.models.base import new_id
 from app.schemas.paper import PaperModuleBody
 from app.schemas.question import normalize_difficulty
 
-TYPE_ORDER = ("single", "multiple", "judge", "blank", "compute", "essay")
+TYPE_ORDER = ("single", "multiple", "judge", "blank", "compute", "proof", "essay")
 
 
 def compute_modules(questions: Sequence[Question | PaperQuestion]) -> list[dict]:

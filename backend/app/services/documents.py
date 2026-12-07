@@ -4,6 +4,7 @@
 进度同时写 Redis（ingest:task:{document_id}）与 documents 行，前端轮询文档详情接口。
 """
 import hashlib
+import json
 import logging
 import math
 import re
@@ -29,7 +30,7 @@ from app.services import cache, knowledge_simplify, mineru
 from app.services.notifications import notify_bank_ingest_done
 from app.services.parsing.base import get_parser
 from app.services.parsing.markdown import HEADING
-from app.services.rag import embeddings, fts, vectorstore
+from app.services.rag import chapter_material, embeddings, fts, vectorstore
 from app.services.rag.chunking import (
     ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO, Chunk, chunk_blocks,
 )
@@ -447,6 +448,7 @@ def _ordered_markdown_chunks(
 def _publish_source(
     db: Session, doc: Document, chunks: list[Chunk], source: RetrievalSource,
     *, shared: bool = False, artifact: str | None = None,
+    chapter_contents: list[str] | None = None,
 ) -> str:
     if not chunks:
         raise ValueError("index source has no chunks")
@@ -514,6 +516,9 @@ def _publish_source(
         } for row in rows])
         if shared or source == "original":
             doc.original_version = version
+            doc.chapter_contents_json = (
+                json.dumps(chapter_contents, ensure_ascii=False) if chapter_contents else None
+            )
             doc.original_error = None
         if shared or source == "simplified":
             doc.simplified_version = version
@@ -624,7 +629,12 @@ def _publish_scanned_sources(
     try:
         if not any(knowledge_simplify.has_effective_content(chunk.text) for chunk in original):
             raise knowledge_simplify.SimplifyContentError("OCR contains no effective content")
-        original_version = _publish_source(db, doc, original, "original")
+        contents = chapter_material.capture_chapter_contents(
+            (paragraph, "") for paragraph in knowledge_simplify.markdown_paragraphs(markdown)
+        )
+        original_version = _publish_source(
+            db, doc, original, "original", chapter_contents=contents,
+        )
     except _IngestionStopped:
         raise
     except Exception as exc:
@@ -739,15 +749,18 @@ def _source_failure_message(exc: Exception, fallback: str) -> str:
     return fallback
 
 
-def _native_chunks(file_path: Path) -> list[Chunk]:
+def _native_chunks(file_path: Path) -> tuple[list[Chunk], list[str] | None]:
     blocks = get_parser(file_path).parse(file_path)
+    contents = chapter_material.capture_chapter_contents(
+        (block.text, block.meta.get("section", "")) for block in blocks
+    )
     chunks = chunk_blocks(blocks)
     suffix = file_path.suffix.lower()
     if suffix in (".docx", ".txt", ".md", ".markdown"):
         for paragraph, chunk in enumerate(chunks, start=1):
             chunk.meta.setdefault("paragraph", paragraph)
     if suffix != ".pdf":
-        return chunks
+        return chunks, contents
     # 仅当切片文字唯一对应某一页时提供页码。跨页切片的正文仍可检索。
     by_page = {int(block.meta["page"]): " ".join(block.text.split()) for block in blocks}
     for chunk in chunks:
@@ -756,7 +769,7 @@ def _native_chunks(file_path: Path) -> list[Chunk]:
         matches = [page for page, text in by_page.items() if normalized and normalized in text]
         if len(matches) == 1:
             chunk.meta["page"] = matches[0]
-    return chunks
+    return chunks, contents
 
 
 @with_snapshot
@@ -880,7 +893,8 @@ def _ingest_original(
     else:
         _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",
                    ocr_status="not_needed")
-        _publish_source(db, doc, _native_chunks(file_path), "original", shared=True)
+        chunks, contents = _native_chunks(file_path)
+        _publish_source(db, doc, chunks, "original", shared=True, chapter_contents=contents)
 
 
 def recover_interrupted_ingestions() -> None:

@@ -61,6 +61,8 @@ from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA, QUESTION_SYSTEM, QUE
 ProgressCB = Callable[[int, str], None]
 FailureCB = Callable[[QuestionType, Difficulty, str], None]
 RetrieveFn = Callable[[str], list[dict]]
+ChapterRetrieveFn = Callable[[GenerateParams, str], list[dict]]
+ChapterOriginalBlocksFn = Callable[[GenerateParams], tuple[list[dict], bool]]
 NO_USABLE_CANDIDATES = "生成未返回可用候选题"
 # 单次模型调用只出 1 道题：十道题一次生成在慢通道上会拖到十分钟以上，
 # 拆成单题并发后单次响应可控，也不会因输出被截断而少给题
@@ -85,6 +87,7 @@ TYPE_LABELS: dict[QuestionType, str] = {
     QuestionType.judge: "判断题",
     QuestionType.blank: "填空题",
     QuestionType.compute: "计算题",
+    QuestionType.proof: "证明题",
     QuestionType.essay: "简答题",
 }
 
@@ -101,6 +104,7 @@ DEFAULT_SCORES: dict[QuestionType, int] = {
     QuestionType.judge: 3,
     QuestionType.blank: 4,
     QuestionType.compute: 12,
+    QuestionType.proof: 12,
     QuestionType.essay: 10,
 }
 
@@ -754,6 +758,7 @@ def _gen_for_type(
     *,
     attachment_context: str = "",
     parents: list[SourceExercise] | None = None,
+    chapter_retrieve_fn: ChapterRetrieveFn | None = None,
 ) -> tuple[list[Question], str | llm.LLMError | None]:
     """生成单个题型的题目。report(frac, stage) 上报该 agent 的内部完成度（0~1）与阶段文案。
 
@@ -779,23 +784,35 @@ def _gen_for_type(
         )
     )
     hits = []
-    if retrieve_fn is not None or params.simplified_version or not params.source_version:
+    if params.target_chapter is not None:
+        if chapter_retrieve_fn is not None:
+            hits = run_checked(cancel_check, chapter_retrieve_fn, params, " ".join(query_parts))
+    elif retrieve_fn is not None or params.simplified_version or not params.source_version:
         hits = run_checked(cancel_check, retrieve, " ".join(query_parts))
-    knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
+    sources = parents or []
+    chapter_bounded = params.target_chapter is not None
+    templates = [item for item in sources if item.kind == tc.type and item.item.reason is None]
+    if params.source_mode == "new":
+        if chapter_bounded:
+            sources = templates
+        else:
+            templates = templates or sources
+    knowledge_only = (
+        params.source_mode == "new"
+        and (not templates if chapter_bounded else params.allow_knowledge_only)
+    )
     if knowledge_only:
         hits = [
             hit for hit in hits
-            if hit.get("source") != "original" and hit.get("chunk_type") not in ("question", "answer")
+            if (hit.get("source") != "original" or chapter_bounded and hit.get("chapter_body", True))
+            and hit.get("chunk_type") not in ("question", "answer")
             and not contains_exercise_material(hit["text"], section=hit.get("section") or "")
         ]
-    sources = parents or []
-    if not hits and not sources and not attachment_context and not (knowledge_only and scope):
+    scope_fallback = knowledge_only and scope and not chapter_bounded
+    if not hits and not sources and not attachment_context and not scope_fallback:
         if capture_failures:
             return [], NO_USABLE_CANDIDATES
         raise ValueError(f"知识库中没有可参考的内容，请先上传文档（检索「{type_label}」无结果）")
-    templates = [item for item in sources if item.kind == tc.type and item.item.reason is None]
-    if params.source_mode == "new":
-        templates = templates or sources
     if params.variants_only and not templates:
         return [], "范围内没有可改编的原题"
     planning_hits = hits or [{"text": item.prompt_text()} for item in templates[:tc.count]]
@@ -929,28 +946,46 @@ def _source_blocks(
 def _read_exercises(
     params: GenerateParams, scope: str, retrieve_fn: RetrieveFn | None,
     cancel_check: Callable[[], None] | None,
+    *,
+    chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
 ) -> tuple[bool, list[SourceExercise]]:
     version = original_source_version(params)
     if version is None and params.source_version is not None:
         return False, []
-    if retrieve_fn is None:
+    complete_document = False
+    if params.target_chapter is not None:
+        if chapter_original_blocks_fn is None:
+            return False, []
+        blocks, complete_document = run_checked(cancel_check, chapter_original_blocks_fn, params)
+    elif retrieve_fn is None:
         blocks = run_checked(
             cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
             source="original", **({"source_version": version} if version else {}),
         )
+        complete_document = True
     else:
         blocks = run_checked(cancel_check, retrieve_fn, scope)
-    blocks = _source_blocks(blocks, params.doc_id, version)
-    return bool(blocks), extract_source_exercises(
-        blocks, scope, lambda: check_cancellation(cancel_check), complete_document=retrieve_fn is None,
+    original_blocks = _source_blocks(blocks, params.doc_id, version)
+    if params.target_chapter is not None and len(original_blocks) != len(blocks):
+        complete_document = False
+    exercise_scope = scope
+    if params.target_chapter is not None and scope == params.target_chapter.title:
+        exercise_scope = ""
+    return bool(original_blocks), extract_source_exercises(
+        original_blocks, exercise_scope, lambda: check_cancellation(cancel_check),
+        complete_document=complete_document,
     )
 
 
 def _original_questions(
     params: GenerateParams, doc_name: str, scope: str, existing_stems: list[str],
     retrieve_fn: RetrieveFn | None, cancel_check: Callable[[], None] | None,
+    *,
+    chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
 ) -> OriginalCandidates:
-    has_source, exercises = _read_exercises(params, scope, retrieve_fn, cancel_check)
+    has_source, exercises = _read_exercises(
+        params, scope, retrieve_fn, cancel_check, chapter_original_blocks_fn=chapter_original_blocks_fn,
+    )
     excluded_stems = {normalize_stem(stem) for stem in existing_stems}
     excluded_questions = {refill_candidate_key(q) for q in params.existing_questions}
     quotas: Counter[tuple[QuestionType, Difficulty]] = Counter()
@@ -1018,6 +1053,8 @@ def generate_questions(
     on_failure: FailureCB | None = None,
     *,
     attachment_context: str = "",
+    chapter_retrieve_fn: ChapterRetrieveFn | None = None,
+    chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
 ) -> list[Question]:
     """按题型并行出题：每个题型一个独立 agent（线程），全部完成后汇总呈现。
 
@@ -1025,6 +1062,7 @@ def generate_questions(
     - 去重集合每个 agent 独立副本：不同题型的题干天然不同，无需共享可变状态
     - 原题按题型和难度分配材料中的完整原文
     - attachment_context 作为独立参考资料传给命题规划和执行
+    - target_chapter 使用章节回调取材。原文回调同时返回是否覆盖完整文档
     - allow_partial 配合 on_failure 时，按请求顺序报告各组可恢复的生成失败
     - 所有组的生成调用均因模型错误失败时，抛出首组的安全模型提示
     - cancel_check 在工作边界检查取消，异常在已发起线程全部结束后向调用方传播
@@ -1041,6 +1079,7 @@ def generate_questions(
     if params.source_mode == "original":
         originals = _original_questions(
             params, doc_name, scope or params.scope, avoid_base, retrieve_fn, cancel_check,
+            chapter_original_blocks_fn=chapter_original_blocks_fn,
         )
         if progress_cb:
             progress_cb(100, f"已提取 {len(originals)} 道可核对的原题")
@@ -1048,15 +1087,21 @@ def generate_questions(
 
     scope = scope or params.scope
     knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
+    chapter_new = params.target_chapter is not None and params.source_mode == "new"
     if params.source_mode == "new" and not directive:
         directive = CREATIVE_SYSTEM_EXTRA
-    if knowledge_only or params.variants_only:
+    if knowledge_only or params.variants_only or params.target_chapter is not None:
         attachment_context = ""
     parents = None
-    if not knowledge_only and (params.source_mode == "new" or params.requires_variant):
-        has_source, exercises = _read_exercises(params, scope, retrieve_fn, cancel_check)
+    if chapter_new or (not knowledge_only and (params.source_mode == "new" or params.requires_variant)):
+        has_source, exercises = _read_exercises(
+            params, scope, retrieve_fn, cancel_check,
+            chapter_original_blocks_fn=chapter_original_blocks_fn,
+        )
         parents = [item for item in exercises if item.item.reason is None]
-        if params.variants_only:
+        if chapter_new:
+            parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
+        elif params.variants_only:
             parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
         else:
             parents = [*attachment_exercises(attachment_context), *parents]
@@ -1110,6 +1155,7 @@ def generate_questions(
                 capture_failures=allow_partial and on_failure is not None,
                 **({"parents": parents} if parents is not None else {}),
                 attachment_context=attachment_context,
+                chapter_retrieve_fn=chapter_retrieve_fn,
                 **cancellation_kwargs(cancel_check),
             )
             candidates, failure = result

@@ -8,9 +8,27 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from app.schemas.question import (
-    Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
+    ChapterReference, Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
     QuestionClassification, QuestionProvenance, QuestionType, SourceMode,
 )
+
+
+class ChapterDeliveryItem(BaseModel):
+    """Final delivery against the plan for one chapter."""
+
+    chapter: ChapterReference
+    requested: int
+    delivered: int
+    original: int
+    missing_types: list[QuestionType]
+    reasons: list[str]
+    complete: bool
+
+
+class ChapterDelivery(BaseModel):
+    """Delivery report ordered by the selected document's chapters."""
+
+    chapters: list[ChapterDeliveryItem]
 
 
 class GenerationReviewGroup(BaseModel):
@@ -29,7 +47,9 @@ class QuestionUpdateBody(BaseModel):
     """手动编辑题目。提交完整题面、选项、答案和解析时必须附带更新时间。"""
 
     expected_updated_at: AwareDatetime | None = None
-    type: str | None = Field(default=None, pattern="^(single|multiple|judge|blank|compute|essay)$")
+    type: str | None = Field(
+        default=None, pattern="^(single|multiple|judge|blank|compute|proof|essay)$",
+    )
     score: int | None = Field(default=None, ge=1, le=100)
     difficulty: Difficulty | None = None
     stem: str | None = Field(default=None, min_length=1)
@@ -130,6 +150,7 @@ class ChatHistoryMessageResponse(BaseModel):
     revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
     attachments: list[ChatAttachmentResponse] = Field(default_factory=list)
     original_shortage: OriginalShortage | None = Field(default=None, exclude_if=lambda v: v is None)
+    chapter_delivery: ChapterDelivery | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ChatRetryableRequest(BaseModel):
@@ -304,6 +325,8 @@ class ChatSavedQuestion(BaseModel):
     batch_id: str
     created_at: datetime
     updated_at: AwareDatetime | None = None
+    target_chapter: ChapterReference | None = Field(default=None, exclude_if=lambda v: v is None)
+    source_mode: SourceMode | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class LatestGenerationBatch(BaseModel):
@@ -311,6 +334,7 @@ class LatestGenerationBatch(BaseModel):
 
     batch_id: str | None
     questions: list[ChatSavedQuestion]
+    chapter_delivery: ChapterDelivery | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ChatQuestionRevision(BaseModel):
@@ -335,6 +359,7 @@ class ChatMessageResponse(BaseModel):
     batch_id: str | None
     slot_state: dict[str, object]
     original_shortage: OriginalShortage | None = None
+    chapter_delivery: ChapterDelivery | None = Field(default=None, exclude_if=lambda v: v is None)
     assistant_message_id: str | None = None
     mode_suggestion_id: UUID | None = None
     pending_source_clarification: ChatSourceClarification | None = None

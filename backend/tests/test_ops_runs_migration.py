@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.models import Bank, GenerationBatch, OpsRun, User
+from app.models import Bank, OpsRun, User
 
 PREVIOUS = "m8f9a0b12345"
 OPS_REVISION = "n9a0b1c23456"
@@ -52,9 +52,11 @@ def historical_database(tmp_path, monkeypatch):
             "('doc_old', 'bank_old', 'synthetic.md', 'MD', 1, 'synthetic/unused', 'u_owner',"
             " 0, 'uploaded', 0, 0, :now, :now)"
         ), {"now": NOW})
-        db.add(GenerationBatch(id="batch_old", user_id="u_owner", bank_id="bank_old",
-                               document_id="doc_old", mode="parametric", question_count=0,
-                               status="done"))
+        db.execute(text(
+            "INSERT INTO generation_batches "
+            "(id, user_id, bank_id, document_id, mode, question_count, status, created_at) VALUES "
+            "('batch_old', 'u_owner', 'bank_old', 'doc_old', 'parametric', 0, 'done', :now)"
+        ), {"now": NOW})
     yield config, engine, sessions
     engine.dispose()
 

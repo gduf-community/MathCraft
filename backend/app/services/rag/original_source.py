@@ -109,8 +109,13 @@ class SourceExercise:
 
 
 _TASK = re.compile(
-    r"(?:^|[，,。；;：:\n])\s*(?:试?[求证]|请(?:求|计算|证明|判断|选择)|计算|证明|判断|"
+    r"(?:^|[，,。；;：:\n])\s*(?:试?求(?!证)|请(?:求|计算|判断|选择)|计算|判断|"
     r"选择|试说明|写出|推导|解(?:方程|不等式))\s*\S|多少|为何|是否|[?？]|_{2,}"
+)
+_PROOF_TASK = re.compile(
+    r"(?:^|[，,。；;：:\n]|并)\s*(?:[（(]\d{1,3}[）)]\s*|\d{1,3}[）)]\s*)?"
+    r"(?:求证|试(?:证明|证(?!明))|请证明|证明(?!\s*(?:题|过程|方法|思路|如下|见)))"
+    r"\s*[:：]?\s*[^\s:：]"
 )
 
 
@@ -124,7 +129,7 @@ _JUDGE_STEM = re.compile(
 _DIRECTORY_HEADING = re.compile(r"^目\s*录\s*[：:]?$")
 _PRACTICE_HEADING = re.compile(
     r"^(?:(?:[一二三四五六七八九十]+|\d+)[、.．]\s*)?"
-    r"(?:(?:单项|多项|不定项)?选择|单选|多选|填空|判断|计算|证明|简答|解答|应用)题"
+    r"(?P<kind>(?:单项|多项|不定项)?选择|单选|多选|填空|判断|计算|证明|简答|解答|应用)题"
     r"\s*(?:[：:]|[（(][^（）()]*[）)])?$"
 )
 
@@ -136,6 +141,7 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
     fragment: int | None = None
     directory_level: int | None = None
     in_solution = False
+    section = ""
 
     def finish() -> None:
         text = "\n".join(lines).strip()
@@ -153,12 +159,12 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             if len(re.findall(r"[^\W_]", judgment["statement"])) < 2:
                 return
             kind = QuestionType.judge
-        elif options or _CHOICE_STEM.search(stem):
+        elif options or (_CHOICE_STEM.search(stem) and not _PROOF_TASK.search(stem)):
             if _missing_choice_options(stem, options):
                 return
-            kind = _kind("", stem, options)
-        elif _TASK.search(stem):
-            kind = _kind("", stem, options)
+            kind = _kind(section, stem, options)
+        elif _TASK.search(stem) or _PROOF_TASK.search(stem):
+            kind = _kind(section, stem, options)
             if kind is None and re.search(r"求|计算|解方程", stem):
                 kind = QuestionType.compute
         else:
@@ -173,18 +179,21 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             lines.clear()
             fragment = None
             in_solution = False
+            section = ""
             continue
         if text.startswith(('{"attachment_id"', '【截图母题】')):
             finish()
             fragment = None
             directory_level = None
             in_solution = False
+            section = ""
             continue
         if match := _ATTACHMENT_FRAGMENT.fullmatch(text):
             number = int(match[1])
             if fragment is not None and number != fragment + 1:
                 finish()
                 in_solution = False
+                section = ""
             fragment = number
             continue
         heading = _MARKDOWN_HEADING.match(text)
@@ -201,14 +210,24 @@ def attachment_exercises(context: str) -> list[SourceExercise]:
             if heading_level is None or heading_level > directory_level:
                 continue
             directory_level = None
+        if practice_heading := _PRACTICE_HEADING.fullmatch(text):
+            finish()
+            section = text if practice_heading["kind"] == "证明" else ""
+            in_solution = False
+            continue
         marker = _EXAMPLE.match(text) or _QUESTION.match(text)
         if marker:
             finish()
             in_solution = False
             text = text[marker.end():]
-        elif heading or _CHAPTER.match(text) or _ANSWER.match(text):
+        elif heading or _CHAPTER.match(text):
             finish()
-            in_solution = bool(_ANSWER.match(text))
+            section = ""
+            in_solution = False
+            continue
+        elif _ANSWER.match(text):
+            finish()
+            in_solution = True
             continue
         if text and not in_solution:
             if lines and (_CHOICE_START.match(text) or _JUDGE_STEM.match(text)):
@@ -303,9 +322,11 @@ def _kind(section: str, stem: str, options: list[OptionItem]) -> QuestionType | 
         return QuestionType.judge
     if "填空" in section or re.search(r"_{2,}|\\(?:underline|blank)\b", stem):
         return QuestionType.blank
+    if _PROOF_TASK.search(stem) or re.search(r"(?:^|[\s/、.．])证明题(?=$|[\s/：:（(])", section):
+        return QuestionType.proof
     if "简答" in section or re.search(r"^(?:试说明|说明|简述|解释|论述|回答)", stem):
         return QuestionType.essay
-    if "计算" in section or "证明" in section or re.search(r"^(?:试?[求证]|计算|证明|解(?:方程|不等式))", stem):
+    if "计算" in section or re.search(r"^(?:试?求(?!证)|计算|解(?:方程|不等式))", stem):
         return QuestionType.compute
     if "解答" in section or "论述" in section:
         return QuestionType.essay
@@ -452,7 +473,7 @@ def _exercise(
             source_version=start.get("source_version"),
         )
     stem, options = _split_options(text)
-    kind = _kind(section + " " + heading, stem, options)
+    kind = _kind(section, stem, options)
     reason = None
     if not closed:
         reason = "原题边界无法核对"
@@ -537,7 +558,8 @@ def extract_source_exercises(
         subquestion = _SUBQUESTION.match(body)
         solution = _ANSWER.match(body)
         exercise_section = _EXERCISE_SECTION.fullmatch(body)
-        heading = exercise_section or SECTION_NO.match(body) or _CHAPTER.match(body)
+        practice_heading = _PRACTICE_HEADING.fullmatch(body)
+        heading = exercise_section or practice_heading or SECTION_NO.match(body) or _CHAPTER.match(body)
         if _SOLUTIONS_SECTION.match(body) or (
             marker and solution and solution["label"] in {"答案", "解析", "解答"}
         ) or block.get("chunk_type") == "answer":
@@ -563,7 +585,16 @@ def extract_source_exercises(
             in_solution = True
         elif heading or marker:
             finish(True)
-            level = len(marker[0].rstrip()) if marker else 7 if SECTION_NO.match(body) else 2
+            if marker:
+                level = len(marker[0].rstrip())
+            elif practice_heading:
+                level = 1 + max(
+                    (depth for depth, title in headings.items()
+                     if not _PRACTICE_HEADING.fullmatch(title)),
+                    default=1,
+                )
+            else:
+                level = 7 if SECTION_NO.match(body) else 2
             headings = {depth: title for depth, title in headings.items() if depth < level}
             headings[level] = body
             in_answers = False

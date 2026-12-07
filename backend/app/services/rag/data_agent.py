@@ -29,7 +29,7 @@ from app.services.paper_state import lock_paper
 ENTITY_LABELS = {"favorites": "题目收藏", "questions": "我出的题", "papers": "我的试卷",
                  "spaces": "学习空间", "attempts": "学生做题记录"}
 TYPE_LABELS = {"single": "单选", "multiple": "多选", "judge": "判断",
-               "blank": "填空", "compute": "计算", "essay": "简答"}
+               "blank": "填空", "compute": "计算", "proof": "证明", "essay": "简答"}
 
 
 def _stem_summary(stem: str, limit: int = 40) -> str:

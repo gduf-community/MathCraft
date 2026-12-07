@@ -23,6 +23,7 @@ import type {
   StudySpace,
   TeacherProfile,
 } from '../types'
+import type { ChapterDelivery } from '../types/chapter'
 import { orderQuestionsByModules } from '../lib/order'
 import { validateDraftAttachments } from '../lib/chatAttachments'
 import type { DraftAttachment } from '../lib/chatAttachments'
@@ -61,9 +62,44 @@ function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
     text: message.text,
     attachments: message.attachments,
     original_shortage: message.original_shortage,
+    chapter_delivery: message.chapter_delivery,
     revision: message.role === 'assistant' && message.revision
       ? api.mapQuestionRevision(message.revision) : undefined,
   }))
+}
+
+function getHistoryPreview(detail: api.BackendChatDetail) {
+  const recent = [...detail.messages].reverse()
+  return {
+    batchId: recent.find(message => message.batch_id)?.batch_id ?? null,
+    chapterDelivery: recent.find(message => message.batch_id || message.chapter_delivery)?.chapter_delivery,
+  }
+}
+
+async function restoreHistoryBatch(
+  batchId: string,
+  chapterDelivery: ChapterDelivery | null | undefined,
+  isCurrent: () => boolean,
+  requestSignal?: () => AbortSignal,
+): Promise<api.LatestGenerationBatch | undefined> {
+  if (!isCurrent()) return
+  if (chapterDelivery) {
+    const batch = await api.getGenerationBatch(batchId, requestSignal?.())
+    if (isCurrent()) return { ...batch, chapter_delivery: batch.chapter_delivery ?? chapterDelivery }
+    return
+  }
+
+  const pageSize = 100
+  const questions: api.ApiQuestion[] = []
+  for (let page = 1; isCurrent(); page += 1) {
+    const { items, total } = await api.listQuestions(
+      { batch_id: batchId, page, page_size: pageSize },
+      requestSignal?.(),
+    )
+    if (!isCurrent()) return
+    questions.push(...items)
+    if (!items.length || page * pageSize >= total) return { batch_id: batchId, questions }
+  }
 }
 
 async function waitForChatTurn(
@@ -258,6 +294,7 @@ interface AppState {
   questionsClearing: boolean
   previewClearTarget: PreviewClearTarget | null
   questions: Question[]
+  previewChapterDelivery?: ChapterDelivery | null
   favorites: Question[]
   favGroups: FavoriteGroup[]
   addFavGroup: () => Promise<FavoriteGroup>
@@ -426,7 +463,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   } | null>(null)
 
   const {
-    questions, previewRef, previewClearTarget, previewVersionRef, publishPreview, replacePreview,
+    questions, previewChapterDelivery, previewRef, previewClearTarget, previewVersionRef, publishPreview, replacePreview,
     invalidatePreview, setQuestions, selectedIds, setSelectedIds, applyDeletedQuestions, refreshPreviewTarget,
   } = useQuestionPreview()
   const [favorites, setFavorites] = useState<Question[]>([])
@@ -995,9 +1032,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setKbs(bankRows)
         await Promise.all([loadFavorites(), loadRecords(), refreshSpaces(), loadSessions()])
         if (!sessionIsCurrent()) return
-        if (latest.batch_id && version === previewVersionRef.current
+        if ((latest.batch_id || latest.chapter_delivery) && version === previewVersionRef.current
           && (!pendingChatPause.current || pendingChatPause.current.revision)) {
-          replacePreview('', '', latest.batch_id, latest.questions.map(api.mapQuestion))
+          replacePreview('', '', latest.batch_id, latest.questions.map(api.mapQuestion), {
+            chapterDelivery: latest.chapter_delivery,
+          })
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : '加载数据失败，请检查后端服务')
@@ -1102,7 +1141,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         try {
           const latest = await api.latestBatch(bankId || undefined, id)
           if (!isCurrent()) return
-          replacePreview(bankId, id, latest.batch_id, latest.batch_id ? latest.questions.map(api.mapQuestion) : [])
+          replacePreview(bankId, id, latest.batch_id, latest.questions.map(api.mapQuestion), {
+            chapterDelivery: latest.chapter_delivery,
+          })
         } catch (error: unknown) {
           if (!isCurrent()) return
           publishPreview({ ...previewRef.current, loading: false })
@@ -1131,15 +1172,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const applyChatQuestions = useCallback((res: api.ChatMessageResult, previewVersion: number) => {
-    if (res.questions.length && previewVersion === previewVersionRef.current) {
+    if (previewVersion !== previewVersionRef.current) return
+    const current = previewRef.current
+    if (res.questions.length || (res.batch_id && res.chapter_delivery)) {
       const incoming = res.questions.map(api.mapQuestion)
       const bankId = selectedKbRef.current
       const documentId = selectedDocRef.current
-      const current = previewRef.current
-      replacePreview(bankId, documentId, res.batch_id, dedupeQuestions(current.questions, incoming))
-      showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
+      replacePreview(bankId, documentId, res.batch_id, dedupeQuestions(current.questions, incoming), {
+        chapterDelivery: res.chapter_delivery,
+      })
+      if (incoming.length) showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
+    } else if (res.chapter_delivery) {
+      publishPreview({ ...current, chapterDelivery: res.chapter_delivery })
     }
-  }, [previewRef, previewVersionRef, replacePreview, showToast])
+  }, [previewRef, previewVersionRef, publishPreview, replacePreview, showToast])
 
   const applyChatResult = useCallback((res: api.ChatMessageResult, previewVersion: number, appendReply = true) => {
     if (revisionRef.current) {
@@ -1171,6 +1217,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         role: 'assistant',
         text: res.reply,
         original_shortage: res.original_shortage,
+        chapter_delivery: res.chapter_delivery,
       }
       setMessages(previous => previous.some(message => message.id === reply.id) ? previous : [...previous, reply])
     }
@@ -1284,10 +1331,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const detail = await api.getChatSession(sessionId, requestSignal())
     if (!isVisible()) return
 
-    const latestBatchId = [...detail.messages].reverse().find(message => message.batch_id)?.batch_id
-    const latestQuestions = latestBatchId && latestBatchId !== result.batch_id
-      && latestBatchId !== previewRef.current.target.batchId && previewVersion === previewVersionRef.current
-      ? await api.listQuestions({ batch_id: latestBatchId, page_size: 100 }, requestSignal())
+    const { batchId, chapterDelivery } = getHistoryPreview(detail)
+    const previewIsCurrent = () => isVisible() && previewVersion === previewVersionRef.current
+    const batchDelivery = chapterDelivery ?? (batchId === result.batch_id ? result.chapter_delivery : undefined)
+    const restored = batchId && (batchDelivery
+      || (batchId !== result.batch_id && batchId !== previewRef.current.target.batchId))
+      ? await restoreHistoryBatch(batchId, batchDelivery, previewIsCurrent, requestSignal)
       : undefined
     if (!isVisible()) return
 
@@ -1302,12 +1351,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } else if (turn.retryMessageId) {
       setChatTurnFailure(sessionId, turn.retryMessageId, null)
     }
-    if (latestQuestions && previewVersion === previewVersionRef.current) {
-      replacePreview(turn.bankId, turn.docId, latestBatchId ?? null, latestQuestions.items.map(api.mapQuestion))
-    } else if (result.batch_id === latestBatchId) {
-      applyChatQuestions(result, previewVersion)
+    if (previewVersion !== previewVersionRef.current) return
+    if (restored) {
+      replacePreview(turn.bankId, turn.docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
+        chapterDelivery: restored.chapter_delivery,
+      })
+    } else if (batchId && result.batch_id === batchId) {
+      applyChatQuestions({ ...result, chapter_delivery: chapterDelivery ?? result.chapter_delivery }, previewVersion)
+    } else if (batchId || chapterDelivery) {
+      publishPreview({ ...previewRef.current, chapterDelivery })
     }
-  }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatQuestions, replacePreview, restoreChatHistory, restoreChatMode, restoreChatTurnFailures,
+  }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatQuestions, publishPreview, replacePreview, restoreChatHistory, restoreChatMode, restoreChatTurnFailures,
     setChatTurnFailure, setSessionConfirm])
 
   const recoverRevisionTurn = useCallback(async (turn: ActiveChatTurn) => {
@@ -1703,6 +1757,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!isActive()) return
       if (state.status === 'done' && !state.result) throw new Error('未能恢复本轮已保存的结果')
       const restoring = chatSessionRef.current === null && version === chatVersionRef.current
+      let result = state.result
       if (turn.revision) {
         const detail = await api.getChatSession(turn.sessionId, requestSignal())
         if (!isActive() || version !== chatVersionRef.current
@@ -1721,14 +1776,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
           api.getChatSession(turn.sessionId, signal),
           api.listDocuments(turn.bankId, signal),
         ])
-        let previous: { batch_id: string | null; questions: api.ApiQuestion[] } | null = null
-        if (!detail.revision && !state.batch_id) {
-          const previousBatch = [...detail.messages].reverse().find(message => message.batch_id)?.batch_id
-          if (previousBatch) {
-            const page = await api.listQuestions({ batch_id: previousBatch, page_size: 100 }, requestSignal())
-            previous = { batch_id: previousBatch, questions: page.items }
+        let previous: api.LatestGenerationBatch | undefined
+        const previewIsCurrent = () => isActive() && version === chatVersionRef.current
+          && previewVersion === previewVersionRef.current
+        if (!detail.revision && state.batch_id && result?.chapter_delivery) {
+          const restored = await restoreHistoryBatch(
+            state.batch_id, result.chapter_delivery, previewIsCurrent, requestSignal,
+          )
+          if (restored) {
+            result = { ...result, questions: restored.questions, chapter_delivery: restored.chapter_delivery }
+          }
+        } else if (!detail.revision && !state.batch_id) {
+          const { batchId, chapterDelivery } = getHistoryPreview(detail)
+          if (batchId) {
+            previous = await restoreHistoryBatch(batchId, chapterDelivery, previewIsCurrent, requestSignal)
           } else {
-            previous = await api.latestBatch(turn.bankId || undefined, turn.docId || undefined, requestSignal())
+            const latest = await api.latestBatch(turn.bankId || undefined, turn.docId || undefined, requestSignal())
+            previous = { ...latest, chapter_delivery: chapterDelivery ?? latest.chapter_delivery }
           }
         }
         if (!isActive()) return
@@ -1749,21 +1813,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           if (!detail.revision && previewVersion === previewVersionRef.current) {
             replacePreview(turn.bankId, turn.docId, previous?.batch_id ?? null,
-              previous?.batch_id ? previous.questions.map(api.mapQuestion) : [])
+              previous?.questions.map(api.mapQuestion) ?? [], { chapterDelivery: previous?.chapter_delivery })
           }
           restoreChatHistory(detail)
         }
       }
       const visible = chatSessionRef.current?.id === turn.sessionId && version === chatVersionRef.current
-      const saved = state.user_message ?? state.result?.user_message
-      const failure = state.error?.message ?? state.result?.error?.message
+      const saved = state.user_message ?? result?.user_message
+      const failure = state.error?.message ?? result?.error?.message
         ?? (saved && state.status !== 'done' ? '本轮处理已结束，可以重试。' : undefined)
-      acknowledgeChatMessage(turn, saved, visible, !failure && Boolean(state.result))
+      acknowledgeChatMessage(turn, saved, visible, !failure && Boolean(result))
       if (!turn.revision && saved && failure) setChatTurnFailure(turn.sessionId, saved.id, { requestId: turn.requestId, message: failure })
-      if (visible && state.result && !failure) {
+      if (visible && result && !failure) {
         if (saved && turn.retryOf) setChatTurnFailure(turn.sessionId, saved.id, null)
-        setSessionConfirm(turn.sessionId, state.result.confirm ?? null)
-        if (!turn.revision) applyChatResult(state.result, previewVersion, !restoring)
+        setSessionConfirm(turn.sessionId, result.confirm ?? null)
+        if (!turn.revision) applyChatResult(result, previewVersion, !restoring)
         showToast('本轮已完成，已恢复结果')
       } else if (visible) {
         setMessages(previous => previous.filter(message => message.id !== turn.optimisticMessageId))
@@ -1957,15 +2021,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         restoreChatHistory(detail)
         // 恢复该会话最近一次产出的题目到预览，继续出题时用于查重
-        const batchId = [...detail.messages].reverse().find((m) => m.batch_id)?.batch_id ?? null
+        const { batchId, chapterDelivery } = getHistoryPreview(detail)
+        if (chapterDelivery && previewVersion === previewVersionRef.current) {
+          publishPreview({ ...previewRef.current, chapterDelivery })
+        }
         if (batchId) {
+          const previewIsCurrent = () => isActive() && chatSessionRef.current?.id === sessionId
+            && previewVersion === previewVersionRef.current
           try {
-            const restored = await api.listQuestions({ batch_id: batchId, page_size: 100 })
-            if (!isActive() || chatSessionRef.current?.id !== sessionId
-              || previewVersion !== previewVersionRef.current) return
-            replacePreview(bankId, docId, batchId, restored.items.map(api.mapQuestion))
+            const restored = await restoreHistoryBatch(batchId, chapterDelivery, previewIsCurrent)
+            if (!restored || !previewIsCurrent()) return
+            replacePreview(bankId, docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
+              chapterDelivery: restored.chapter_delivery,
+            })
           } catch (error: unknown) {
-            if (isActive() && previewVersion === previewVersionRef.current) {
+            if (previewIsCurrent()) {
               showToast(error instanceof Error ? error.message : '恢复历史题目失败，请重新打开会话重试', 'error')
             }
           }
@@ -2735,6 +2805,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     questionsClearing,
     previewClearTarget,
     questions,
+    previewChapterDelivery,
     favorites,
     favGroups,
     addFavGroup,

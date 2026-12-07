@@ -295,6 +295,7 @@ def fake_models(monkeypatch):
     def review_with_fake_solver(
         db, user_id, questions, params, doc_name, api_key=None,
         hyde_text=None, progress=None, cancel_check=None, *, deduplicate=True,
+        chapter_original_blocks_fn=None,
     ):
         """接口用例跳过质量评审，新命题仍由既有假 solver 补齐答案。"""
         stats = question_review.ReviewStats()

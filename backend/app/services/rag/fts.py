@@ -1,4 +1,7 @@
 """FTS5 BM25 稀疏检索。tokens 由 jieba 预分词写入；查询侧同样分词后按 OR 组合。"""
+import json
+from collections.abc import Collection
+
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -72,8 +75,11 @@ def search(
     *,
     source: RetrievalSource = "simplified",
     version: str | None = None,
+    chunk_ids: Collection[str] | None = None,
 ) -> list[tuple[str, float]]:
     """仅检索已发布的指定来源切片，返回按相关性降序的 [(chunk_id, 正向得分)]。"""
+    if chunk_ids is not None and not chunk_ids:
+        return []
     match = _match_expr(query)
     if not match:
         return []
@@ -96,6 +102,9 @@ def search(
         if document_id:
             sql += " AND d.id = :d"
             params["d"] = document_id
+        if chunk_ids is not None:
+            sql += " AND c.id IN (SELECT value FROM json_each(:chunk_ids))"
+            params["chunk_ids"] = json.dumps(list(chunk_ids))
         sql += " ORDER BY s LIMIT :k"
         params["k"] = top_k
         rows = session.execute(text(sql), params).fetchall()

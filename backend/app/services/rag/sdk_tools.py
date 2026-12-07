@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import SessionLocal
+from app.schemas.chapter_generation import ChapterRequirements
 from app.schemas.question import QuestionType
 from app.services.generation import validate_resources
 from app.services.rag import llm, material_retrieval, sdk_runtime
@@ -52,6 +53,7 @@ class QuestionRequest(BaseModel):
     source_mode: Literal[
         "original", "variant_data", "variant_context", "new", "conflict"
     ] | None = None
+    chapter_requirements: ChapterRequirements | None = None
 
 
 @function_tool(failure_error_function=None)
@@ -162,12 +164,26 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         tools = [*material_tools(ctx), request_questions]
         final = [request_questions.name]
         instruction += SLOT_EXTRACT_SYSTEM + "\n用 request_questions 提交抽取结果，未给出的参数留空。"
+        instruction += (
+            "\n用户明确要求对每章分别生成或组织题库时，填写 chapter_requirements。"
+            "chapters 为明确点名的章名或章号，所有章用空列表。"
+            "记录每章最低题量、原题占比上限（0 到 100）、要求覆盖的题型、是否需要详细解析。"
+            "明确指定每章某题型数量时用 type_quotas，恰好填 exact=true，至少填 exact=false。"
+            "泛称选择题且未要求多选时使用 single。"
+            "明确要求只用某些取材方式时填 allowed_sources，混合取材及原题占比不属于冲突。"
+            "纯粹的单一取材意图也可提交到 allowed_sources。"
+            "如‘原题最多30%，其余改编或新题’，allowed_sources 可以包含四种方式。"
+            "每章要求应写在 chapter_requirements 中，勿改写成全局总题数。"
+            "若正在澄清按章出题请求，补充的每章要求也提交到 chapter_requirements。"
+            "用户明确改为普通出题时只填写普通字段。"
+        )
 
     context = {"history": ctx.history, "document": ctx.doc_name,
                "message": ctx.message}
     if mode != "data":
         context["current_quotas"] = ctx.slot_state.get("types", [])
         context["current_difficulty"] = ctx.slot_state.get("difficulty")
+        context["pending_chapter_requirements"] = ctx.slot_state.get("chapter_requirements")
     payload = json.dumps(context, ensure_ascii=False)
     items = [sdk_runtime.user_input(payload, ctx.images if mode != "data" else None)]
     result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,

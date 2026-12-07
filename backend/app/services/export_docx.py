@@ -31,7 +31,7 @@ TITLE_PT = 16   # 大标题三号
 _CN_NUMS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
 
 TYPE_CN = {"single": "选择题", "multiple": "多选题", "judge": "判断题",
-           "blank": "填空题", "compute": "计算题", "essay": "简答题"}
+           "blank": "填空题", "compute": "计算题", "proof": "证明题", "essay": "简答题"}
 
 _MATH_TOKEN = re.compile(r"\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$")
 _DISPLAY_BLOCK = re.compile(r"\$\$\s*([\s\S]+?)\s*\$\$")

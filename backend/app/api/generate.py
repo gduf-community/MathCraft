@@ -1,4 +1,6 @@
 """Read delivered question batches for the workbench."""
+import json
+
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
@@ -34,10 +36,30 @@ def latest_batch(
         document = generation.validate_resources(db, user.id, batch.bank_id, batch.document_id)
     except AppError:
         return {"batch_id": None, "questions": []}
-    rows = db.query(Question).filter(Question.batch_id == batch.id).order_by(Question.created_at).all()
+    return _batch_payload(db, batch, document.name)
+
+
+@router.get("/batches/{batch_id}", responses={200: {"model": LatestGenerationBatch}})
+def saved_batch(
+    batch_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict:
+    """Read one owned batch and its surviving questions in a single question query."""
+    batch = db.query(GenerationBatch).filter_by(id=batch_id, user_id=user.id, status="done").first()
+    if batch is None:
+        raise AppError("BATCH_NOT_FOUND", "找不到出题批次", 404)
+    document = generation.validate_resources(db, user.id, batch.bank_id, batch.document_id)
+    return _batch_payload(db, batch, document.name)
+
+
+def _batch_payload(db: Session, batch: GenerationBatch, document_name: str) -> dict:
+    rows = db.query(Question).filter(Question.batch_id == batch.id).order_by(
+        Question.created_at, Question.id,
+    ).all()
     return {
         "batch_id": batch.id,
+        **({"chapter_delivery": json.loads(batch.chapter_delivery_json)}
+           if batch.chapter_delivery_json else {}),
         "questions": [
-            generation.question_to_api(r, doc_name=document.name) for r in rows
+            generation.question_to_api(row, doc_name=document_name) for row in rows
         ],
     }

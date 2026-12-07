@@ -114,7 +114,19 @@ def main() -> int:
         "变式与全新命题使用完整母题，简化稿辅助检索。聊天可补充附件题面或清晰的母题截图。",
         "缺母题时，用户可以调整范围或在聊天中确认仅按知识点创新。",
         "原题不足时，消息回执返回 `original_shortage`，会话详情通过消息 ID 恢复确认卡。",
-        "出题回执返回已持久化的题目 ID，`GET /api/generate/batches/latest` 按当前资源权限恢复已交付批次，返回 `batch_id` 和 `questions`。无可恢复批次时返回 `null` 和空数组。\n\n",
+        "出题回执返回已持久化的题目 ID。"
+        "`GET /api/generate/batches/latest` 按当前资源权限恢复最近已提交批次，"
+        "返回 `batch_id` 和 `questions`。无可恢复批次时分别返回 `null` 和空数组。\n\n",
+        "按章出题通过聊天正文表达，可指定章名、章号或整份教材，"
+        "以及每章最低题量、各题型数量、原题占比上限、允许的取材方式与详细解析。"
+        "后端固定已发布教材版本，在可核验的章界内取材。全书请求要求章目录完整。"
+        "消息响应、请求状态的 `result`、会话详情的助手消息和最近批次可返回 `chapter_delivery`。"
+        "其 `chapters` 按教材顺序列出 `chapter`（`id` 和 `title`）、`requested`、"
+        "`delivered`、`original`、`missing_types`、`reasons` 和 `complete`。"
+        "正常完成的零交付也可恢复分章报告。可按批次 ID 读取完整的已保存题目。分章题目提供 `target_chapter` 和实际 `source_mode`，"
+        "`provenance.section` 记录材料出处。`proof` 为独立证明题类型。"
+        "证明题评分服务不可用时，交卷返回 `503 PROOF_GRADING_UNAVAILABLE`，可重新提交。"
+        "参见[智能体对话与任务设计](design/对话四模式与主线整合.md#按章节规划出题)。\n\n",
         "出题难度统一为低、中、高。旧值「地狱」按高档兼容，",
         "题目和收藏的高档筛选也包含历史地狱档题目。",
         "候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。",

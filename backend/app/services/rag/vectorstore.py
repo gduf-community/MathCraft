@@ -1,4 +1,5 @@
 """Chroma 持久化封装。一个题库一个 collection，chunk 元数据记录在 metadata。"""
+from collections.abc import Collection as IdCollection
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
@@ -161,15 +162,24 @@ def search(
     doc_id: str | None = None,
     *,
     source_version: str | None = None,
+    chunk_ids: IdCollection[str] | None = None,
 ) -> list[dict]:
-    """查询文档切片；不存在的集合返回空列表，存储故障上抛。"""
+    """在候选 ID 范围内查询文档切片；不存在的集合返回空列表。"""
+    if chunk_ids is not None and not chunk_ids:
+        return []
     col = get_collection(bank_id, create=False)
     if col is None:
         return []
-    where: Where | None = {"doc_id": doc_id} if doc_id else None
+    filters: list[Where] = []
+    if doc_id:
+        filters.append({"doc_id": doc_id})
     if source_version is not None:
-        version_filter: Where = {"source_version": source_version}
-        where = {"$and": [where, version_filter]} if where is not None else version_filter
+        filters.append({"source_version": source_version})
+    if chunk_ids is not None:
+        filters.append({"chunk_id": {"$in": list(chunk_ids)}})
+    where: Where | None = None
+    if filters:
+        where = filters[0] if len(filters) == 1 else {"$and": filters}
     with _operation("query"):
         res = col.query(query_embeddings=[query_embedding], n_results=top_k, where=where)
         metadata, documents, distances = res["metadatas"], res["documents"], res["distances"]

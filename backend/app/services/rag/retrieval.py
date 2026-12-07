@@ -5,7 +5,8 @@
 重排失败降级为融合顺序；稀疏为空只走向量；稠密为空只走稀疏；双空返回空。
 """
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from typing import TypedDict
 
 from sqlalchemy import bindparam, text as sql_text
 from sqlalchemy.orm import Session
@@ -27,6 +28,14 @@ from app.services.run_events import question_stage
 
 _CHUNK_LOOKUP_BATCH_SIZE = 500
 _MARKDOWN_HEADING = re.compile(r"^#{1,6}[ \t]+\S")
+
+
+class _CandidateScope(TypedDict, total=False):
+    chunk_ids: Collection[str]
+
+
+class _VectorFilters(_CandidateScope, total=False):
+    source_version: str
 
 
 def _rrf_fuse(dense_hits: list[dict], sparse_hits: list[tuple[str, float]]) -> list[dict]:
@@ -193,11 +202,19 @@ def dense_search(
     source: RetrievalSource = "simplified",
     version: str | None = None,
     source_version: str | None = None,
+    chunk_ids: Collection[str] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> list[dict]:
     """校验 SQL 发布状态并补召回，避免未发布或孤立向量占用 top_k。"""
     version = source_version if source_version is not None else version
-    vector_filter = {"source_version": version} if version not in (None, LEGACY_SOURCE_VERSION) else {}
+    if top_k <= 0 or chunk_ids is not None and not chunk_ids:
+        return []
+    vector_filter: _VectorFilters = {}
+    if version not in (None, LEGACY_SOURCE_VERSION):
+        vector_filter["source_version"] = version
+    scope = set(chunk_ids) if chunk_ids is not None else None
+    if scope is not None:
+        vector_filter["chunk_ids"] = scope
     candidate_k = top_k
     while True:
         check_cancellation(cancel_check)
@@ -206,8 +223,11 @@ def dense_search(
             **vector_filter,
         )
         check_cancellation(cancel_check)
+        candidate_ids = [
+            hit["chunk_id"] for hit in candidates if scope is None or hit["chunk_id"] in scope
+        ]
         visible = _fetch_chunks(
-            [hit["chunk_id"] for hit in candidates], bank_id, document_id,
+            candidate_ids, bank_id, document_id,
             source=source, version=version,
         )
         hits = [
@@ -233,6 +253,7 @@ def hybrid_retrieve(
     source: RetrievalSource = "simplified",
     version: str | None = None,
     source_version: str | None = None,
+    chunk_ids: Collection[str] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """仅召回指定来源的已发布切片；默认执行重排，skip_rerank 显式跳过重排服务调用。"""
@@ -242,6 +263,7 @@ def hybrid_retrieve(
     fused_k = fused_top_k or settings.fused_top_k
     rerank_k = rerank_top_k or settings.rerank_top_k
 
+    scope_kwargs: _CandidateScope = {"chunk_ids": chunk_ids} if chunk_ids is not None else {}
     with question_stage("retrieval") as observation:
         check_cancellation(cancel_check)
         # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
@@ -249,12 +271,14 @@ def hybrid_retrieve(
         dense_hits: list[dict] = []
         dense_failed = False
         try:
-            vec = embeddings.embed_one(dense_query)
-            check_cancellation(cancel_check)
-            dense_hits = dense_search(
-                bank_id, vec, top_k=dense_k, document_id=document_id,
-                source=source, version=version, **cancellation_kwargs(cancel_check),
-            )
+            if chunk_ids is None or chunk_ids:
+                vec = embeddings.embed_one(dense_query)
+                check_cancellation(cancel_check)
+                dense_hits = dense_search(
+                    bank_id, vec, top_k=dense_k, document_id=document_id,
+                    source=source, version=version, **scope_kwargs,
+                    **cancellation_kwargs(cancel_check),
+                )
         except embeddings.EmbeddingError:
             dense_failed = True
 
@@ -265,7 +289,7 @@ def hybrid_retrieve(
         try:
             sparse_hits = fts.search(
                 bank_id, query, top_k=sparse_k, document_id=document_id,
-                source=source, version=version,
+                source=source, version=version, **scope_kwargs,
             )
         except GenerationCanceled:
             raise
@@ -335,11 +359,14 @@ def retrieve_for_generation(
     bank_id: str, query: str, document_id: str | None, hyde_text: str | None, *,
     source: RetrievalSource = "simplified", version: str | None = None,
     source_version: str | None = None,
+    chunk_ids: Collection[str] | None = None,
 ) -> list[dict]:
-    """返回特定来源的重排结果。"""
+    """返回特定来源和候选切片范围内的重排结果。"""
+    scope_kwargs: _CandidateScope = {"chunk_ids": chunk_ids} if chunk_ids is not None else {}
     result = hybrid_retrieve(
         bank_id, query, document_id=document_id, hyde_text=hyde_text,
         source=source, version=version, source_version=source_version,
+        **scope_kwargs,
     )
     return result["reranked"]
 
@@ -348,11 +375,14 @@ def sparse_search(
     bank_id: str, query: str, top_k: int, document_id: str | None = None, *,
     source: RetrievalSource = "simplified", version: str | None = None,
     source_version: str | None = None,
+    chunk_ids: Collection[str] | None = None,
 ) -> list[dict]:
     """为 BM25 命中补充已发布切片的出处。"""
     version = source_version if source_version is not None else version
+    scope_kwargs: _CandidateScope = {"chunk_ids": chunk_ids} if chunk_ids is not None else {}
     sparse_hits = fts.search(
         bank_id, query, top_k, document_id, source=source, version=version,
+        **scope_kwargs,
     )
     visible = _fetch_chunks(
         [chunk_id for chunk_id, _ in sparse_hits], bank_id, document_id,

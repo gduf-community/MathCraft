@@ -63,6 +63,7 @@ class Document(Base, TimestampMixin):
     progress: Mapped[int] = mapped_column(default=0, nullable=False)
     chunk_count: Mapped[int] = mapped_column(default=0, nullable=False)
     original_version: Mapped[str | None] = mapped_column(String(40))
+    chapter_contents_json: Mapped[str | None] = mapped_column(Text)
     simplified_version: Mapped[str | None] = mapped_column(String(40))
     original_error: Mapped[str | None] = mapped_column(Text)
     simplified_error: Mapped[str | None] = mapped_column(Text)

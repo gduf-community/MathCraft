@@ -34,6 +34,7 @@ from app.schemas.api import (
     ChatSavedQuestion, ChatSessionCreateBody, ChatSessionDetailResponse, ChatSessionListResponse,
 )
 from app.schemas.auth import ErrorResponse
+from app.schemas.chapter_generation import ChapterPlan
 from app.schemas.question import GenerateParams, OptionItem, Question
 from app.services import auth, cache, chat_attachments, chat_question_revision
 from app.services import generation, question_turn, rag_settings
@@ -100,6 +101,7 @@ class _AttachmentTurnInput(BaseModel):
     include_history: bool = True
     mode_suggestion_id: UUID | None = None
     preserve_session_state: bool = False
+    chapter_plan: ChapterPlan | None = None
 
 
 def _normalize_stored_mode(mode: str | None) -> str:
@@ -448,6 +450,8 @@ def _history_message(
         "id": message.id, "role": message.role, "text": message.content,
         "batch_id": message.batch_id, "created_at": message.created_at,
         "attachments": attachments,
+        "chapter_delivery": json.loads(message.chapter_delivery_json)
+        if message.chapter_delivery_json else None,
         "original_shortage": json.loads(message.original_shortage_json).get("shortage")
         if message.original_shortage_json else None,
         "revision": ChatQuestionRevision.model_validate_json(message.question_revision_json)
@@ -1240,12 +1244,13 @@ def _run_message(
     repeats_source = product_mode(state.mode) == "generate" and chat_flow.repeats_source_prompt(
         state.slots, body.message, body.source_mode,
     )
+    resumes_chapter_plan = retry_input is not None and retry_input.chapter_plan is not None
     detected = (
         run_checked(
             check_canceled, detect_intent, body.message, state.mode,
             api_key=api_key, cancel_check=check_canceled, history=history, doc_name=doc_name,
         )
-        if not (shortage_choice or confirms_parent or source_selection
+        if not (shortage_choice or confirms_parent or source_selection or resumes_chapter_plan
                 or state.continuing_mode_suggestion or repeats_source)
         and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
@@ -1292,7 +1297,8 @@ def _run_message(
     if not (source_selection or confirms_parent or state.continuing_mode_suggestion
             or repeats_source or attachment_context.fresh_text or user_message_id) and (
         detected.get("intent") == "smalltalk" or (
-            not attachment_context.text and detected.get("intent") == "unknown"
+            not attachment_context.text and not state.slots.get("chapter_requirements")
+            and detected.get("intent") == "unknown"
             and detected.get("confidence") in ("low", "mid")
         )
     ):
@@ -1317,12 +1323,41 @@ def _run_message(
             params.source_version = prior_shortage.get("source_version")
             params.original_version = params.source_version
             params.simplified_version = prior_shortage.get("simplified_version")
-        else:
+        elif params.original_version is None:
             with SessionLocal() as reader:
                 doc = generation.validate_resources(reader, user_id, bank_id, document_id)
                 generation.pin_sources(doc, params)
         # 会话的每轮消息有 run_id，台账只在真正决定出题时受理。
         _begin_generation(session_id, user_id, run_id, run, params)
+
+    def freeze_chapter_plan(plan: ChapterPlan) -> None:
+        nonlocal user_message_id
+        if body.request_id is None:
+            return
+        with SessionLocal() as writer:
+            session = _lock_turn(
+                writer, session_id, user_id, state.auth_version, run_id, "正在保存出题计划",
+            )
+            receipt = writer.get(ChatRequest, (session_id, str(body.request_id)))
+            if receipt is None or receipt.run_id != run_id:
+                raise ChatCanceled
+            frozen = (
+                _AttachmentTurnInput.model_validate_json(receipt.input_json)
+                if receipt.input_json else _freeze_attachment_input(body, session)
+            )
+            message_id = receipt.user_message_id or user_message_id
+            if message_id is None:
+                message_id = new_id("msg")
+                writer.add(ChatMessage(
+                    id=message_id, session_id=session_id, role="user", content=body.message,
+                ))
+                writer.flush()
+                session.last_message_at = utcnow()
+            receipt.user_message_id = message_id
+            frozen.chapter_plan = plan
+            receipt.input_json = frozen.model_dump_json()
+            writer.commit()
+            user_message_id = message_id
 
     ctx = ChatContext(
         db=db, user=user, session=s, doc_name=doc_name, message=body.message,
@@ -1335,6 +1370,8 @@ def _run_message(
         source_mode=body.source_mode, source_selection=source_selection,
         screenshot_message_id=user_message_id,
         shortage_choice=shortage_choice, qa_source=qa_source, has_original=has_original,
+        chapter_plan=retry_input.chapter_plan if retry_input else None,
+        freeze_chapter_plan=freeze_chapter_plan,
     )
     if product_mode(state.mode) == "generate":
         prepared = question_turn.prepare_question_turn(
@@ -1345,6 +1382,7 @@ def _run_message(
         result = base_result(
             reply=prepared.reply, slot_state=prepared.slots, done=prepared.done,
             original_shortage=prepared.shortage, approved_originals=prepared.approved_originals,
+            chapter_delivery=prepared.chapter_delivery,
         )
         params, questions, groups = prepared.params, prepared.questions, prepared.groups
         failure_code = prepared.failure_code
@@ -1437,12 +1475,14 @@ def _commit_turn(
             s.question_revision_json = revision.model_dump_json()
             preview = revision.preview
     batch_id = None
-    if questions and params is not None:
+    chapter_delivery = result.get("chapter_delivery")
+    if params is not None and (questions or (chapter_delivery and failure_code is None)):
         batch_id = persist_batch(
-            db, user_id, bank_id, document_id, "chat", params, hyde_text, questions, commit=False,
+            db, user_id, bank_id, document_id, "chat", params, hyde_text, questions or [], commit=False,
             run=run if run is not None and run.run_id is not None else None,
+            chapter_delivery=chapter_delivery,
         ).id
-        result["questions"] = [question.model_dump() for question in questions]
+        result["questions"] = [question.model_dump() for question in (questions or [])]
     shortage_confirmation = body.original_shortage_confirmation
     failed_shortage = (
         shortage_confirmation is not None and shortage_confirmation.choice == "fill_with_variants"
@@ -1498,6 +1538,8 @@ def _commit_turn(
         db.add(ChatMessage(id=assistant_message_id, session_id=session_id, role="assistant",
                            content=result["reply"], batch_id=batch_id,
                            original_shortage_json=shortage_json,
+                           chapter_delivery_json=result["chapter_delivery"].model_dump_json()
+                           if result.get("chapter_delivery") else None,
                            question_revision_json=preview.model_dump_json() if preview else None))
     preserve_session_state = failed_shortage or state.preserve_session_state or (
         state.continuing_mode_suggestion and retryable_failure
@@ -1526,6 +1568,7 @@ def _commit_turn(
         else result.get("suggested_template"), "confirm": result.get("confirm"),
         "revision": preview,
         "original_shortage": shortage.model_dump(mode="json") if shortage is not None else None,
+        "chapter_delivery": result.get("chapter_delivery"),
         "assistant_message_id": assistant_message_id,
         "mode_suggestion_id": suggestion.id if suggestion else None,
         "pending_source_clarification": chat_flow.pending_source_clarification(stored_slots)
@@ -1544,7 +1587,8 @@ def _commit_turn(
         if failed_shortage and request.input_json is None:
             frozen_input = _freeze_attachment_input(body, s)
         if frozen_input is not None:
-            request.input_json = frozen_input.model_dump_json()
+            if request.input_json is None:
+                request.input_json = frozen_input.model_dump_json()
         request.error_json = response.error.model_dump_json() if response.error else None
         request.result_json = response.model_copy(update={"questions": []}).model_dump_json(
             exclude_unset=True,

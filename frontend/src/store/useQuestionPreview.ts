@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
 import type { Question } from '../types'
+import type { ChapterDelivery } from '../types/chapter'
 
 export interface PreviewClearTarget {
   readonly bankId: string
@@ -12,6 +13,12 @@ interface QuestionPreview {
   target: PreviewClearTarget
   questions: Question[]
   loading: boolean
+  chapterDelivery?: ChapterDelivery | null
+}
+
+interface PreviewOptions {
+  loading?: boolean
+  chapterDelivery?: ChapterDelivery | null
 }
 
 export function useQuestionPreview() {
@@ -27,12 +34,13 @@ export function useQuestionPreview() {
     setPreview(next)
   }, [])
   const replacePreview = useCallback((
-    bankId: string, documentId: string, batchId: string | null, items: Question[], loading = false,
+    bankId: string, documentId: string, batchId: string | null, items: Question[],
+    { loading = false, chapterDelivery }: PreviewOptions = {},
   ) => {
     const visible = items.filter(question => !clearedPreviewIds.current.has(question.id))
     publishPreview({
       target: { bankId, documentId, batchId, ids: visible.map(question => question.id) },
-      questions: visible, loading,
+      questions: visible, loading, chapterDelivery,
     })
     setSelectedIds([])
   }, [publishPreview])
@@ -46,7 +54,7 @@ export function useQuestionPreview() {
   const previewVersionRef = useRef(0)
   const invalidatePreview = useCallback((bankId: string, documentId: string, loading = false) => {
     const version = ++previewVersionRef.current
-    replacePreview(bankId, documentId, null, [], loading)
+    replacePreview(bankId, documentId, null, [], { loading })
     return version
   }, [replacePreview])
 
@@ -67,6 +75,7 @@ export function useQuestionPreview() {
 
   return {
     questions,
+    previewChapterDelivery: preview.chapterDelivery,
     previewRef,
     previewClearTarget: !preview.loading && preview.target.ids.length ? preview.target : null,
     previewVersionRef,

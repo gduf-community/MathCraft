@@ -10,7 +10,7 @@ from app.schemas.question import OptionItem
 
 
 class PaperModuleBody(BaseModel):
-    type: str = Field(pattern="^(single|multiple|judge|blank|compute|essay)$")
+    type: str = Field(pattern="^(single|multiple|judge|blank|compute|proof|essay)$")
     count: int = Field(ge=0)
     total_score: int = Field(ge=0)
 

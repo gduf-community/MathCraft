@@ -4035,6 +4035,68 @@
         }
       }
     },
+    "/api/generate/batches/{batch_id}": {
+      "get": {
+        "tags": [
+          "generate"
+        ],
+        "summary": "Saved Batch",
+        "description": "Read one owned batch and its surviving questions in a single question query.",
+        "operationId": "saved_batch_api_generate_batches__batch_id__get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Saved Batch Api Generate Batches  Batch Id  Get",
+                  "$ref": "#/components/schemas/LatestGenerationBatch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/questions": {
       "get": {
         "tags": [
@@ -7944,6 +8006,16 @@
               }
             }
           },
+          "503": {
+            "description": "证明题暂时无法评分，可重新交卷",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -9031,6 +9103,91 @@
         ],
         "title": "Body_upload_document_api_banks__bank_id__documents_post"
       },
+      "ChapterDelivery": {
+        "properties": {
+          "chapters": {
+            "items": {
+              "$ref": "#/components/schemas/ChapterDeliveryItem"
+            },
+            "type": "array",
+            "title": "Chapters"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chapters"
+        ],
+        "title": "ChapterDelivery",
+        "description": "Delivery report ordered by the selected document's chapters."
+      },
+      "ChapterDeliveryItem": {
+        "properties": {
+          "chapter": {
+            "$ref": "#/components/schemas/ChapterReference"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "delivered": {
+            "type": "integer",
+            "title": "Delivered"
+          },
+          "original": {
+            "type": "integer",
+            "title": "Original"
+          },
+          "missing_types": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionType"
+            },
+            "type": "array",
+            "title": "Missing Types"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chapter",
+          "requested",
+          "delivered",
+          "original",
+          "missing_types",
+          "reasons",
+          "complete"
+        ],
+        "title": "ChapterDeliveryItem",
+        "description": "Final delivery against the plan for one chapter."
+      },
+      "ChapterReference": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "ChapterReference",
+        "description": "The document chapter a question is intended to assess."
+      },
       "ChatAttachmentResponse": {
         "properties": {
           "id": {
@@ -9186,6 +9343,16 @@
                 "type": "null"
               }
             ]
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9243,6 +9410,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
               },
               {
                 "type": "null"
@@ -9769,6 +9946,33 @@
               }
             ],
             "title": "Updated At"
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mode"
           }
         },
         "type": "object",
@@ -10753,6 +10957,16 @@
             },
             "type": "array",
             "title": "Questions"
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -11851,7 +12065,7 @@
         "properties": {
           "type": {
             "type": "string",
-            "pattern": "^(single|multiple|judge|blank|compute|essay)$",
+            "pattern": "^(single|multiple|judge|blank|compute|proof|essay)$",
             "title": "Type"
           },
           "count": {
@@ -12600,6 +12814,33 @@
                 "type": "null"
               }
             ]
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mode"
           }
         },
         "type": "object",
@@ -12702,6 +12943,7 @@
           "judge",
           "blank",
           "compute",
+          "proof",
           "essay"
         ],
         "title": "QuestionType"
@@ -12724,7 +12966,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^(single|multiple|judge|blank|compute|essay)$"
+                "pattern": "^(single|multiple|judge|blank|compute|proof|essay)$"
               },
               {
                 "type": "null"

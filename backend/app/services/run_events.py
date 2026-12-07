@@ -93,7 +93,7 @@ _QUESTION_FAILURE_PRIORITY = (
 _QUESTION_FAILURE_CODES = frozenset(_QUESTION_FAILURE_PRIORITY)
 _SAFE_REASON_CODES |= _QUESTION_FAILURE_CODES
 _REPAIR_MODES = frozenset({"explanation_only", "full"})
-_QUESTION_TYPES = frozenset({"single", "multiple", "judge", "blank", "compute", "essay"})
+_QUESTION_TYPES = frozenset({"single", "multiple", "judge", "blank", "compute", "proof", "essay"})
 _DIFFICULTIES = frozenset(tier.value for tier in Difficulty)
 _CANDIDATE_ID = re.compile(r"q-[a-f0-9]{10}\Z")
 

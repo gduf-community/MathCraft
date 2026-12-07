@@ -3,18 +3,15 @@
 from alembic import command
 from alembic.script import ScriptDirectory
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import MetaData, Table, create_engine, inspect, select, text
 
 from app.config import settings
-from app.models import GenerationBatch, OpsRun, Question
-from conftest import make_questions
 from test_ops_runs_migration import migration_config
 
 
 @pytest.mark.parametrize("previous", [
     "base", "o0b1c2d34567", "j5f6g7h8i900", "q2d3e4f56789", "r3e4f5a67890", "u6b7c8d90123",
-    "approval20261202",
+    "approval20261202", "retiregen20261204",
 ])
 def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previous):
     url = f"sqlite:///{(tmp_path / 'branches.sqlite').as_posix()}"
@@ -65,32 +62,42 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                         "UPDATE platform_llm_settings SET model='synthetic-model', "
                         "encrypted_key='synthetic-ciphertext-not-a-real-credential' WHERE id=1"
                     ))
-        if previous == "approval20261202":
-            with Session(engine) as db:
-                question_id, = make_questions(db, "legacy", [("single", "A", 5)])
-                batch = db.get(GenerationBatch, db.get(Question, question_id).batch_id)
-                db.execute(text(
-                    "INSERT INTO generation_tasks "
-                    "(id,user_id,bank_id,document_id,mode,params_json,run_id,request_id,status,"
-                    "progress,stage,batch_id,created_at,updated_at) VALUES "
-                    "('task_old','legacy',:bank,:doc,'parametric','{}','run_old','request_old',"
-                    "'done',100,'done',:batch,'2026-01-01','2026-01-01')"
-                ), {"bank": batch.bank_id, "doc": batch.document_id, "batch": batch.id})
-                db.execute(text(
+        if previous in {"approval20261202", "retiregen20261204"}:
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "INSERT INTO generation_batches "
+                    "(id,user_id,bank_id,document_id,mode,question_count,status,created_at) "
+                    "VALUES ('batch','legacy','b','d','parametric',1,'done','2026-01-01')"
+                ))
+                connection.execute(text(
+                    "INSERT INTO questions (id,batch_id,bank_id,document_id,type,score,"
+                    "difficulty,difficulty_score,stem,answer,analysis,created_by,created_at,"
+                    "updated_at) VALUES ('q','batch','b','d','single',5,'中',0,'历史题目',"
+                    "'A','参考解析','legacy','2026-01-01','2026-01-01')"
+                ))
+                if previous == "approval20261202":
+                    connection.execute(text(
+                        "INSERT INTO generation_tasks "
+                        "(id,user_id,bank_id,document_id,mode,params_json,run_id,request_id,status,"
+                        "progress,stage,batch_id,created_at,updated_at) VALUES "
+                        "('task_old','legacy','b','d','parametric','{}','run_old','request_old',"
+                        "'done',100,'done','batch','2026-01-01','2026-01-01')"
+                    ))
+                connection.execute(text(
                     "INSERT INTO ops_runs "
                     "(run_id,entrypoint,status,owner_user_id,bank_id,document_id,task_id,batch_id,"
                     "requested_count,delivered_count,accepted_at,started_at,finished_at,"
                     "last_observed_at) VALUES ('run_old','parameterized','completed','legacy',"
-                    ":bank,:doc,'task_old',:batch,1,1,"
+                    "'b','d',:task_id,'batch',1,1,"
                     "'2026-01-01','2026-01-01','2026-01-01','2026-01-01')"
-                ), {"bank": batch.bank_id, "doc": batch.document_id, "batch": batch.id})
-                db.commit()
-                for model in (GenerationBatch, Question, OpsRun):
-                    table = model.__table__
-                    preserved[table] = db.execute(select(table)).all()
+                ), {"task_id": "task_old" if previous == "approval20261202" else None})
+                metadata = MetaData()
+                for name in ("generation_batches", "questions", "ops_runs"):
+                    table = Table(name, metadata, autoload_with=connection)
+                    preserved[table] = connection.execute(select(table)).all()
                     assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["retiregen20261204"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["chaptergen20261207"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
@@ -103,10 +110,18 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
             column["name"] for column in inspector.get_columns("user_model_settings")
         }
         assert tables.isdisjoint({"generation_tasks", "generation_shortages"})
+        for table, column in (
+            ("questions", "target_chapter_json"), ("generation_batches", "chapter_delivery_json"),
+            ("chat_messages", "chapter_delivery_json"), ("documents", "chapter_contents_json"),
+        ):
+            assert any(
+                item["name"] == column and item["nullable"]
+                for item in inspector.get_columns(table)
+            )
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["retiregen20261204"]
+            )).scalars().all() == ["chaptergen20261207"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             for table, rows in preserved.items():
                 assert connection.execute(select(table)).all() == rows

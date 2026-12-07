@@ -15,6 +15,7 @@ from app.models import Document, GenerationBatch, OpsRun, Question, User
 from app.models.base import as_utc, new_id, utcnow
 from app.models.chat import ChatRequest, ChatSession
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
+from app.schemas.api import ChapterDelivery
 from app.schemas.question import (
     Difficulty, GenerateParams, QuestionType, normalize_difficulty, normalize_review_difficulty,
 )
@@ -67,6 +68,7 @@ def persist_batch(
     *,
     commit: bool = True,
     run: GenerationRun | None = None,
+    chapter_delivery: ChapterDelivery | None = None,
 ) -> GenerationBatch:
     """写入批次、题目及可选台账；commit=False 时由调用者一起提交。"""
     batch = GenerationBatch(
@@ -76,6 +78,7 @@ def persist_batch(
         document_id=document_id,
         mode=mode,
         params_json=params.model_dump_json(),
+        chapter_delivery_json=chapter_delivery.model_dump_json() if chapter_delivery else None,
         hyde_text=hyde_text,
         question_count=len(questions),
         status="done",
@@ -102,7 +105,8 @@ def persist_batch(
                 answer=q.answer,
                 analysis=q.analysis,
                 knowledge_point=q.knowledgePoint or None,
-                source_mode=params.source_mode,
+                source_mode=q.source_mode if q.target_chapter else params.source_mode,
+                target_chapter_json=q.target_chapter.model_dump_json() if q.target_chapter else None,
                 classification=q.classification,
                 provenance_json=q.provenance.model_dump_json() if q.provenance else None,
                 retrieval_chunk_ids=",".join(q.provenance.chunk_ids) if q.provenance else None,
@@ -143,6 +147,10 @@ def question_to_api(
         ),
         "classification": row.classification,
         "provenance": json.loads(row.provenance_json) if row.provenance_json else None,
+        **({
+            "target_chapter": json.loads(row.target_chapter_json),
+            "source_mode": row.source_mode,
+        } if row.target_chapter_json else {}),
         "stem": row.stem,
         "options": json.loads(row.options_json) if row.options_json else [],
         "answer": row.answer,

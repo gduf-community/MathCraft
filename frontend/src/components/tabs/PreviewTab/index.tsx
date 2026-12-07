@@ -9,11 +9,13 @@ import AssembleModal from './AssembleModal'
 import ExportModal from './ExportModal'
 import Dropdown from '../../ui/Dropdown'
 import ConfirmDialog from '../../ui/ConfirmDialog'
+import { ChapterDeliveryReport } from '../../ui/ChapterDeliveryReport'
 
 /** 题目预览标签页：题型筛选、难度筛选、题目列表（滚轮滚动，无翻页） */
 export default function PreviewTab() {
   const {
     questions,
+    previewChapterDelivery,
     selectedIds,
     selectAll,
     clearSelection,
@@ -59,7 +61,12 @@ export default function PreviewTab() {
   const visibleIds = filtered.map((q) => q.id)
   const allSelected = filtered.length > 0 && filtered.every((q) => selectedIds.includes(q.id))
 
-  const content = !questions.length ? (
+  const chapterReport = previewChapterDelivery?.chapters.length ? (
+    <ChapterDeliveryReport delivery={previewChapterDelivery} title="最近一次分章交付结果" />
+  ) : null
+  const content = !questions.length && chapterReport ? (
+    <div className="h-full overflow-y-auto px-6 pb-8 pt-4">{chapterReport}</div>
+  ) : !questions.length ? (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-ink-3">
       <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary-light text-primary">
         <Bot size={30} />
@@ -146,6 +153,7 @@ export default function PreviewTab() {
 
       {/* 题目列表：滚轮滚动 */}
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 pb-8 pt-4">
+        {chapterReport}
         {filtered.map((q, idx) => (
           <QuestionCard key={q.id} q={q} index={idx + 1} onRevise={role === 'teacher' ? openQuestionRevision : undefined} />
         ))}

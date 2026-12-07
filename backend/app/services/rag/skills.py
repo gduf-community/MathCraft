@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models import ChatSession, User
 from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
+from app.schemas.chapter_generation import ChapterPlan
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext
@@ -50,6 +51,8 @@ class ChatContext:
     source_selection: bool = False
     screenshot_message_id: str | None = None
     existing_questions: list[ExistingQuestion] | None = None
+    chapter_plan: ChapterPlan | None = None
+    freeze_chapter_plan: Callable[[ChapterPlan], None] | None = None
 
     @property
     def resuming_originals(self) -> bool:
@@ -175,6 +178,8 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
         if "clarification" in plan:
             return {"reply": plan["clarification"], "questions": [], "done": False}
         return execute_data_plan(ctx.db, ctx.user, plan, session_id=ctx.session.id)
+    if "chapter_requirements" in plan:
+        return {"chapter_request": plan}
     execute = run_creative if mode == "creative" else run_generate
     return execute(replace(ctx, extracted_slots=plan))
 

@@ -1,5 +1,7 @@
+import type { ChapterDelivery, TargetChapter } from './chapter'
+
 /** 题型 */
-export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute' | 'essay'
+export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute' | 'proof' | 'essay'
 
 /** 题目难度 */
 export type Difficulty = '低' | '中' | '高'
@@ -87,6 +89,8 @@ export interface Question {
   docName: string
   classification?: QuestionClassification
   provenance?: QuestionProvenance
+  targetChapter?: TargetChapter
+  sourceMode?: GenerationSourceMode
 }
 
 export interface KnowledgeBase {
@@ -237,6 +241,7 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   original_shortage?: OriginalShortage | null
+  chapter_delivery?: ChapterDelivery | null
   text: string
   revision?: QuestionRevision
   attachments?: ChatAttachment[] | null
@@ -274,6 +279,7 @@ export interface ChatReply {
   batch_id: string | null
   slot_state: Record<string, unknown>
   original_shortage?: OriginalShortage | null
+  chapter_delivery?: ChapterDelivery | null
   kind: 'reply' | 'mode_mismatch' | 'mode_confirm'
   mode: ChatMode
   mode_changed: boolean

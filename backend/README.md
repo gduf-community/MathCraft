@@ -16,8 +16,10 @@ backend/
 │   ├── models/          # 数据库模型
 │   │   └── ops_run.py   # 最小运行摘要、UTC 时间和状态分类
 │   ├── schemas/         # 请求与响应契约
+│   │   ├── chapter_generation.py # 按章要求与冻结计划
 │   │   └── ops.py      # V2 查询参数与响应模型
 │   └── services/        # 认证、文档、RAG 与教学业务
+│       ├── chapter_generation.py # 按章规划、分组执行与交付
 │       ├── ops_queries.py # 复用正式 ops_runs 映射，缺少模型时报告不可用
 │       ├── export_docx.py # Word 排版及数学公式转换
 │       ├── run_events.py # 出题阶段事件与线程上下文传递
@@ -31,6 +33,7 @@ backend/
 │           ├── sdk_data_tools.py # 受限数据查询与写预览工具
 │           ├── sdk_validation_tools.py # Agents SDK 数学验算工具
 │           ├── material_retrieval.py # 预检与 SDK 共用的授权检索服务
+│           ├── chapter_material.py # 固定教材版本的章界、正文和检索范围
 │           ├── slots.py # 出题条件抽取与追问
 │           ├── data_approvals.py # SQL 确认快照、期限与回执
 │           └── question_gen.py # SDK 命题、草稿解析与题目校验
@@ -150,7 +153,9 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 旧接口 `POST /api/generate`、`POST /api/generate/start`、`GET /api/generate/requests/{request_id}`、`GET /api/generate/progress/{task_id}` 和 `POST /api/generate/cancel/{task_id}` 已退役。
 
-保留 `GET /api/generate/batches/latest` 读取最近已交付批次。通用 `GET /api/questions` 可按 `batch_id` 读取题目，清空仍走 `POST /api/questions/batch-delete`，沿用题目权限与引用保护。
+按章请求由 SDK 提取逐章约束并规划，后端从固定的已发布原文核验章界和母题库存，校验并冻结计划，再在各章的范围内审核和补题。全书请求需要可核验的完整章目录。各组可使用不同取材方式，证明题以独立的 `proof` 类型参与出题、覆盖统计、组卷、批阅和导出。
+
+`GET /api/generate/batches/latest` 读取最近已提交批次。按章结果的 `chapter_delivery` 可从消息响应、请求状态、助手历史和最近批次读取。正常完成的零交付也保存分章报告。通用 `GET /api/questions` 可按 `batch_id` 读取题目及其目标章节和实际取材方式。清空走 `POST /api/questions/batch-delete`，沿用题目权限与引用保护。
 
 数据工具可查询授权实体或提供写操作预览。`chat_approvals` 将冻结的目标、账号、会话和五分钟有效期保存在 SQL 中。确认时，业务写入、首次决定和会话回执在同一事务提交。重试读取已提交回执，升级前的有效 Redis 凭证可在原期限内续接。[对话与任务设计](../docs/design/对话四模式与主线整合.md)
 
