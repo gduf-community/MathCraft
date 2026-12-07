@@ -69,7 +69,7 @@ def estimate_eta_minutes(filename: str, content: bytes) -> int:
 
 
 SIMPLIFIED_SUFFIX = "_知识点简化版"
-SIMPLIFIED_MANIFEST_VERSION = 4
+SIMPLIFIED_MANIFEST_VERSION = 5
 _PARSE_ERROR = "文档处理失败，请检查文件格式与内容后重新解析；仍失败请联系管理员"
 _SIMPLIFY_ERROR = "简化知识点文档生成失败，请检查文档结构或模型服务后重新生成简化稿"
 _SIMPLIFY_INPUT_ERROR = "无法读取与已发布原文一致的 OCR 缓存，请重新解析原文后再生成简化稿"

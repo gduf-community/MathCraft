@@ -193,7 +193,7 @@ def _normalize_toc(data) -> dict:
             points = [str(p).strip() for p in raw_points
                       if isinstance(p, str) and p.strip()] if isinstance(raw_points, list) else []
             st = _clean_heading(str(s.get("title") or ""))
-            if st:
+            if st and not _is_chapter_end_heading(st):
                 secs.append({"title": st, "points": points})
         if title and secs:
             clean.append({"title": title, "sections": secs})
@@ -305,6 +305,12 @@ _PAGE_FOLIO = re.compile(r"[\s\d.．·…⋯。*_=—–－\-]+")
 _OCR_LINE = re.compile(r"[^\n]+")
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 _CONTENTS_TITLE = re.compile(r"^(?:目\s*[录錄]|table of contents|contents)(?:\s*[:：])?$", re.I)
+_CHAPTER_END_HEADING = re.compile(
+    r"(?:(?:本章|第[\d零〇一二三四五六七八九十百]+章)?"
+    r"(?:总?习题|课后(?:习题|练习|自测)|补充题|复习题|自测题|思考题|"
+    r"(?:习题|练习)?参考答案|答案与提示)|本章(?:小结|总结|回顾)|章末小结)"
+    r"(?:[（(]?[\d零〇一二三四五六七八九十百]+[）)]?)?[:：]?"
+)
 _PLACEHOLDER = re.compile(
     r"未(?:能)?(?:定位|检索|找到|生成|识别|提取|提供)|暂无|没有(?:对应|检索到|可用|相关)"
     r"|内容缺失|待(?:补充|完善|生成)|请重新解析|^\s*(?:todo|tbd|n/a)\b",
@@ -385,6 +391,24 @@ class _TitleSpan(NamedTuple):
 
 def _heading_key(text: str) -> str:
     return re.sub(r"\s+", "", _HEADING_DECORATION.sub("", text.strip()))
+
+
+def _is_chapter_end_heading(title: str) -> bool:
+    return bool(_CHAPTER_END_HEADING.fullmatch(_heading_key(title)))
+
+
+def _section_end(corpus: str, span: _TitleSpan, upper_bound: int) -> int:
+    """遇到同级或更高的章末内容标题时提前结束小节。"""
+    section_heading = _MARKDOWN_HEADING.match(corpus[span.start:span.end].partition("\n")[0])
+    section_level = len(section_heading[0].strip()) if section_heading else 2
+    for line in _OCR_LINE.finditer(corpus, span.end, upper_bound):
+        text = line[0].strip()
+        heading = _MARKDOWN_HEADING.match(text)
+        if heading and len(heading[0].strip()) <= section_level:
+            title = _MARKDOWN_HEADING_END.sub("", text[heading.end():])
+            if _is_chapter_end_heading(title):
+                return line.start()
+    return upper_bound
 
 
 def _find_title_spans(
@@ -528,7 +552,7 @@ def _keyword_fallback(corpus: str, start: int, end: int,
 
 
 def _attach_section_slices(toc: dict, corpus: str) -> None:
-    """按节标题定位正文：每节内容 = 标题位置到下一个节/章标题之间。"""
+    """按目录定位节首，以后续节、章末内容或章界限定正文。"""
     chapters = toc.get("chapters") or []
     chapter_keys = [_heading_key(chapter["title"]) for chapter in chapters]
     section_keys = [
@@ -553,6 +577,7 @@ def _attach_section_slices(toc: dict, corpus: str) -> None:
                if index + 1 < len(ordered_chapters) else len(corpus))
         sections = chapters[ci]["sections"]
         located: list[tuple[int, _TitleSpan]] = []
+        missing: list[int] = []
         start = chapter_span.end
         for si, key in enumerate(section_keys[ci]):
             matches = [span for span in spans.get(key, []) if start <= span.start < end]
@@ -565,14 +590,20 @@ def _attach_section_slices(toc: dict, corpus: str) -> None:
                 located.append((si, span))
                 start = span.end
             else:
-                fused = _keyword_fallback(
-                    corpus, chapter_span.end, end, sections[si].get("points") or [],
-                )
-                sections[si]["_slice"] = fused[0] if fused else None
+                missing.append(si)
 
-        for index_in_chapter, (si, span) in enumerate(located):
-            next_index = index_in_chapter + 1
-            section_end = located[next_index][1].start if next_index < len(located) else end
+        summary_end = _section_end(corpus, located[-1][1], end) if located else end
+        for si in missing:
+            fused = _keyword_fallback(
+                corpus, chapter_span.end, summary_end, sections[si].get("points") or [],
+            )
+            sections[si]["_slice"] = fused[0] if fused else None
+
+        section_ends = [
+            _section_end(corpus, span, following.start)
+            for (_, span), (_, following) in zip(located, located[1:])
+        ] + [summary_end]
+        for (si, span), section_end in zip(located, section_ends):
             if _has_section_body(corpus, span, section_end, section_starts, chapter_starts):
                 sections[si]["_slice"] = [span.start, section_end]
 

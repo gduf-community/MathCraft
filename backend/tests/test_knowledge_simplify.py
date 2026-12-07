@@ -110,3 +110,47 @@ def test_missing_ocr_section_preserves_other_linked_summaries(monkeypatch):
     )
     assert [chunk.text for chunk in chunks] == ["对角矩阵定义。", "不变子空间定义。"]
     assert [chunk.meta["original_paragraph_start"] for chunk in chunks] == [2, 4]
+
+
+def test_chapter_exercises_end_last_section_without_cutting_nested_content(monkeypatch):
+    """章末习题不进入概括或回链，节内标题之后的正文仍被概括。"""
+    chapter = "第二章 行列式"
+    following_chapter = "第三章 线性方程组"
+    first, last, following = "§ 7 克拉默法则", "§ 8 拉普拉斯定理", "§ 1 消元法"
+    toc = {"chapters": [
+        {"title": chapter, "sections": [
+            {"title": first}, {"title": last}, {"title": "习题"}, {"title": "补充题"},
+        ]},
+        {"title": following_chapter, "sections": [{"title": following}]},
+    ]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+    source = "\n\n".join((
+        f"## {chapter}", f"### {first}", "法则条件。",
+        f"### {last}", "定理条件。", "#### 复习题", "节内例题。", "定理后续结论。",
+        "### 习题", "章末题目。" * 5000, "### 补充题", "章末补充题目。",
+        f"## {following_chapter}", f"### {following}", "消元步骤。",
+    ))
+    expected = {
+        first: ("法则条件。",),
+        last: ("定理条件。", "定理后续结论。"),
+        following: ("消元步骤。",),
+    }
+
+    def summarize(messages, **kwargs):
+        prompt_body = messages[-1]["content"].split("\n\n正文：\n", 1)[1]
+        assert "章末题目" not in prompt_body
+        assert "章末补充题目" not in prompt_body
+        results = []
+        for block in re.split(r"^## 节：", prompt_body, flags=re.M)[1:]:
+            title, _, body = block.partition("\n")
+            assert all(fact in body for fact in expected[title])
+            results.append(f"### {title}\n\n" + " ".join(expected[title]))
+        return "\n\n".join(results), {}
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    ranges: dict[int, tuple[int, int]] = {}
+    markdown, _ = simplify.build_simplified_markdown(source, source_ranges=ranges)
+
+    assert "定理后续结论。" in markdown
+    assert "### 习题" not in markdown
+    assert set(ranges.values()) == {(2, 3), (4, 8), (14, 15)}

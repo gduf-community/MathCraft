@@ -229,7 +229,7 @@ def test_reprocess_regenerates_legacy_simplified_cache_once(
     assert client.post(url, headers=teacher).status_code == 202
     assert build_inputs == [ocr_markdown]
     assert destination.read_text(encoding="utf-8") == regenerated
-    assert json.loads(manifest.read_bytes())["identity"]["version"] == 4
+    assert json.loads(manifest.read_bytes())["identity"]["version"] == 5
 
     assert client.post(url, headers=teacher).status_code == 202
     assert ocr_reads == [pdf, pdf]
