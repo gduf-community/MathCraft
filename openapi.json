@@ -5520,6 +5520,74 @@
         }
       }
     },
+    "/api/chat/sessions/{session_id}/confirm/{confirm_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Read Operation Receipt",
+        "description": "只读恢复原审批状态及任务回执，不重放写操作。",
+        "operationId": "read_operation_receipt_api_chat_sessions__session_id__confirm__confirm_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "confirm_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Confirm Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatApprovalReceipt"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/chat/sessions/{session_id}/confirm": {
       "post": {
         "tags": [
@@ -9188,6 +9256,106 @@
         "title": "ChapterReference",
         "description": "The document chapter a question is intended to assess."
       },
+      "ChatApprovalReceipt": {
+        "properties": {
+          "confirm_id": {
+            "type": "string",
+            "title": "Confirm Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ChatOperationTarget"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          },
+          "done": {
+            "type": "boolean",
+            "title": "Done"
+          },
+          "accepted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "accepted",
+              "rejected",
+              "expired"
+            ],
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "confirm_id",
+          "task_id",
+          "session_id",
+          "targets",
+          "reply",
+          "done",
+          "accepted",
+          "status",
+          "expires_at"
+        ],
+        "title": "ChatApprovalReceipt",
+        "description": "Read-only view of the original task's pending or committed decision."
+      },
       "ChatAttachmentResponse": {
         "properties": {
           "id": {
@@ -9273,6 +9441,75 @@
             "type": "boolean",
             "title": "Accepted",
             "description": "首次提交的审批决定"
+          },
+          "confirm_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirm Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "targets": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ChatOperationTarget"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Targets"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation",
+            "default": ""
           }
         },
         "type": "object",
@@ -9353,6 +9590,28 @@
                 "type": "null"
               }
             ]
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "data"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "data_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatApprovalReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9389,6 +9648,35 @@
           "done": {
             "type": "boolean",
             "title": "Done"
+          },
+          "delivery_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "complete",
+                  "partial",
+                  "budget_exhausted",
+                  "waiting_input",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Status"
+          },
+          "delivery_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Reason"
           },
           "batch_id": {
             "anyOf": [
@@ -9571,6 +9859,23 @@
             ],
             "title": "Action"
           },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
           "entity": {
             "type": "string",
             "title": "Entity"
@@ -9605,6 +9910,47 @@
             ],
             "title": "New Name",
             "description": "改名时实际将写入的名称"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ChatOperationTarget"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
           }
         },
         "type": "object",
@@ -9619,6 +9965,47 @@
         ],
         "title": "ChatOperationPreview",
         "description": "已发布的操作确认预览。"
+      },
+      "ChatOperationTarget": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "expected_name": {
+            "type": "string",
+            "title": "Expected Name"
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Version"
+          },
+          "new_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "expected_name",
+          "version"
+        ],
+        "title": "ChatOperationTarget",
+        "description": "The exact record and preconditions shown before a data mutation."
       },
       "ChatQuestionRevision": {
         "properties": {
@@ -14200,6 +14587,8 @@
               }
             ],
             "default": null,
+            "deprecated": true,
+            "description": "仅兼容绑定 source_clarification_id 的旧确认；普通消息不接受来源覆盖",
             "title": "Source Mode"
           },
           "message": {
@@ -14344,6 +14733,8 @@
               }
             ],
             "default": null,
+            "deprecated": true,
+            "description": "仅兼容绑定 source_clarification_id 的旧确认；普通消息不接受来源覆盖",
             "title": "Source Mode"
           },
           "message": {

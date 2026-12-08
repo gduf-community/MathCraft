@@ -1,23 +1,23 @@
-import { useId, useRef } from 'react'
+import { useRef } from 'react'
 import { CheckCircle2, FileText, Image, LoaderCircle, Paperclip, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
 import { CHAT_ATTACHMENT_ACCEPT, CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
-import { CHAT_MODE_LABELS, GENERATION_SOURCE_LABELS, isGenerationMode, isGenerationSourceMode } from '../../../types'
+import { CHAT_DATA_OPERATION_LABELS, CHAT_MODE_LABELS, isGenerationMode } from '../../../types'
 import SegmentedControl from '../../ui/SegmentedControl'
 import { ChatSourcePicker } from './ChatSourcePicker'
+import { DataOperationTargets } from './DataOperationDetails'
 
 /** 数据管理高危操作的输入框附着审批弹窗：简洁说明操作内容，同意执行 / 拒绝取消 */
 function ConfirmOverlay() {
-  const { pendingConfirm, confirmBusy, checkingChatStatus, confirmOperation } = useApp()
+  const { pendingConfirm, confirmBusy, confirmError, confirmReceiptUnconfirmed, checkingChatStatus, confirmOperation, recoverConfirmation } = useApp()
   if (!pendingConfirm) return null
   const isDelete = pendingConfirm.action === 'delete'
-  const verb = isDelete ? '删除' : '重命名'
+  const verb = pendingConfirm.operation ? CHAT_DATA_OPERATION_LABELS[pendingConfirm.operation] : isDelete ? '删除' : '重命名'
   const headline = `是否确定要${verb} ${pendingConfirm.affected} 条${pendingConfirm.entity_label}？`
-  const firstSample = pendingConfirm.samples[0]
-  const restCount = pendingConfirm.samples.length - 1
+  const incompletePreview = Boolean(pendingConfirm.task_id && pendingConfirm.targets?.length !== pendingConfirm.affected)
   return (
     <div
-      className="absolute bottom-full right-0 z-30 mb-2 w-[min(520px,94%)] animate-pop rounded-xl border border-amber-300 bg-white shadow-[0_12px_36px_rgba(30,90,180,0.14)]"
+      className="absolute bottom-full right-0 z-30 mb-2 max-h-[70vh] w-[min(640px,100%)] overflow-y-auto animate-pop rounded-xl border border-amber-300 bg-white shadow-[0_12px_36px_rgba(30,90,180,0.14)]"
       role="alertdialog"
       aria-label="高危操作确认"
     >
@@ -27,24 +27,39 @@ function ConfirmOverlay() {
         </span>
         <div className="min-w-0 flex-1">
           <p className="text-[14px] font-semibold leading-6 text-ink">{headline}</p>
-          {firstSample && (
-            <p className="mt-0.5 truncate text-xs text-ink-2">
-              {firstSample}
-              {restCount > 0 && <span className="ml-1 text-ink-3">等 {pendingConfirm.affected} 条记录</span>}
-            </p>
+          {pendingConfirm.task_id && <p className="mt-1 break-all text-xs text-ink-2">原任务：{pendingConfirm.task_id}</p>}
+          {pendingConfirm.expires_at && (
+            <p className="text-xs text-ink-2">有效期至：<time dateTime={pendingConfirm.expires_at}>{new Date(pendingConfirm.expires_at).toLocaleString()}</time></p>
           )}
-          {pendingConfirm.new_name && (
+          {pendingConfirm.targets?.length
+            ? <DataOperationTargets targets={pendingConfirm.targets} action={pendingConfirm.action} operation={pendingConfirm.operation} />
+            : pendingConfirm.samples.map((sample, index) => <p key={index} className="mt-0.5 whitespace-pre-wrap break-words text-xs text-ink-2">{sample}</p>)}
+          {!pendingConfirm.targets?.length && pendingConfirm.new_name && (
             <p className="mt-0.5 break-words text-sm text-ink">新名称：{pendingConfirm.new_name}</p>
           )}
           {pendingConfirm.explanation && (
             <p className="mt-0.5 text-xs text-ink-3">{pendingConfirm.explanation}</p>
           )}
+          {confirmError && (
+            <p role="alert" className="mt-2 break-words text-sm text-red-700">
+              {confirmError.message}（{confirmError.code}）
+            </p>
+          )}
+          {incompletePreview && <p role="alert" className="mt-2 text-sm text-red-700">冻结目标不完整，请重新打开会话获取完整预览。</p>}
+          {confirmReceiptUnconfirmed && <p className="mt-1 text-xs text-ink-2">确认结果尚未核实，请先查看操作回执。</p>}
         </div>
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-line/70 px-4 py-2.5">
+        {confirmError && (
+          <button type="button" disabled={confirmBusy || checkingChatStatus}
+            onClick={() => void recoverConfirmation()}
+            className="mr-auto rounded px-2 py-1 text-sm text-primary underline disabled:opacity-45">
+            查看操作回执
+          </button>
+        )}
         <button
           type="button"
-          disabled={confirmBusy || checkingChatStatus}
+          disabled={confirmBusy || checkingChatStatus || confirmReceiptUnconfirmed}
           onClick={() => void confirmOperation(false)}
           className="flex items-center gap-1 rounded-lg border border-line bg-white px-3.5 py-1.5 text-sm text-ink-2 transition-colors hover:bg-page disabled:cursor-not-allowed disabled:opacity-45"
         >
@@ -53,7 +68,7 @@ function ConfirmOverlay() {
         </button>
         <button
           type="button"
-          disabled={confirmBusy || checkingChatStatus}
+          disabled={confirmBusy || checkingChatStatus || confirmReceiptUnconfirmed || incompletePreview}
           onClick={() => void confirmOperation(true)}
           className={`flex items-center gap-1 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${
             isDelete ? 'bg-red-500 hover:bg-red-500/90' : 'bg-primary hover:bg-[#1a5fe6]'
@@ -71,23 +86,19 @@ function ConfirmOverlay() {
 export default function ChatInput() {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
-    selectedDocId, chatSourceMode, setChatSourceMode, chatSourceIssue, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
+    selectedDocId, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
     mode, setMode, sessionMode, modeSuggested, modeSuggestionId, activeSessionId, confirmBusy, pendingConfirm,
-    pendingSourceClarification, sourceChoiceReady,
     sessionLoading, questionsClearing,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
   } = useApp()
   const fileInput = useRef<HTMLInputElement>(null)
-  const sourceIssueId = useId()
   const revising = questionRevision !== null
   const deepseekReady = modelSettings ? modelSettings.deepseek_key_configured : true
   const interactionBusy = botThinking || chatPauseStatus != null || sessionLoading || questionsClearing || revisionBusy
     || (!revising && (confirmBusy || pendingConfirm !== null))
   const modeSwitchDisabled = interactionBusy || chatStatusUnconfirmed || checkingChatStatus
-  const showSource = !revising && isGenerationMode(mode) && Boolean(selectedDocId)
-  const canSend = (inputDraft.trim().length > 0 || (!revising && (chatAttachments.length > 0
-    || (showSource && sourceChoiceReady))))
-    && !interactionBusy && !chatStatusUnconfirmed && deepseekReady && !(showSource && chatSourceIssue)
+  const canSend = (inputDraft.trim().length > 0 || (!revising && chatAttachments.length > 0))
+    && !interactionBusy && !chatStatusUnconfirmed && deepseekReady
 
   const submit = () => {
     if (!deepseekReady) {
@@ -126,9 +137,6 @@ export default function ChatInput() {
           </div>
         )}
         <div className="rounded-xl bg-white p-2.5 shadow-[0_-2px_16px_rgba(30,90,180,0.05)]">
-        {showSource && chatSourceIssue && (
-          <p id={sourceIssueId} role="status" className="mb-1 break-words text-xs text-ink-2">{chatSourceIssue}</p>
-        )}
         {chatStatusUnconfirmed && (
           <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-page px-3 py-2 text-sm">
             <span role="status" className="text-ink-2">
@@ -221,28 +229,6 @@ export default function ChatInput() {
                 添加附件
               </button>
               <ChatSourcePicker key={interactionBusy ? 'busy' : 'ready'} disabled={interactionBusy} />
-              {showSource && (
-                <label className="flex items-center gap-1.5 text-xs text-ink-2">
-                  <span>出题意图</span>
-                  <select
-                    value={chatSourceMode ?? ''}
-                    aria-describedby={chatSourceIssue ? sourceIssueId : undefined}
-                    disabled={interactionBusy || chatStatusUnconfirmed}
-                    onChange={(event) => {
-                      const source = event.currentTarget.value
-                      setChatSourceMode(isGenerationSourceMode(source) ? source : null)
-                    }}
-                    className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-45"
-                  >
-                    <option value="">用自然语言描述</option>
-                    {Object.entries(GENERATION_SOURCE_LABELS).filter(([source]) => !pendingSourceClarification
-                      || (isGenerationSourceMode(source) && pendingSourceClarification.choices.includes(source)))
-                      .map(([source, label]) => (
-                      <option key={source} value={source}>{label}</option>
-                    ))}
-                  </select>
-                </label>
-              )}
             </>
           )}
           {chatPauseStatus === 'failed' && (

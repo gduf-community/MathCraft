@@ -271,6 +271,34 @@ def merge_slots(state: dict, extracted: dict) -> dict:
         new["types"] = _merge_type_quotas(existing, types, extracted.get("types_action"))
     if v := _norm_source(extracted.get("source_mode")):
         new["source_mode"] = v
+        new["allowed_sources"] = [v]
+    if isinstance(allowed := extracted.get("allowed_sources"), list):
+        sources = list(dict.fromkeys(source for item in allowed if (source := _norm_source(item))))
+        if sources:
+            new["allowed_sources"] = sources
+            if len(sources) == 1:
+                new["source_mode"] = sources[0]
+            else:
+                new.pop("source_mode", None)
+    if len(new.get("allowed_sources") or []) > 1:
+        new.pop("source_mode", None)
+    if isinstance(cleared := extracted.get("clear_original_limits"), list):
+        for limit in ("maximum_original_percent", "maximum_original_count"):
+            if limit in cleared:
+                new.pop(limit, None)
+    ratio = extracted.get("maximum_original_percent")
+    if isinstance(ratio, int) and not isinstance(ratio, bool) and 0 <= ratio <= 100:
+        new["maximum_original_percent"] = ratio
+    maximum = extracted.get("maximum_original_count")
+    if isinstance(maximum, int) and not isinstance(maximum, bool) and maximum >= 0:
+        new["maximum_original_count"] = maximum
+    if isinstance(detailed := extracted.get("detailed_analysis"), bool):
+        new["detailed_analysis"] = detailed
+    if isinstance(constraints := extracted.get("constraints"), list):
+        new["constraints"] = list(dict.fromkeys([
+            *new.get("constraints", []),
+            *(text.strip() for text in constraints if isinstance(text, str) and text.strip()),
+        ]))
     raw_diff = str(extracted.get("difficulty") or "").strip()
     if raw_diff:
         levels = _levels_in(raw_diff)
@@ -494,5 +522,10 @@ def build_params(
         types=types,
         difficulty=Difficulty(global_diff or "中"),
         source_mode=state.get("source_mode", "variant_data"),
+        allowed_sources=state.get("allowed_sources"),
+        maximum_original_percent=state.get("maximum_original_percent"),
+        maximum_original_count=state.get("maximum_original_count"),
+        constraints=state.get("constraints", []),
+        detailed_analysis=bool(state.get("detailed_analysis")),
     )
     return params, str(state["scope"]).strip()

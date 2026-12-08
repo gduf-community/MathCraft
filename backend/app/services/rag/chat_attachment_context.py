@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Select, case, func, or_, select
@@ -50,6 +50,7 @@ _SELECT_SYSTEM = """你决定是否需要调用只读工具 read_chat_attachment
 class _Block(TypedDict):
     text: str
     page: int | None
+    pdf_page_count: NotRequired[int]
 
 
 @dataclass(frozen=True)
@@ -259,25 +260,52 @@ def _load_blocks(session_id: str, user_id: str, ids: set[str]) -> dict[str, list
             if not isinstance(body, str):
                 continue
             page = block.get("page")
-            decoded.append({
+            saved: _Block = {
                 "text": body,
                 "page": page if type(page) is int and page >= 1 else None,
-            })
+            }
+            page_count = block.get("pdf_page_count")
+            if type(page_count) is int and page_count > 0:
+                saved["pdf_page_count"] = page_count
+            decoded.append(saved)
         result[attachment_id] = decoded
     return result
 
 
+def _pdf_coverage(blocks: list[_Block]) -> str:
+    """从完整的已保存片段计算页码缺口，不把预览裁剪误认为提取遗漏。"""
+    total = blocks[0].get("pdf_page_count")
+    if total is None:
+        return "未记录完整页码覆盖，仅能确认已提取的片段。"
+    pages = sorted({p for block in blocks if (p := block["page"]) is not None})
+    missing = []
+    for left, right in zip([0, *pages], [*pages, total + 1], strict=True):
+        start, end = left + 1, right - 1
+        if start <= end:
+            missing.append(str(start) if start == end else f"{start}–{end}")
+    if not missing:
+        return f"共 {total} 页，每页均有已保存文字。"
+    listed = "、".join(missing[:8])
+    more = f"（共 {len(missing)} 段，仅列前 8 段）" if len(missing) > 8 else ""
+    return f"共 {total} 页，第 {listed} 页{more}没有已提取的文字。"
+
+
 def _format_reference(
     attachment: _Attachment, blocks: Iterable[tuple[int, _Block]], limit: int,
-) -> str:
-    heading = json.dumps({
+    *, saved_blocks: list[_Block], start_offset: int = 0,
+) -> tuple[str, tuple[int, int] | None]:
+    metadata = {
         "attachment_id": attachment.id,
         "filename": attachment.filename[:180],
         "extraction_truncated": attachment.truncated,
-    }, ensure_ascii=False)
+    }
+    if attachment.filename.lower().endswith(".pdf"):
+        metadata["page_coverage"] = _pdf_coverage(saved_blocks)
+    heading = json.dumps(metadata, ensure_ascii=False)
     lines = [heading]
     remaining = limit - len(heading)
     omitted = "\n[部分内容未展示]"
+    cursor = None
     for number, block in blocks:
         location = f"\n[片段 {number}"
         if block["page"] is not None:
@@ -286,14 +314,17 @@ def _format_reference(
         text_budget = remaining - len(location) - len(omitted)
         if text_budget <= 0:
             lines.append(omitted)
+            cursor = (number, start_offset)
             break
-        body = block["text"]
+        body = block["text"][start_offset:]
         lines.append(location + body[:text_budget])
         if len(body) > text_budget:
             lines.append(omitted)
+            cursor = (number, start_offset + text_budget)
             break
         remaining -= len(location) + len(body)
-    return "".join(lines)
+        start_offset = 0
+    return "".join(lines), cursor
 
 
 def _matching_blocks(blocks: list[_Block], read: _Read) -> Iterable[tuple[int, _Block]]:
@@ -350,7 +381,10 @@ def _render_references(
                 selected = list(selected)
                 if not selected:
                     continue
-            sections.append(_format_reference(attachment, selected, budget // len(group) - 2))
+            section, _ = _format_reference(
+                attachment, selected, budget // len(group) - 2, saved_blocks=saved,
+            )
+            sections.append(section)
             rendered.append(read)
     return "\n\n".join(sections)[:MAX_CONTEXT_CHARS], tuple(rendered)
 
@@ -402,6 +436,41 @@ def resolve_attachment_context(
         fresh_reads=valid_fresh,
         carried_reads=tuple(read for read in valid_combined if read in carried_reads),
     )
+
+
+def read_authorized_excerpt(
+    session_id: str, user_id: str, context: AttachmentContext, attachment_id: str,
+    start_block: int, count: int, start_offset: int = 0,
+) -> dict[str, object]:
+    """Read a bounded range of a document that this turn actually referenced."""
+    if attachment_id not in {r.attachment_id for r in (*context.fresh_reads, *context.carried_reads)}:
+        return {"status": "unavailable", "reason": "附件不属于本轮可读资料。"}
+    if start_offset < 0:
+        return {"status": "invalid_range", "reason": "片段内字符偏移从 0 计。"}
+    if start_block < 1 or not 1 <= count <= _MAX_READ_BLOCKS:
+        return {"status": "invalid_range", "reason": "起始片段从 1 计，每次最多读取 8 个片段。"}
+    with SessionLocal() as db:
+        row = db.execute(_scoped_attachments(session_id, user_id).with_only_columns(
+            ChatAttachment.filename, ChatAttachment.truncated,
+        ).where(ChatAttachment.id == attachment_id)).one_or_none()
+    if row is None:
+        return {"status": "unavailable", "reason": "附件已不可读。"}
+    blocks = _load_blocks(session_id, user_id, {attachment_id}).get(attachment_id, [])
+    numbered = list(enumerate(blocks[start_block - 1:start_block - 1 + count], start_block))
+    if not numbered:
+        return {"status": "empty_range", "total_blocks": len(blocks)}
+    if start_offset and start_offset >= len(numbered[0][1]["text"]):
+        return {"status": "invalid_range", "reason": "字符偏移超出起始片段的正文范围。"}
+    content, cursor = _format_reference(
+        _Attachment(attachment_id, row.filename, row.truncated), numbered, MAX_CONTEXT_CHARS,
+        saved_blocks=blocks, start_offset=start_offset,
+    )
+    last_block = numbered[-1][0]
+    if cursor is None and last_block < len(blocks):
+        cursor = (last_block + 1, 0)
+    return {"status": "ok", "text": attachment_reference_section(content),
+            "next": {"start_block": cursor[0], "start_offset": cursor[1]} if cursor else None,
+            "total_blocks": len(blocks), "extraction_truncated": row.truncated}
 
 
 def build_attachment_context(

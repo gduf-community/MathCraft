@@ -288,6 +288,8 @@ def test_short_window_summary_survives_reopening_and_switching_chat_mode(
             summary_requests.append((route, body["messages"][1:]))
             return _completion(body["model"], text=json.dumps({"summary": summary}))
         if "query_data" in tools:
+            if body["messages"][-1]["role"] == "tool":
+                return _completion(body["model"], tool=("finish_data", {"result_ids": []}))
             data_inputs.append(json.loads(current_input))
             return _completion(body["model"], tool=("query_data", {
                 "queries": [{"entity": "papers", "aggregate": "count", "selection": {}}],
@@ -355,7 +357,7 @@ def test_short_window_summary_survives_reopening_and_switching_chat_mode(
 
     case = capture.case("compacted-http-conversation", "conversation", "Explain equations")
     assert [span.name for span in case.trajectory if span.kind == "tool"] == [
-        "answer_from_material", "answer_from_material", "query_data",
+        "answer_from_material", "answer_from_material", "query_data", "finish_data",
     ]
     assert all(turn.span_ids for turn in case.turns if turn.role == "assistant")
     assert all(span.name != "context_compaction" for span in case.trajectory)

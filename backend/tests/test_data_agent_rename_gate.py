@@ -117,12 +117,13 @@ def test_rename_rechecks_owner_before_and_after_lock(owner, db, monkeypatch, at_
     else:
         transfer()
 
-    reply = data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
-
-    assert reply == "已把 1 份试卷改名为「新名称」。"
-    _assert_names({rows[0].id: "新名称", target_id: "原名 1"})
+    with pytest.raises(AppError) as error:
+        data_agent.execute_confirmed(db, owner, confirm_id, True, session_id=SESSION_ID)
+    assert error.value.code == "DATA_TARGET_CONFLICT"
+    assert db.get(ChatApproval, confirm_id).status == "pending"
+    _assert_names({rows[0].id: "原名 0", target_id: "原名 1"})
     with SessionLocal() as reader:
-        assert reader.get(Paper, target_id).owner_id == other_id
+        assert reader.get(Paper, target_id).owner_id == (owner.id if at_lock else other_id)
 
 
 def test_rename_commit_failure_rolls_back_entire_batch(owner, db, monkeypatch, isolated_redis):

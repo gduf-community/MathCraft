@@ -66,8 +66,8 @@ def main() -> int:
         "确认原题缺额时提交 `original_shortage_confirmation`，包含当前卡片的 `message_id` 和 `choice`。"
         "旧页面仅发送确认文字时返回 `409 CHAT_ORIGINAL_SHORTAGE_REQUIRED`，提示刷新后重新确认。"
         "过期卡片返回 `409 CHAT_ORIGINAL_SHORTAGE_STALE`，相同 `request_id` 重放返回已接受的回执。",
-        "本轮取材选择与文字要求冲突时返回 `done=false` 和空题目列表，"
-        "保留题型、数量和难度。用户可用文字回复，也可仅发送包含新 `request_id`、"
+        "本轮文字中的取材要求互相冲突时返回 `done=false` 和空题目列表，"
+        "保留题型、数量和难度。当前工作台用文字回复；旧客户端兼容仅发送包含新 `request_id`、"
         "`source_clarification_id` 和 `source_mode` 的 JSON。"
         "`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，"
         "会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。"
@@ -102,31 +102,26 @@ def main() -> int:
         " `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。",
         "题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。",
         "参见[单题对话修订设计](design/单题对话修订设计.md)。",
-        "图片与数据操作确认的契约和边界见",
-        "[智能体对话与任务设计](design/对话四模式与主线整合.md)。\n\n",
+        "数据查询结果保留稳定序号和原任务 ID，可在有效期内续读。",
+        "写预览包含逐项目标、预期值和版本；确认后可重读原任务回执。参见",
+        "[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。\n\n",
         "扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，",
         "文档重新处理请求可提交 `source`，`original` 重解析原文，"
         "`simplified` 仅用已发布的扫描件原文生成简化稿。省略请求体沿用完整入库。"
         "接口返回 `202` 后可轮询文档详情。"
         "检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。",
         "聊天出题支持 `original`、`variant_data`、`variant_context`、`new`，",
-        "取材意图可用文字表达或随消息提交 `source_mode`。结果提供 `classification` 和 `provenance`。",
+        "在聊天正文里表达取材要求。结果提供 `classification` 和 `provenance`。",
         "变式与全新命题使用完整母题，简化稿辅助检索。聊天可补充附件题面或清晰的母题截图。",
         "缺母题时，用户可以调整范围或在聊天中确认仅按知识点创新。",
         "原题不足时，消息回执返回 `original_shortage`，会话详情通过消息 ID 恢复确认卡。",
         "出题回执返回已持久化的题目 ID。"
         "`GET /api/generate/batches/latest` 按当前资源权限恢复最近已提交批次，"
         "返回 `batch_id` 和 `questions`。无可恢复批次时分别返回 `null` 和空数组。\n\n",
-        "按章出题通过聊天正文表达，可指定章名、章号或整份教材，"
-        "以及每章最低题量、各题型数量、原题占比上限、允许的取材方式与详细解析。"
-        "后端固定已发布教材版本，在可核验的章界内取材。全书请求要求章目录完整。"
-        "消息响应、请求状态的 `result`、会话详情的助手消息和最近批次可返回 `chapter_delivery`。"
-        "其 `chapters` 按教材顺序列出 `chapter`（`id` 和 `title`）、`requested`、"
-        "`delivered`、`original`、`missing_types`、`reasons` 和 `complete`。"
-        "正常完成的零交付也可恢复分章报告。可按批次 ID 读取完整的已保存题目。分章题目提供 `target_chapter` 和实际 `source_mode`，"
-        "`provenance.section` 记录材料出处。`proof` 为独立证明题类型。"
-        "证明题评分服务不可用时，交卷返回 `503 PROOF_GRADING_UNAVAILABLE`，可重新提交。"
-        "参见[智能体对话与任务设计](design/对话四模式与主线整合.md#按章节规划出题)。\n\n",
+        "章名与章号是普通出题范围。旧批次若已有 chapter_delivery，历史助手消息、请求状态与最近批次仍可读回。"
+        "历史题目保留 target_chapter、实际 source_mode 和 provenance.section。"
+        "proof 为独立证明题类型。证明题评分服务不可用时返回 503 PROOF_GRADING_UNAVAILABLE，可重新提交。"
+        "参见[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。\n\n",
         "出题难度统一为低、中、高。旧值「地狱」按高档兼容，",
         "题目和收藏的高档筛选也包含历史地狱档题目。",
         "候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。",

@@ -151,6 +151,8 @@ class ChatHistoryMessageResponse(BaseModel):
     attachments: list[ChatAttachmentResponse] = Field(default_factory=list)
     original_shortage: OriginalShortage | None = Field(default=None, exclude_if=lambda v: v is None)
     chapter_delivery: ChapterDelivery | None = Field(default=None, exclude_if=lambda v: v is None)
+    mode: Literal["data"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    data_receipt: "ChatApprovalReceipt | None" = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ChatRetryableRequest(BaseModel):
@@ -207,7 +209,10 @@ class ChatMessageMetadata(BaseModel):
     source_clarification_id: UUID | None = None
     original_shortage_confirmation: ChatOriginalShortageConfirmation | None = None
     mode_suggestion_id: UUID | None = None
-    source_mode: SourceMode | None = None
+    source_mode: SourceMode | None = Field(
+        default=None, deprecated=True,
+        description="仅兼容绑定 source_clarification_id 的旧确认；普通消息不接受来源覆盖",
+    )
     message: str = Field(
         default="", max_length=2048, description="消息文本；发送附件、重试或提交结构化确认时可为空",
     )
@@ -219,6 +224,14 @@ class ChatMessageMetadata(BaseModel):
     mode: str = Field(default="generate")
     # 前端切换模式后的告知消息：只更新会话模式，不执行任何业务流程
     switch_only: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_implicit_source_override(cls, value: object) -> object:
+        """Ignore stale client dropdowns while accepting explicitly bound legacy decisions."""
+        if isinstance(value, dict) and not value.get("source_clarification_id"):
+            return {**value, "source_mode": None}
+        return value
 
     @field_validator("mode")
     @classmethod
@@ -278,17 +291,31 @@ class ChatMessageBody(ChatMessageMetadata):
         return self
 
 
+class ChatOperationTarget(BaseModel):
+    """The exact record and preconditions shown before a data mutation."""
+
+    id: str = Field(min_length=1, max_length=40)
+    expected_name: str
+    version: str = Field(min_length=1, max_length=128)
+    new_name: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class ChatOperationPreview(BaseModel):
     """已发布的操作确认预览。"""
 
     id: str
     action: Literal["delete", "update"]
+    operation: Literal["remove_record", "delete_paper", "remove_favorite", "rename_paper"] | None = None
     entity: str
     entity_label: str
     affected: int
     samples: list[str]
     explanation: str
     new_name: str | None = Field(default=None, description="改名时实际将写入的名称")
+    targets: list[ChatOperationTarget] = Field(default_factory=list)
+    task_id: str | None = None
+    session_id: str | None = None
+    expires_at: datetime | None = None
 
 
 class ChatConfirmResponse(BaseModel):
@@ -297,6 +324,28 @@ class ChatConfirmResponse(BaseModel):
     reply: str
     done: Literal[True] = True
     accepted: bool = Field(description="首次提交的审批决定")
+    confirm_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    task_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    targets: list[ChatOperationTarget] | None = Field(default=None, exclude_if=lambda v: v is None)
+    operation: Literal["remove_record", "delete_paper", "remove_favorite", "rename_paper"] | None = None
+    explanation: str = ""
+
+
+class ChatApprovalReceipt(BaseModel):
+    """Read-only view of the original task's pending or committed decision."""
+
+    confirm_id: str
+    task_id: str | None
+    session_id: str
+    targets: list[ChatOperationTarget]
+    reply: str
+    done: bool
+    accepted: bool | None
+    status: Literal["pending", "accepted", "rejected", "expired"]
+    expires_at: datetime
+    operation: Literal["remove_record", "delete_paper", "remove_favorite", "rename_paper"] | None = None
+    explanation: str = ""
 
 
 class ChatSavedQuestion(BaseModel):
@@ -350,12 +399,17 @@ class ChatRequestError(BaseModel):
     message: str
 
 
+DeliveryStatus = Literal["complete", "partial", "budget_exhausted", "waiting_input", "failed"]
+
+
 class ChatMessageResponse(BaseModel):
     """消息接口与状态查询共用的已发布回复。"""
 
     reply: str
     questions: list[ChatSavedQuestion | Question]
     done: bool
+    delivery_status: DeliveryStatus | None = Field(default=None, exclude_if=lambda v: v is None)
+    delivery_reason: str | None = None
     batch_id: str | None
     slot_state: dict[str, object]
     original_shortage: OriginalShortage | None = None

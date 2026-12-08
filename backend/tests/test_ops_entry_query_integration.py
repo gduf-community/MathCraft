@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 import conftest
 from app.db import SessionLocal, engine
 from app.models import OpsRun
-from app.services.rag import chat_flow
+from app.services.rag import question_gen
 from test_admin import admin_headers
 from test_generation_runs import post_chat, records
 from test_generation_runs import resources as resources
@@ -98,14 +98,14 @@ def test_chat_publishes_completed_runs_to_admin_queries(
     client, teacher, resources, db, monkeypatch,
 ):
     headers = admin_headers(client, db)
-    original = chat_flow.generate_questions
+    original = question_gen.generate_questions
     seen = []
 
     def generate(*args, **kwargs):
         seen.append(query_actual(client, headers, "running").run_id)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200, response.text
     assert len(seen) == 1
@@ -124,8 +124,9 @@ def test_actual_failure_is_queryable_without_exception_body(
     def reject(*args, **kwargs):
         raise ValueError("synthetic-private-generation-fault")
 
-    monkeypatch.setattr(chat_flow, "generate_questions", reject)
+    monkeypatch.setattr(question_gen, "generate_questions", reject)
     response = post_chat(client, teacher, resources)
+    assert response.status_code == 200, response.text
     assert "synthetic-private-generation-fault" not in response.text
     row = query_actual(client, headers, "failed")
     assert row.error_code == "GENERATION_ERROR"
@@ -136,7 +137,7 @@ def test_actual_chat_cancel_remains_running_until_ack_then_is_queryable(
     client, teacher, resources, db, monkeypatch,
 ):
     headers = admin_headers(client, db)
-    original = chat_flow.generate_questions
+    original = question_gen.generate_questions
 
     def generate(*args, **kwargs):
         response = client.post(
@@ -146,7 +147,7 @@ def test_actual_chat_cancel_remains_running_until_ack_then_is_queryable(
         query_actual(client, headers, "running")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     assert post_chat(client, teacher, resources).status_code == 200
     row = query_actual(client, headers, "canceled")
     assert row.error_code == "USER_CANCELED" and row.delivered_count == 0

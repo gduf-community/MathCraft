@@ -1054,6 +1054,7 @@ import {
   readChatAttachment as readChatAttachmentApi,
   resolveQuestionRevision as resolveQuestionRevisionApi,
   sendChatMessage as sendChatMessageApi,
+  readChatConfirmation as readChatConfirmationApi,
 } from './chat'
 import type { ApiQuestionRevision, QuestionPreview } from './chat'
 
@@ -1065,8 +1066,8 @@ export type {
   ChatMessageResult,
   ChatSession,
   ChatTurnStatus,
+  ChatTurnError,
   OriginalShortageConfirmation,
-  PendingSourceClarification,
 } from './chat'
 
 export function mapQuestionRevision(revision: ApiQuestionRevision): QuestionRevision {
@@ -1111,6 +1112,9 @@ export function downloadChatAttachment(sessionId: string, attachment: ChatAttach
 }
 export function confirmChat(sessionId: string, confirmId: string, accepted: boolean, signal?: AbortSignal) {
   return confirmChatApi(sessionId, confirmId, accepted, signal)
+}
+export function readChatConfirmation(sessionId: string, confirmId: string, signal?: AbortSignal) {
+  return readChatConfirmationApi(sessionId, confirmId, signal)
 }
 export function getChatProgress(sessionId: string, signal?: AbortSignal) { return getChatProgressApi(sessionId, signal) }
 export function cancelChat(sessionId: string, requestId: string, signal: AbortSignal) {

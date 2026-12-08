@@ -149,6 +149,7 @@ def answer_question(
     *,
     user_id: str | None = None,
     images: list[str] | None = None,
+    image_filenames: tuple[str, ...] = (),
     attachment_context: str = "",
     material_source: RetrievalSource = "simplified",
     has_original: bool = False,
@@ -220,7 +221,7 @@ def answer_question(
         text = "\n\n".join(sections)
         def render(recent: list[dict]) -> list[TResponseInputItem]:
             messages = conversation_input(recent, text)
-            messages[-1] = sdk_runtime.user_input(text, images)
+            messages[-1] = sdk_runtime.user_input(text, images, image_filenames=image_filenames)
             return messages
 
         tools = make_tools(record_excerpt, tool_scope) if make_tools else []

@@ -2,7 +2,6 @@
 
 from typing import Literal
 
-from agents import function_tool
 from pydantic import BaseModel, Field
 
 from app.errors import AppError
@@ -47,23 +46,12 @@ class DataQuery(BaseModel):
                        "avg:difficulty_score", "max:difficulty_score", "min:difficulty_score"]
 
 
-@function_tool(failure_error_function=None)
-async def query_data(queries: list[DataQuery]) -> dict:
-    """查询本人收藏、自出题、试卷、空间，或教师所辖空间的学生作答。可合并至多三项统计。"""
-    if not 1 <= len(queries) <= 3:
-        raise AppError("DATA_QUERY", "每次可查询一至三类数据", 400)
-    parts = [{"entity": q.entity, "aggregate": q.aggregate, **q.selection.criteria(q.entity)}
-             for q in queries]
-    return parts[0] if len(parts) == 1 else {"entities": parts}
+Operation = Literal["remove_favorite", "remove_record", "delete_paper", "rename_paper"]
 
 
-@function_tool(failure_error_function=None)
-async def preview_data_change(
-    operation: Literal["remove_favorite", "remove_record", "delete_paper", "rename_paper"],
-    selection: Selection, new_name: str | None,
-) -> dict:
-    """按用户明确的写入意图预览取消收藏、移出记录、整卷删除或试卷改名，等待人工审批。"""
-    entity = "favorites" if operation == "remove_favorite" else "papers"
-    return {**selection.criteria(entity), "entity": entity,
-            "action": "update" if operation == "rename_paper" else "delete",
-            "mode": "paper" if operation == "delete_paper" else "record", "set_name": new_name}
+class ResultTarget(BaseModel):
+    """A displayed row and the name change requested for that individual row."""
+
+    position: int = Field(ge=1, le=1000)
+    expected_name: str | None = Field(default=None, max_length=128)
+    new_name: str | None = Field(default=None, max_length=128)

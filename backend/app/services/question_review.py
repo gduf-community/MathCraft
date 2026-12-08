@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from threading import Lock
-from typing import TypedDict, TypeVar
+from typing import Literal, TypedDict, TypeVar
 
 from agents import FunctionTool
 from agents.items import TResponseInputItem
@@ -37,7 +37,6 @@ from app.services.rag.original_source import (
     is_source_edit,
     matches_original,
     same_innovation_stem,
-    same_question_content,
 )
 from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EXPLAIN_SYSTEM
 from app.services.rag.question_gen import (
@@ -319,6 +318,9 @@ class ReviewStats:
     solved: int = 0
     rejections: dict[tuple[QuestionType, Difficulty], Counter[str]] = field(default_factory=dict)
     candidate_rejections: dict[str, str] = field(default_factory=dict)
+    delivery_status: Literal["complete", "partial", "budget_exhausted", "waiting_input"] = "complete"
+    delivery_reason: str | None = None
+    clarification: str | None = None
 
     def summary(self) -> str:
         parts = []
@@ -1632,37 +1634,36 @@ def _review_source_classification(
         candidate.options,
     ):
         return "变式选项缺失或不完整"
-    if not same_question_content(question.stem, question.options, candidate.stem, candidate.options):
-        if parent is not None:
-            exercise = parent
-        else:
-            assert provenance is not None
-            if params.target_chapter is not None:
-                _, exercises = _read_exercises(
-                    params, params.scope, None, cancel_check,
-                    chapter_original_blocks_fn=chapter_original_blocks_fn,
-                )
-            else:
-                blocks = run_checked(
-                    cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
-                    source="original", source_version=provenance.source_version,
-                )
-                exercises = extract_source_exercises(
-                    blocks, params.scope, lambda: check_cancellation(cancel_check),
-                    complete_document=True,
-                )
-            exercise = next(
-                (item for item in exercises if item.item.reason is None
-                 and item.item.provenance == provenance), None,
+    if parent is not None:
+        exercise = parent
+    else:
+        assert provenance is not None
+        if params.target_chapter is not None:
+            _, exercises = _read_exercises(
+                params, params.scope, None, cancel_check,
+                chapter_original_blocks_fn=chapter_original_blocks_fn,
             )
-        if exercise is not None and matches_original(candidate, exercise):
-            return "变式与原题相同"
-        if exercise is None or not is_source_variant(
-            candidate, exercise, api_key, cancel_check,
-            "variant_context" if params.source_mode == "variant_context" else "variant_data",
-        ):
-            candidate.classification, candidate.provenance = "innovative", None
-            return "无法核对变式出处" if requires_variant else None
+        else:
+            blocks = run_checked(
+                cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
+                source="original", source_version=provenance.source_version,
+            )
+            exercises = extract_source_exercises(
+                blocks, params.scope, lambda: check_cancellation(cancel_check),
+                complete_document=True,
+            )
+        exercise = next(
+            (item for item in exercises if item.item.reason is None
+             and item.item.provenance == provenance), None,
+        )
+    if exercise is not None and matches_original(candidate, exercise):
+        return "变式与原题相同"
+    if exercise is None or not is_source_variant(
+        candidate, exercise, api_key, cancel_check,
+        "variant_context" if params.source_mode == "variant_context" else "variant_data",
+    ):
+        candidate.classification, candidate.provenance = "innovative", None
+        return "无法核对变式出处" if requires_variant else None
     candidate.classification, candidate.provenance = "variant", provenance
     return None
 

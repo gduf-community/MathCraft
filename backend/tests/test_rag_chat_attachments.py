@@ -267,7 +267,6 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
     handle_turn, request_text, attachment_context, prior_scope, expected_scope, monkeypatch,
 ):
     user_message = f"{request_text}出 2 道中等难度计算题"
-    generated = []
 
     def extract_from_user(messages, **kwargs):
         assert messages[-1]["content"] == f"【当前用户消息】\n{user_message}"
@@ -277,29 +276,22 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
             "difficulty": "中",
         }
 
-    def generate(params, doc_name, **kwargs):
-        generated.append((params, kwargs))
-        return []
-
     monkeypatch.setattr(slots, "chat_json", extract_from_user)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
 
     result = handle_turn(
         "bank", "doc", "教材.pdf", user_message, [],
         {"scope": prior_scope, "source_mode": "variant_data"}, attachment_context=attachment_context,
     )
 
-    if not result["done"]:
-        assert result["slot_state"].get("scope", "") == prior_scope
     if expected_scope is None:
-        assert result["done"] is False
-        assert not generated
+        assert result["done"] is False and not result.get("generation_ready")
+        assert result["slot_state"].get("scope", "") == prior_scope
         return
 
-    assert result["done"] is True
-    (params, kwargs), = generated
-    assert params.scope == kwargs["scope"] == expected_scope
-    assert kwargs["attachment_context"] == attachment_context
+    assert result["generation_ready"]
+    params = result["generation_params"]
+    assert params.scope == expected_scope
+    assert result["generation_attachment_context"] == attachment_context
     question_type, = params.types
     assert question_type.type == QuestionType.compute
     assert question_type.count == 2
@@ -312,15 +304,12 @@ def test_attachment_scope_fallback_keeps_required_difficulty_gate(handle_turn, m
         "types": [{"type": "compute", "count": 2}],
     })
 
-    def unexpected_generation(*args, **kwargs):
-        pytest.fail("Missing user-supplied difficulty must prevent generation")
-
-    monkeypatch.setattr(chat_flow, "generate_questions", unexpected_generation)
     result = handle_turn(
         "bank", "doc", "教材.pdf", "按附件内容出 2 道计算题", [], {},
         attachment_context="附件中的例题、题型和难度：计算题，高难度。",
     )
     assert result["done"] is False
+    assert not result.get("generation_ready")
     assert "difficulty" not in result["slot_state"]
 
 
@@ -352,15 +341,8 @@ def test_attachment_scope_survives_clarification_with_validated_references(
         assert prompt.endswith("中等")
         return {"difficulty": "中"}
 
-    generated = []
-
-    def generate(params, doc_name, **kwargs):
-        generated.append((params.scope, kwargs["attachment_context"]))
-        return []
-
     monkeypatch.setattr(slots, "chat_json", slot_model)
     monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {"read_chat_attachment": []})
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     resolve = chat_attachment_context.resolve_attachment_context
     first_context = resolve("clarify", teacher_id, "request", first_message)
     first = handle_turn(
@@ -368,7 +350,7 @@ def test_attachment_scope_survives_clarification_with_validated_references(
         attachment_context=first_context,
     )
     assert first["done"] is False
-    assert not generated
+    assert not first.get("generation_ready")
     saved_slots = json.loads(json.dumps(first["slot_state"]))
     assert "ATTACHMENT-GROUNDING" not in json.dumps(saved_slots)
     assert not resolve("clarify", student_id, None, "中等", slot_state=saved_slots).text
@@ -381,24 +363,23 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     continued = handle_turn(
         "bank", "doc", "教材.pdf", "中等", history, saved_slots, attachment_context=followup,
     )
-    assert continued["done"] is True
-    (scope, generator_context), = generated
+    assert continued["generation_ready"]
+    scope = continued["generation_params"].scope
+    generator_context = continued["generation_attachment_context"]
     assert scope == "附件参考片段覆盖的知识点"
     assert "ATTACHMENT-GROUNDING" in generator_context
     assert len(generator_context) <= chat_attachment_context.MAX_CONTEXT_CHARS
-    assert continued["generation_attachment_context"] == generator_context
-    assert not resolve(
-        "clarify", teacher_id, None, "再继续", slot_state=continued["slot_state"],
-    ).text
-
     override = resolve("clarify", teacher_id, None, "改考导数，中等", slot_state=saved_slots)
     overridden = handle_turn(
         "bank", "doc", "教材.pdf", "改考导数，中等", history, saved_slots,
         attachment_context=override,
     )
-    assert overridden["done"] is True
-    assert generated[-1] == ("导数", "")
+    assert overridden["generation_ready"] and overridden["generation_params"].scope == "导数"
     assert overridden["generation_attachment_context"] == ""
+    assert chat_attachment_context.SCOPE_ATTACHMENT_REFERENCES not in overridden["slot_state"]
+    assert not resolve(
+        "clarify", teacher_id, None, "继续", slot_state=overridden["slot_state"],
+    ).text
 
 
 @pytest.mark.parametrize(
@@ -421,7 +402,7 @@ def test_attachment_scope_reaches_shortage_refill(
     client, teacher, resources, monkeypatch, mode, followup, expected_scope, selector,
 ):
     endpoint = f"/api/chat/sessions/{resources['session_id']}/messages"
-    first_message = "按附件内容出 2 道计算题"
+    first_message = ("按附件内容全新命题" if mode == "creative" else "按附件内容改数据") + "出 2 道计算题"
     attachment_text = "SCOPE-REFILL-GROUNDING"
     other_text = "ADDITIONAL-REFILL-GROUNDING"
     new_text = "FRESH-REFILL-GROUNDING"
@@ -435,25 +416,20 @@ def test_attachment_scope_reaches_shortage_refill(
         assert other_text not in prompt
         assert new_text not in prompt
         if prompt.endswith(first_message):
-            return {"types": [{"type": "compute", "count": 2}]}
+            return {"types": [{"type": "compute", "count": 2}],
+                    "source_mode": "new" if mode == "creative" else "variant_data"}
         assert prompt.endswith(followup)
         if expected_scope == "导数":
             return {"scope": "导数", "difficulty": "中"}
         return {"difficulty": "中"}
 
-    initial_calls = []
     refill_calls = []
-
-    def generate(params, _doc_name, **kwargs):
-        initial_calls.append((params.scope, kwargs["attachment_context"]))
-        return []
 
     def refill(params, _doc_name, **kwargs):
         refill_calls.append((params.scope, kwargs["attachment_context"]))
         return []
 
     monkeypatch.setattr(slots, "chat_json", slot_model)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", refill)
     monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {"read_chat_attachment": []})
 
@@ -465,12 +441,11 @@ def test_attachment_scope_reaches_shortage_refill(
         ],
         data={"payload": json.dumps({
             "request_id": str(uuid4()), "mode": mode, "message": first_message,
-            "source_mode": "new" if mode == "creative" else "variant_data",
         })},
     )
     assert first.status_code == 200, first.text
     assert first.json()["done"] is False
-    assert not initial_calls
+    assert not refill_calls
     attachments = first.json()["user_message"]["attachments"]
     note_id, other_id = (item["id"] for item in attachments)
 
@@ -496,7 +471,8 @@ def test_attachment_scope_reaches_shortage_refill(
     else:
         second = client.post(endpoint, headers=teacher, json=followup_body)
     assert second.status_code == 200, second.text
-    (scope, generation_context), = initial_calls
+    assert len(refill_calls) >= 2
+    scope, generation_context = refill_calls[0]
     assert scope == expected_scope
     if selector:
         assert attachment_text not in generation_context
@@ -518,7 +494,7 @@ def test_source_selection_restores_attachment_scope_and_parent(
     parent = "已知 f(x)=x^2+2x，求 f'(2)。"
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "types": [{"type": "compute", "count": 2, "difficulty": "中"}],
-        "source_mode": "variant_context", "scope": scope,
+        "source_mode": "conflict", "scope": scope,
     }})
     generation_calls = []
 
@@ -529,15 +505,14 @@ def test_source_selection_restores_attachment_scope_and_parent(
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": "generate", "confidence": "high",
     })
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", generate)
     first = client.post(
         f"{base}/messages", headers=teacher,
         files={"files": ("exercise.md", parent.encode(), "text/markdown")},
         data={"payload": json.dumps({
-            "request_id": str(uuid4()), "source_mode": "original", "mode": "generate",
-            "message": "按附件内容出两道中等计算题，换背景" if scope is None
-            else "以附件例题为母题，出两道中等导数计算题，换背景",
+            "request_id": str(uuid4()), "mode": "generate",
+            "message": "按附件内容出两道中等计算题，必须保留原题不变又必须换背景" if scope is None
+            else "以附件例题为母题，出两道中等导数计算题，必须保留原题不变又必须换背景",
         })},
     )
     assert first.status_code == 200, first.text
@@ -556,7 +531,7 @@ def test_source_selection_restores_attachment_scope_and_parent(
         assert params.source_mode == "variant_context"
         assert sum(group.count for group in params.types) == 2
         assert "exercise.md" in materials and parent in materials
-    assert not selected.json()["slot_state"].get(chat_attachment_context.SCOPE_ATTACHMENT_REFERENCES)
+    assert not selected.json()["done"]  # No candidates; the task can be resumed.
 
 
 @pytest.mark.parametrize(("mode", "transcribed"), [
@@ -577,7 +552,7 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
         with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as received:
             assert received.convert("RGB").tobytes() == image.tobytes()
         result = {"types": [{"type": "blank", "count": 1}], "difficulty": "低",
-                  "scope": "加法", "image_note": "一道加法填空题"}
+                  "scope": "加法", "image_note": "一道加法填空题", "source_mode": mode}
         if transcribed:
             result["image_exercise"] = stem
         return {"requirements": result}
@@ -595,19 +570,21 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
         prompts.append(messages[-1]["content"])
         return stream(messages, **kwargs)
 
-    def initial(*args, **kwargs):
-        nominate_from_material(*args, **kwargs)
-        return []  # Force the HTTP delivery path to request a replacement.
+    attempts = []
+
+    def nominate(*args, **kwargs):
+        result = nominate_from_material(*args, **kwargs)
+        attempts.append(None)
+        return [] if len(attempts) == 1 else result
 
     monkeypatch.setattr(llm, "chat_stream", capture)
-    monkeypatch.setattr(chat_flow, "generate_questions", initial)
-    monkeypatch.setattr(question_gen, "generate_questions", nominate_from_material)
+    monkeypatch.setattr(question_gen, "generate_questions", nominate)
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [])
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *a, **kw: [])
     response = client.post(f"/api/chat/sessions/{resources['session_id']}/messages", headers=teacher,
                            files={"files": ("parent.png", png.getvalue(), "image/png")},
-                           data={"payload": json.dumps({"mode": "generate", "source_mode": mode,
-                                 "request_id": str(uuid4()), "message": "根据截图出题"})})
+                           data={"payload": json.dumps({"mode": "generate",
+                                 "request_id": str(uuid4()), "message": "根据截图" + ("全新命题" if mode == "new" else "换背景出题")})})
     assert response.status_code == 200, response.text
     body = response.json()
     if transcribed:
@@ -633,13 +610,13 @@ def test_screenshot_context_follows_explicit_turn_changes(
     Image.new("RGB", (120, 36), "white").save(png, format="PNG")
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "types": [{"type": "blank"}], "difficulty": "低", "image_exercise": stem,
-        "image_note": "截图里的加法题",
+        "image_note": "截图里的加法题", "source_mode": "new",
     }})
     base = f"/api/chat/sessions/{resources['session_id']}"
     first = client.post(f"{base}/messages", headers=teacher,
                         files={"files": ("exercise.png", png.getvalue(), "image/png")},
-                        data={"payload": json.dumps({"mode": "generate", "source_mode": "new",
-                              "request_id": str(uuid4()), "message": "根据截图出低难填空题"})})
+                        data={"payload": json.dumps({"mode": "generate",
+                              "request_id": str(uuid4()), "message": "根据截图全新命题，出低难填空题"})})
     assert first.status_code == 200, first.text
     assert first.json()["slot_state"]["image_exercise"] == stem
     assert first.json()["slot_state"]["screenshot_scope"] == first.json()["user_message"]["id"]
@@ -655,7 +632,6 @@ def test_screenshot_context_follows_explicit_turn_changes(
         seen.append((params.scope, kwargs["attachment_context"], kwargs["directive"]))
         return []
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", generate)
     continued = client.post(f"{base}/messages", headers=teacher, json={"message": followup})
     assert continued.status_code == 200, continued.text
@@ -672,6 +648,7 @@ def test_screenshot_context_follows_explicit_turn_changes(
         assert actual_scope == scope
         assert (stem in materials) == use_image
         assert ("截图里的加法题" in directive) == use_image
-    assert "image_exercise" not in continued.json()["slot_state"]
+    assert not continued.json()["done"]
+    assert bool(continued.json()["slot_state"].get("image_exercise")) == use_image
     if followup == "一道":
         assert continued.json()["slot_state"].get("scope") != scope

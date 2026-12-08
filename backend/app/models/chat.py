@@ -66,6 +66,8 @@ class ChatMessage(Base):
     question_revision_json: Mapped[str | None] = mapped_column(Text)
     original_shortage_json: Mapped[str | None] = mapped_column(Text)
     chapter_delivery_json: Mapped[str | None] = mapped_column(Text)
+    mode: Mapped[str | None] = mapped_column(String(16))
+    data_receipt_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     context_included: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=true(),
     )

@@ -1,8 +1,7 @@
 """数据管理按账号归属和白名单查询，写操作由原会话审批冻结目标。"""
-import re
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
 
+from pydantic import ValidationError
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
@@ -11,188 +10,18 @@ from app.models import (
     ChatMessage,
     ChatSession,
     Favorite,
-    FavoriteGroup,
     Paper,
-    PaperAttempt,
-    Question,
-    SpaceMember,
-    StudySpace,
     User,
 )
 from app.models.base import new_id, utcnow
-from app.schemas.api import ChatConfirmResponse
-from app.schemas.question import normalize_difficulty
+from app.schemas.api import ChatConfirmResponse, ChatOperationTarget
 from app.services import papers
+from app.services.rag.data_rows import collect_rows as _collect_rows, row_limit as _row_limit
 from app.services.rag import data_approvals
 from app.services.paper_state import lock_paper
 
 ENTITY_LABELS = {"favorites": "题目收藏", "questions": "我出的题", "papers": "我的试卷",
                  "spaces": "学习空间", "attempts": "学生做题记录"}
-TYPE_LABELS = {"single": "单选", "multiple": "多选", "judge": "判断",
-               "blank": "填空", "compute": "计算", "proof": "证明", "essay": "简答"}
-
-
-def _stem_summary(stem: str, limit: int = 40) -> str:
-    """题干摘要：完整公式替换为占位符，避免截断撕裂 LaTeX 定界符导致渲染错乱。"""
-    text = re.sub(r"\$\$[\s\S]+?\$\$", "〔公式〕", stem)
-    text = re.sub(r"\$[^$\n]+?\$", "〔公式〕", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:limit]
-
-
-def _match(value, op: str, expected) -> bool:
-    """内存过滤：个人账号数据量小，取行后过滤，天然防注入。"""
-    if value is None:
-        return False
-    if op == "eq":
-        return str(value).lower() == str(expected).lower()
-    if op == "like":
-        return str(expected).lower() in str(value).lower()
-    try:
-        a, b = float(value), float(expected)
-    except (TypeError, ValueError):
-        return False
-    return {"gt": a > b, "lt": a < b, "ge": a >= b, "le": a <= b}.get(op, False)
-
-
-def _attempt_score(value: object) -> Decimal | None:
-    """Parse an exact, finite score for an attempt equality filter."""
-    try:
-        score = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return score if score.is_finite() else None
-
-
-def _row_limit(dsl: dict) -> int:
-    return min(max(int(dsl.get("limit") or 50), 1), 200)
-
-
-def _collect_rows(
-    db: Session, user: User, entity: str, dsl: dict, *, apply_limit: bool = True,
-) -> list[dict]:
-    """取完整所属集合后过滤、排序；聚合保留全集，明细与写预览才限量。"""
-    raw_filters = dsl.get("filters")
-    filters = raw_filters if isinstance(raw_filters, list) else []
-    rows: list[dict] = []
-    field_map: dict[str, str] = {}
-
-    if entity == "favorites":
-        q = (db.query(Favorite, Question, FavoriteGroup)
-             .join(Question, Favorite.question_id == Question.id)
-             .join(FavoriteGroup, Favorite.group_id == FavoriteGroup.id)
-             .filter(Favorite.user_id == user.id)
-             .order_by(Favorite.created_at.desc()))
-        for fav, question, group in q:
-            difficulty = normalize_difficulty(question.difficulty)
-            rows.append({
-                "id": fav.id,
-                "sort": question.difficulty_score,
-                "raw": {"type": question.type, "difficulty": difficulty,
-                        "knowledge_point": question.knowledge_point or "", "group": group.name,
-                        "difficulty_score": question.difficulty_score},
-                "cells": {"题目": _stem_summary(question.stem), "题型": TYPE_LABELS.get(question.type, question.type),
-                          "难度": difficulty, "知识点": question.knowledge_point or "—",
-                          "分组": group.name},
-            })
-        field_map = {"type": "type", "difficulty": "difficulty",
-                     "knowledge_point": "knowledge_point", "group": "group",
-                     "difficulty_score": "difficulty_score"}
-    elif entity == "questions":
-        q = (db.query(Question).filter(Question.created_by == user.id)
-             .order_by(Question.created_at.desc()))
-        for question in q:
-            difficulty = normalize_difficulty(question.difficulty)
-            rows.append({
-                "sort": question.difficulty_score,
-                "raw": {"type": question.type, "difficulty": difficulty,
-                        "knowledge_point": question.knowledge_point or "",
-                        "difficulty_score": question.difficulty_score},
-                "cells": {"题目": _stem_summary(question.stem), "题型": TYPE_LABELS.get(question.type, question.type),
-                          "难度": difficulty, "难度分": round(question.difficulty_score, 2),
-                          "知识点": question.knowledge_point or "—"},
-            })
-        field_map = {"type": "type", "difficulty": "difficulty", "knowledge_point": "knowledge_point",
-                     "difficulty_score": "difficulty_score"}
-    elif entity == "papers":
-        q = (db.query(Paper).filter(Paper.owner_id == user.id, Paper.deleted.is_(False))
-             .order_by(Paper.created_at.desc()))
-        for paper in q:
-            rows.append({
-                "id": paper.id,
-                "sort": paper.created_at,
-                "raw": {"name": paper.name, "status": paper.status},
-                "cells": {"试卷": paper.name, "状态": "已发布" if paper.status == "published" else "草稿",
-                          "题数": paper.question_count, "总分": paper.total_score},
-            })
-        field_map = {"name": "name", "status": "status"}
-    elif entity == "spaces":
-        if user.role == "teacher":
-            spaces = db.query(StudySpace).filter(StudySpace.creator_id == user.id).all()
-        else:
-            ids = [m.space_id for m in db.query(SpaceMember)
-                   .filter(SpaceMember.user_id == user.id).all()]
-            spaces = db.query(StudySpace).filter(StudySpace.id.in_(ids or ["-"])).all()
-        for space in spaces:
-            rows.append({
-                "sort": space.created_at,
-                "raw": {"name": space.name},
-                "cells": {"空间": space.name, "容量": space.capacity,
-                          "状态": "正常" if space.status == "active" else space.status},
-            })
-        field_map = {"name": "name"}
-    elif entity == "attempts":
-        if user.role != "teacher":
-            raise AppError("DATA_PERMISSION", "学生做题情况只有教师账号可以查看", status_code=403)
-        q = (db.query(PaperAttempt, Paper, User)
-             .join(Paper, PaperAttempt.paper_id == Paper.id)
-             .join(User, PaperAttempt.student_id == User.id)
-             .join(StudySpace, PaperAttempt.space_id == StudySpace.id)
-             .filter(StudySpace.creator_id == user.id)
-             .order_by(PaperAttempt.started_at.desc()))
-        for attempt, paper, student in q:
-            rows.append({
-                "sort": attempt.score if attempt.score is not None else -1,
-                "raw": {"paper": paper.name, "student": student.display_name,
-                        "status": attempt.status, "score": attempt.score},
-                "cells": {"学生": student.display_name, "试卷": paper.name,
-                          "状态": "已交卷" if attempt.status == "submitted" else "作答中",
-                          "得分": attempt.score if attempt.score is not None else "—",
-                          "总分": attempt.total_score},
-            })
-        field_map = {"paper": "paper", "student": "student", "status": "status", "score": "score"}
-    else:
-        raise AppError("DATA_ENTITY", "暂不支持查询这类数据", status_code=400)
-
-    for f in filters:
-        if not isinstance(f, dict):
-            continue
-        raw_key = field_map.get(str(f.get("field")))
-        if not raw_key:
-            continue
-        op = str(f.get("op") or "eq")
-        expected = f.get("value")
-        if raw_key == "difficulty" and isinstance(expected, str):
-            expected = normalize_difficulty(expected)
-        if entity == "attempts" and raw_key == "score" and op == "eq":
-            score = _attempt_score(expected)
-            rows = [row for row in rows if row["raw"][raw_key] == score] if score is not None else []
-        else:
-            rows = [r for r in rows if _match(r["raw"].get(raw_key), op, expected)]
-
-    order_by = str(dsl.get("order_by") or "none")
-    if order_by != "none":
-        descending = order_by.startswith("-")
-        field = order_by[1:] if descending else order_by
-        key = field_map.get(field)
-        if key is None:
-            raise AppError("DATA_ORDER", "该类数据不支持指定的排序字段", status_code=400)
-        rows.sort(key=lambda row: _num_or_str(row["raw"].get(key)), reverse=descending)
-    return rows[:_row_limit(dsl)] if apply_limit else rows
-
-
-def _num_or_str(value: object) -> tuple[bool, int | float | str]:
-    return value is not None, value if isinstance(value, (int, float)) else str(value or "")
 
 
 def _aggregate(rows: list[dict], aggregate: str) -> str:
@@ -229,6 +58,7 @@ def _preview(db: Session, user: User, entity: str, dsl: dict) -> tuple[list[str]
 
 def execute_data_plan(
     db: Session, user: User, dsl: dict, *, session_id: str | None = None,
+    task_id: str | None = None,
 ) -> dict:
     """Execute an account-scoped query or stage a write preview in the caller transaction."""
     if not isinstance(dsl, dict):
@@ -297,28 +127,65 @@ def execute_data_plan(
     if affected == 0:
         return {"reply": "没有找到符合条件的数据，无需执行该操作。", "questions": [], "done": True}
 
-    if action == "delete" and entity == "papers":
-        impact = (
-            "整卷删除：须先关闭试卷、停止所有发布空间的作答，且无正在批卷的作答。"
-            "删除后保留历史题目、作答、答案与成绩。"
-            if delete_mode == "paper" else
-            "移除组卷记录：已发布且仍有发布关系的试卷仅从组卷记录隐藏，"
-            "空间发布与历史作答继续保留；草稿等无有效发布的试卷按整卷删除处理，"
-            "须先关闭、停止所有发布空间的作答，且无正在批卷的作答，历史数据保留。"
-        )
-        explanation = f"{impact} {explanation}".strip()
-
     operation = data_approvals.FrozenOperation.model_validate({
         "action": action, "entity": entity, "target_ids": target_ids, "set_name": new_name,
         "mode": delete_mode, "samples": samples, "explanation": explanation,
+        "task_id": task_id,
     })
+    explanation = f"{data_approvals.operation_impact(operation)} {explanation}".strip()
+    operation = operation.model_copy(update={"explanation": explanation})
     preview = data_approvals.prepare_preview(db, user.id, session_id, operation)
-    verb = "删除" if action == "delete" else "改名"
+    verb = {"remove_favorite": "取消收藏", "remove_record": "移除组卷记录",
+            "delete_paper": "整卷删除", "rename_paper": "改名"}[data_approvals.operation_name(operation)]
     preview_text = (f"该操作将{verb} {affected} 条{ENTITY_LABELS.get(entity, entity)}记录，影响范围如下：\n"
                     + "\n".join(f"{i}. {s}" for i, s in enumerate(samples, 1))
                     + (f"\n（{explanation}）" if explanation else ""))
     return {"reply": preview_text, "questions": [], "done": False,
-            "confirm": preview.model_dump()}
+            "confirm": preview.model_dump(mode="json")}
+
+
+def prepare_target_change(
+    db: Session, user: User, session_id: str, task_id: str,
+    operation: str | dict, targets: list[dict],
+) -> dict:
+    """Stage explicitly selected, versioned targets without executing their changes."""
+    operations = {
+        "rename_paper": {"action": "update", "entity": "papers"},
+        "delete_paper": {"action": "delete", "entity": "papers", "mode": "paper"},
+        "remove_record": {"action": "delete", "entity": "papers", "mode": "record"},
+        "remove_favorite": {"action": "delete", "entity": "favorites"},
+    }
+    plan = operations.get(operation) if isinstance(operation, str) else operation
+    if not plan or not task_id or not 1 <= len(targets) <= 200:
+        return {"reply": "请明确操作、原任务和一至二百个目标。", "questions": [], "done": False}
+    try:
+        if plan.get("entity") == "favorites":
+            targets = [
+                {**target, "expected_name": data_approvals.snapshot_target(
+                    db, user.id, "favorites", str(target.get("id") or ""),
+                ).expected_name} if "expected_name" not in target else target
+                for target in targets
+            ]
+        frozen = [ChatOperationTarget.model_validate(target) for target in targets]
+        if any(target.new_name is not None and not target.new_name.strip() for target in frozen):
+            raise ValueError("新名称不能为空")
+        payload = data_approvals.FrozenOperation.model_validate({
+            **plan, "targets": frozen, "target_ids": [target.id for target in frozen],
+            "task_id": task_id,
+            "samples": [f"{target.id}：{target.expected_name}" for target in frozen[:5]],
+        })
+    except (ValidationError, ValueError):
+        return {"reply": "目标、原名、版本或逐项新名称不明确，请重新核对。",
+                "questions": [], "done": False}
+    preview = data_approvals.prepare_preview(db, user.id, session_id, payload)
+    return {"reply": (f"已冻结 {len(frozen)} 条记录的操作预览，请逐项核对后确认。\n"
+                      + preview.explanation),
+            "questions": [], "done": False, "confirm": preview.model_dump(mode="json")}
+
+
+def read_receipt(db: Session, user: User, session_id: str, confirm_id: str) -> dict:
+    """Read the original task receipt without executing an approval again."""
+    return data_approvals.read_receipt(db, user, session_id, confirm_id)
 
 
 def execute_confirmed(
@@ -354,16 +221,18 @@ def decide_operation(
             replied_at = decided_at + timedelta(microseconds=1)
             db.add_all([
                 ChatMessage(id=new_id("msg"), session_id=session_id, role="user",
-                            content="接受操作" if accepted else "拒绝操作", created_at=decided_at),
+                            content="接受操作" if accepted else "拒绝操作", created_at=decided_at,
+                            mode="data"),
                 ChatMessage(id=new_id("msg"), session_id=session_id, role="assistant",
-                            content=reply, created_at=replied_at),
+                            content=reply, created_at=replied_at, mode="data",
+                            data_receipt_json=data_approvals.receipt_payload(approval)),
             ])
             db.execute(update(ChatSession).where(ChatSession.id == session_id).values(
                 last_message_at=replied_at,
             ))
         else:
             reply = approval.receipt
-        receipt = ChatConfirmResponse(reply=reply, accepted=approval.status == "accepted")
+        receipt = data_approvals.confirmation_response(approval)
         db.commit()
         return receipt
     except BaseException:
@@ -372,6 +241,9 @@ def decide_operation(
 
 
 def _apply_operation(db: Session, user: User, payload: dict) -> str:
+    operation = data_approvals.FrozenOperation.model_validate(payload)
+    if operation.targets:
+        return _apply_frozen(db, user, operation)
     target_ids = payload["target_ids"]
     entity = payload["entity"]
     if entity == "favorites":
@@ -401,3 +273,42 @@ def _apply_operation(db: Session, user: User, payload: dict) -> str:
             paper.name = new_name
             renamed += 1
     return f"已把 {renamed} 份试卷改名为「{new_name}」。"
+
+
+def _apply_frozen(db: Session, user: User, operation: data_approvals.FrozenOperation) -> str:
+    """Lock and validate the complete frozen batch before changing any record."""
+    locked: dict[str, Paper | Favorite] = {}
+    for target in sorted(operation.targets, key=lambda item: item.id):
+        if operation.entity == "papers":
+            record = lock_paper(db, target.id)
+        else:
+            db.execute(update(Favorite).where(Favorite.id == target.id).values(
+                group_id=Favorite.group_id,
+            ), execution_options={"synchronize_session": False})
+            record = db.get(Favorite, target.id, populate_existing=True)
+        current = data_approvals.snapshot_target(db, user.id, operation.entity, target.id)
+        if current.version != target.version or current.expected_name != target.expected_name:
+            raise AppError("DATA_TARGET_CONFLICT", "目标名称或版本已变化，请重新查询并预览", 409)
+        if record is None:
+            raise AppError("DATA_TARGET_CONFLICT", "目标已变化，请重新查询并预览", 409)
+        locked[target.id] = record
+    for target in operation.targets:
+        record = locked[target.id]
+        if isinstance(record, Favorite):
+            db.delete(record)
+        elif operation.action == "update":
+            record.name = target.new_name or operation.set_name
+        else:
+            papers.delete_paper(db, record, operation.mode, commit=False)
+        db.flush()
+    count = len(locked)
+    if operation.entity == "favorites":
+        return f"已删除 {count} 条收藏记录。"
+    if operation.action == "update":
+        names = {target.new_name for target in operation.targets}
+        if len(names) == 1:
+            return f"已把 {count} 份试卷改名为「{next(iter(names))}」。"
+        return f"已按预览逐项修改 {count} 份试卷名称。"
+    if operation.mode == "paper":
+        return f"已整卷删除 {count} 份试卷，历史题目、作答、答案与成绩已保留。"
+    return f"已移除 {count} 份试卷的组卷记录；无有效发布的试卷按整卷删除，历史数据已保留。"

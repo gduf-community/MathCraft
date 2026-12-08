@@ -258,7 +258,10 @@ def test_confirmation_rechecks_ownership(owner, db):
     other = db.query(User).filter_by(account="student").one()
     db.get(Paper, paper_id).owner_id = other.id
     db.commit()
-    data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
+    with pytest.raises(AppError) as error:
+        data_agent.execute_confirmed(db, owner, confirm["id"], True, session_id=SESSION_ID)
+    assert error.value.code == "DATA_TARGET_CONFLICT"
+    assert db.get(ChatApproval, confirm["id"]).status == "pending"
     db.expire_all()
     assert not db.get(Paper, paper_id).deleted
 

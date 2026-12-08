@@ -1,10 +1,12 @@
 import type {
   ChatAttachment,
   ChatConfirm,
+  ChatDataOperation,
+  ChatDataReceipt,
+  ChatDataTarget,
   ChatMessage,
   ChatMode,
   ChatReply,
-  GenerationSourceMode,
   OriginalShortageChoice,
   Question,
 } from '../types'
@@ -56,7 +58,6 @@ export interface BackendChatDetail {
   pending_confirmation?: ChatConfirm | null
   pending_mode_switch?: ChatMode | null
   mode_suggestion_id?: string | null
-  pending_source_clarification?: PendingSourceClarification | null
   retryable_requests?: ApiRetryableChatRequest[]
   revision?: ApiQuestionRevision
 }
@@ -105,11 +106,6 @@ export interface ChatTurnError {
   message: string
 }
 
-export interface PendingSourceClarification {
-  id: string
-  choices: GenerationSourceMode[]
-}
-
 export interface OriginalShortageConfirmation {
   message_id: string
   choice: OriginalShortageChoice
@@ -117,7 +113,6 @@ export interface OriginalShortageConfirmation {
 
 export interface ChatMessageResult extends Omit<ChatReply, 'questions'> {
   mode_suggestion_id?: string | null
-  pending_source_clarification?: PendingSourceClarification | null
   assistant_message_id?: string | null
   questions: ApiQuestion[]
   revision?: ApiQuestionRevision
@@ -148,14 +143,12 @@ export async function sendChatMessage(
   options?: {
     retryOf?: string
     revisionVersion?: number
-    sourceMode?: GenerationSourceMode
-    sourceClarificationId?: string
     originalShortageConfirmation?: OriginalShortageConfirmation
     modeSuggestionId?: string
   },
 ): Promise<ChatMessageResult> {
   const {
-    retryOf, revisionVersion, sourceMode, sourceClarificationId, originalShortageConfirmation, modeSuggestionId,
+    retryOf, revisionVersion, originalShortageConfirmation, modeSuggestionId,
   } = options ?? {}
   const files = attachments.filter((attachment) => attachment instanceof File)
   const images = attachments.filter((attachment) => typeof attachment === 'string')
@@ -173,8 +166,6 @@ export async function sendChatMessage(
         })),
         mode,
         switch_only: switchOnly,
-        source_mode: sourceMode,
-        source_clarification_id: sourceClarificationId,
         original_shortage_confirmation: originalShortageConfirmation,
         mode_suggestion_id: modeSuggestionId,
         request_id: requestId,
@@ -226,17 +217,86 @@ export async function downloadChatAttachment(
   }
 }
 
+export interface ChatConfirmationResult extends Partial<ChatDataReceipt> {
+  reply: string
+  done: boolean
+}
+
+function isDataTarget(value: unknown): value is ChatDataTarget {
+  return value !== null && typeof value === 'object'
+    && 'id' in value && typeof value.id === 'string' && value.id.length > 0
+    && 'expected_name' in value && typeof value.expected_name === 'string'
+    && 'version' in value && typeof value.version === 'string' && value.version.length > 0
+    && (!('new_name' in value) || value.new_name === null || typeof value.new_name === 'string')
+}
+
+function isDataOperation(value: unknown): value is ChatDataOperation {
+  return value === 'remove_record' || value === 'delete_paper'
+    || value === 'remove_favorite' || value === 'rename_paper'
+}
+
+function confirmationResult(value: unknown, sessionId: string, confirmId: string, requireReceipt = false): ChatConfirmationResult {
+  const invalid = () => new ApiError('操作回执与当前审批不匹配，请重新读取状态', 'INVALID_CONFIRM_RESPONSE')
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw invalid()
+  if (!('reply' in value) || typeof value.reply !== 'string' || !('done' in value) || typeof value.done !== 'boolean') throw invalid()
+  const accepted = 'accepted' in value ? value.accepted : undefined
+  const confirm = 'confirm_id' in value ? value.confirm_id : undefined
+  const session = 'session_id' in value ? value.session_id : undefined
+  const task = 'task_id' in value ? value.task_id : undefined
+  const status = 'status' in value ? value.status : undefined
+  const expires = 'expires_at' in value ? value.expires_at : undefined
+  const operation = 'operation' in value ? value.operation : undefined
+  const explanation = 'explanation' in value ? value.explanation : undefined
+  let targets: ChatDataTarget[] | undefined
+  if ('targets' in value) {
+    if (!Array.isArray(value.targets) || !value.targets.every(isDataTarget)) throw invalid()
+    targets = value.targets
+  }
+  if ((accepted !== undefined && accepted !== null && typeof accepted !== 'boolean')
+    || (confirm !== undefined && confirm !== confirmId)
+    || (session !== undefined && session !== sessionId)
+    || (task !== undefined && task !== null && typeof task !== 'string')
+    || (status !== undefined && status !== 'pending' && status !== 'accepted' && status !== 'rejected' && status !== 'expired')
+    || (expires !== undefined && typeof expires !== 'string')
+    || (operation !== undefined && operation !== null && !isDataOperation(operation))
+    || (explanation !== undefined && explanation !== null && typeof explanation !== 'string')
+    || (requireReceipt && (confirm !== confirmId || session !== sessionId || !targets
+      || typeof status !== 'string' || typeof expires !== 'string'
+      || (value.done ? typeof accepted !== 'boolean' && !(status === 'expired' && accepted === null) : accepted !== null)))
+    || (!requireReceipt && (!value.done || accepted === null))) throw invalid()
+  return {
+    reply: value.reply, done: value.done,
+    accepted: typeof accepted === 'boolean' || accepted === null ? accepted : undefined,
+    confirm_id: typeof confirm === 'string' ? confirm : undefined,
+    session_id: typeof session === 'string' ? session : undefined,
+    task_id: typeof task === 'string' || task === null ? task : undefined,
+    targets,
+    status: status === 'pending' || status === 'accepted' || status === 'rejected' || status === 'expired' ? status : undefined,
+    expires_at: typeof expires === 'string' ? expires : undefined,
+    operation: isDataOperation(operation) ? operation : undefined,
+    explanation: typeof explanation === 'string' ? explanation : undefined,
+  }
+}
+
 export async function confirmChat(
   sessionId: string,
   confirmId: string,
   accepted: boolean,
   signal?: AbortSignal,
-): Promise<{ reply: string; done: boolean; accepted?: boolean }> {
-  return request(`/api/chat/sessions/${sessionId}/confirm`, {
+): Promise<ChatConfirmationResult> {
+  const result = await request<unknown>(`/api/chat/sessions/${sessionId}/confirm`, {
     method: 'POST',
     body: JSON.stringify({ confirm_id: confirmId, accepted }),
     signal,
   })
+  return confirmationResult(result, sessionId, confirmId)
+}
+
+export async function readChatConfirmation(
+  sessionId: string, confirmId: string, signal?: AbortSignal,
+): Promise<ChatConfirmationResult> {
+  const result = await request<unknown>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/confirm/${encodeURIComponent(confirmId)}`, { signal })
+  return confirmationResult(result, sessionId, confirmId, true)
 }
 
 export async function getChatProgress(

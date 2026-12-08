@@ -230,12 +230,18 @@ def test_confirm_reuses_only_approved_originals_from_same_scope(monkeypatch):
 
 
 def test_variant_refill_requires_explicit_confirmation_and_only_fills_deficit(monkeypatch):
-    first = Question(type="compute", stem="求 2+3。", classification="original")
-    variant = Question(type="compute", stem="求 3+4。", classification="variant")
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [
+        _block(0, "# 加法\n1. 求 $2+3$。", page=1),
+    ])
     params = GenerateParams(
         kb_id="bank", doc_id="doc", scope="加法", source_mode="original",
-        types=[TypeCount(type="compute", count=2)],
+        original_version="src-1", types=[TypeCount(type="compute", count=2)],
     )
+    originals = question_gen.generate_questions(params, "教材.pdf")
+    first, = originals
+    first.answer, first.analysis = "5", "两数相加得 5。"
+    variant = first.model_copy(update={"stem": "求 $3+4$。", "classification": "variant",
+                                       "id": "variant", "answer": "7", "analysis": "两数相加得 7。"})
     generated = []
 
     def refill(pending, *_args):
@@ -246,14 +252,17 @@ def test_variant_refill_requires_explicit_confirmation_and_only_fills_deficit(mo
         return candidates, ReviewStats()
 
     monkeypatch.setattr("app.services.question_delivery.MAX_REFILL_ROUNDS", 1)
-    with pytest.raises(question_gen.NeedConfirmError):
-        review_with_refill([first], params, 2, None, review, refill)
+    with pytest.raises(question_gen.NeedConfirmError) as caught:
+        review_with_refill(originals, params, 2, None, review, refill)
     assert generated == [("original", 1)]
     generated.clear()
     approved = params.model_copy(update={"original_shortage_choice": "fill_with_variants"})
-    result, _, groups = review_with_refill([first], approved, 2, None, review, refill)
+    result, _, groups = review_with_refill(
+        [], approved, 2, None, review, refill,
+        preapproved_originals=caught.value.approved_questions,
+    )
     assert [q.classification for q in result] == ["original", "variant"]
-    assert generated == [("original", 1), ("variant_data", 1)]
+    assert generated == [("variant_data", 1)]
     assert groups[0].missing == 0
 
 
@@ -261,14 +270,12 @@ def test_chat_shortage_choice_restores_original_params_without_retrieval(monkeyp
     initial = {"scope": "第三章", "source_mode": "original", "difficulty": "中",
                "types": [{"type": "compute", "count": 2}], "original_shortage_pending": True}
     slots = Mock(side_effect=AssertionError("explicit confirmation needs no slot model"))
-    generate = Mock(side_effect=AssertionError("confirmation reuses frozen originals"))
     begin = Mock()
     monkeypatch.setattr(chat_flow, "extract_slots", slots)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     result = chat_flow.handle_chat(
         "bank", "doc", "教材", "", [], initial, shortage_choice="fill_with_variants", on_generate=begin,
     )
-    assert result["done"]
+    assert result["generation_ready"] and result["questions"] == []
     assert not result["slot_state"].get("original_shortage_pending")
     params = begin.call_args.args[0]
     assert params.original_shortage_choice == "fill_with_variants"
@@ -452,6 +459,7 @@ def test_original_shortage_cannot_use_attachment_as_a_locatable_parent(monkeypat
             pending, "教材.pdf", existing_stems=stems,
             attachment_context="下列等式正确的是？\nA. $1+1=2$\nB. $1+1=3$",
         ),
+        preapproved_originals=[],
     )
 
     assert result == []
@@ -487,6 +495,31 @@ def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch, db
     assert stats.candidate_rejections[candidate.id] == "创新题与母题相同"
 
 
+def test_strategy_revision_to_mother_is_rechecked_even_without_review_repair(monkeypatch, db):
+    blocks = [_block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1)]
+    source, = extract_source_exercises(blocks, "", lambda: None, complete_document=True)
+    params = GenerateParams(
+        kb_id="bank", doc_id="doc", source_mode="new",
+        types=[TypeCount(type="single", count=1)],
+    )
+    monkeypatch.setattr(question_gen.llm, "chat_stream", Mock(return_value=iter([json.dumps({
+        "questions": [{"type": "single", "stem": "下列哪个结论成立？"}],
+    })])))
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", Mock(return_value=blocks))
+    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[]))
+    candidate, = question_gen.generate_questions(params, "教材.pdf")
+    revised = candidate.model_copy(deep=True, update={
+        "stem": source.stem, "options": source.options, "classification": "variant",
+    })
+    monkeypatch.setattr(question_review, "_check_candidate", Mock(return_value=None))
+    reviewed, stats = real_review(
+        db, "teacher", [revised], params.model_copy(update={"source_mode": "variant_data"}),
+        "教材.pdf", None, deduplicate=False,
+    )
+    assert reviewed == []
+    assert stats.candidate_rejections[candidate.id] == "变式与原题相同"
+
+
 def test_chat_excludes_existing_preview_when_first_selecting_original_candidates(monkeypatch):
     first = "求 $x+1=2$ 的解。"
     second = "求 $x+2=4$ 的解。"
@@ -494,12 +527,15 @@ def test_chat_excludes_existing_preview_when_first_selecting_original_candidates
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *_args, **_kwargs: [
         _block(0, f"# 第一章\n## 选择题\n1. {first}\nA. 1 B. 2\n2. {second}\nA. 1 B. 2", page=2),
     ])
+    begin = Mock()
     result = chat_flow.handle_chat(
         "bank", "doc", "教材.pdf", "取一道原题", [],
         {"scope": "第1章", "difficulty": "中", "types": [{"type": "single", "count": 1}]},
-        source_mode="original", extracted_slots={},
+        extracted_slots={"source_mode": "original"}, on_generate=begin,
         existing_questions=[ExistingQuestion.model_validate({
             "type": "single", "stem": first, "options": options,
         })],
     )
-    assert [question.stem for question in result["questions"]] == [second]
+    assert result["generation_ready"] and result["questions"] == []
+    delivered, _, _ = _deliver([], begin.call_args.args[0])
+    assert [question.stem for question in delivered] == [second]

@@ -245,6 +245,41 @@ class TypeCount(BaseModel):
     difficulty: Difficulty | None = None
 
 
+class RequestedType(BaseModel):
+    """A stated question type whose missing quota remains a follow-up."""
+
+    type: QuestionType
+    count: int | None = Field(default=None, ge=1, le=100)
+    difficulty: str | None = None
+
+
+class QuestionRequest(BaseModel):
+    """Partial natural-language requirements shared by every generation scope."""
+
+    types: list[RequestedType] | None = None
+    types_action: Literal["append", "replace"] | None = None
+    count: int | None = Field(default=None, ge=1, le=100)
+    difficulty: str | None = None
+    scope: str | None = None
+    mixed_difficulty: bool | None = None
+    image_note: str | None = None
+    image_exercise: str | None = Field(default=None, max_length=8000)
+    source_mode: Literal[
+        "original", "variant_data", "variant_context", "new", "conflict"
+    ] | None = None
+    allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    maximum_original_percent: int | None = Field(default=None, ge=0, le=100)
+    maximum_original_count: int | None = Field(default=None, ge=0)
+    clear_original_limits: list[Literal[
+        "maximum_original_percent", "maximum_original_count"
+    ]] | None = Field(
+        default=None,
+        description="仅本轮明确解除的原题上限；未提及或 null 保留旧值，同轮新数值优先。",
+    )
+    detailed_analysis: bool | None = None
+    constraints: list[str] | None = None
+
+
 class GenerateParams(BaseModel):
     kb_id: str
     doc_id: str
@@ -252,6 +287,10 @@ class GenerateParams(BaseModel):
     difficulty: Difficulty = Difficulty.mid
     # original=书中原题 variant_data=改数据 variant_context=改背景 new=全新题
     source_mode: SourceMode = "variant_data"
+    allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    maximum_original_percent: int | None = Field(default=None, ge=0, le=100)
+    maximum_original_count: int | None = Field(default=None, ge=0)
+    constraints: list[str] = Field(default_factory=list)
     allow_knowledge_only: bool = False
     original_shortage_choice: OriginalShortageChoice | None = None
     source_version: str | None = None

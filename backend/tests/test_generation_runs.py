@@ -16,8 +16,9 @@ from app.schemas.question import Question
 from app.services import generation, question_review
 from app.services.generation_lifecycle import GenerationRun, mark_active_unknown
 from app.services.ops_runs import RunLedger
-from app.services.rag import chat_flow, llm, question_gen, slots
+from app.services.rag import llm, question_gen, slots
 from conftest import create_bank, fake_question_chat_json
+from sdk_model_support import question_strategy_state
 
 
 @pytest.fixture
@@ -38,10 +39,11 @@ def resources(client, teacher, monkeypatch):
     def fake_generate(*args, **kwargs):
         data = fake_question_chat_json([{"content": "必须严格为 single；数量：2"}])
         count = sum(item.count for item in args[0].types)
-        return [Question.model_validate(item) for item in data["questions"][:count]]
+        return [Question.model_validate({
+            **item, "classification": "variant", "source_mode": args[0].source_mode,
+        }) for item in data["questions"][:count]]
 
     monkeypatch.setattr(question_gen, "generate_questions", fake_generate)
-    monkeypatch.setattr(chat_flow, "generate_questions", fake_generate)
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
         "intent": "generate", "confidence": "high",
     })
@@ -66,21 +68,34 @@ def post_chat(client, teacher, resources, **extra):
 
 @pytest.mark.parametrize("exception,code", [
     (llm.LLMError("synthetic-private-error"), "MODEL_ERROR"),
-    (question_gen.NeedConfirmError("单选题", 1, 2), "NEED_CONFIRM"),
+    pytest.param(None, "NEED_CONFIRM", id="exception1-NEED_CONFIRM"),
     (ValueError("synthetic-private-error"), "GENERATION_ERROR"),
     (RuntimeError("synthetic-private-error"), "EXECUTION_ERROR"),
 ])
 def test_confirmed_execution_errors_use_safe_classification(
-    client, teacher, resources, monkeypatch, exception, code,
+    client, teacher, resources, sdk_model, monkeypatch, exception, code,
 ):
-    def reject(*args, **kwargs):
-        raise exception
+    extra = {}
+    if exception is None:
+        monkeypatch.setattr(question_gen, "generate_questions",
+                            lambda *a, **kw: question_gen.OriginalCandidates(has_source=True))
+        sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+            "types": [{"type": "single", "count": 2, "difficulty": "中"}],
+            "scope": "导数", "source_mode": "original",
+        }})
+        extra["message"] = "出两道中等导数单选题，只取教材原题"
+    else:
+        def reject(*args, **kwargs):
+            raise exception
 
-    monkeypatch.setattr(chat_flow, "generate_questions", reject)
+        monkeypatch.setattr(question_gen, "generate_questions", reject)
     with TestClient(client.app, raise_server_exceptions=False) as http:
-        response = post_chat(http, teacher, resources)
+        response = post_chat(http, teacher, resources, **extra)
     assert response.status_code == (500 if code == "EXECUTION_ERROR" else 200)
     assert "synthetic-private-error" not in response.text
+    if code == "NEED_CONFIRM":
+        group, = response.json()["original_shortage"]["groups"]
+        assert (group["type"], group["requested"], group["available"]) == ("single", 2, 0)
     row, = records()
     assert row.status == "failed" and row.error_code == code
     assert row.delivered_count == 0 and row.batch_id is None
@@ -91,12 +106,12 @@ def test_text_generation_model_failure_can_retry_original_message(
     client, teacher, resources, monkeypatch,
 ):
     failed_id, retry_id = str(uuid4()), str(uuid4())
-    generate = chat_flow.generate_questions
+    generate = question_gen.generate_questions
 
     def reject(*args, **kwargs):
         raise llm.LLMError("synthetic-private-error")
 
-    monkeypatch.setattr(chat_flow, "generate_questions", reject)
+    monkeypatch.setattr(question_gen, "generate_questions", reject)
     failed = post_chat(client, teacher, resources, request_id=failed_id)
     assert failed.status_code == 200
     failure = failed.json()
@@ -111,7 +126,7 @@ def test_text_generation_model_failure_can_retry_original_message(
     assert retryable["user_message_id"] == original_id
     assert retryable["request_id"] == failed_id
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     retried = client.post(f"{base}/messages", headers=teacher, json={
         "request_id": retry_id, "retry_of": failed_id,
     })
@@ -124,8 +139,8 @@ def test_text_generation_model_failure_can_retry_original_message(
     ]
 
 
-def test_zero_review_result_keeps_existing_batch_behavior(
-    client, teacher, resources, monkeypatch,
+def test_zero_review_result_returns_rejections_to_strategy_and_exhausts_budget(
+    client, teacher, resources, sdk_model, monkeypatch,
 ):
     from collections import Counter
 
@@ -139,12 +154,21 @@ def test_zero_review_result_keeps_existing_batch_behavior(
     monkeypatch.setattr(question_review, "review_questions", reject)
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200
-    assert "缺额 2 道" in response.json()["reply"]
-    assert "题设不足" in response.json()["reply"]
+    result = response.json()
+    assert not result["done"] and result["questions"] == [] and result["batch_id"] is None
+    assert "预算" in result["reply"]
+    assert result["delivery_status"] == "budget_exhausted"
+    feedback = [question_strategy_state(call) for call in sdk_model.calls
+                if "question_strategy_step" in call.tools]
+    assert feedback[0]["approved"] == [] and feedback[0]["missing"] == 2
+    exhausted = feedback[-1]
+    assert exhausted["approved"] == [] and exhausted["missing"] == 2
+    group, = exhausted["groups"]
+    assert group["remaining_generations"] == 0
+    assert group["rejections"]["题设不足"] > 0
     row, = records()
     assert row.requested_count == 2 and row.delivered_count == 0
-    assert row.status == "failed"
-    assert row.error_code == "NO_PERSISTABLE_QUESTIONS"
+    assert row.status == "failed" and row.error_code == "GENERATION_ERROR"
 
 
 @pytest.mark.parametrize("stage,expected", [
@@ -218,13 +242,13 @@ def test_pause_request_is_not_terminal_until_executor_acknowledges(
         assert records()[0].status == "running"
 
     if phase == "generation":
-        original = chat_flow.generate_questions
+        original = question_gen.generate_questions
 
         def generate(*args, **kwargs):
             request_pause()
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(chat_flow, "generate_questions", generate)
+        monkeypatch.setattr(question_gen, "generate_questions", generate)
     else:
         def review(db, user_id, questions, *args, **kwargs):
             request_pause()

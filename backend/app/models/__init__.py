@@ -2,6 +2,7 @@
 from app.models.auth import AuthProof, AuthSession, EmailChange, RefreshUse
 from app.models.bank import Bank, BankMember, Document, DocumentChunk
 from app.models.chat import ChatApproval, ChatAttachment, ChatMessage, ChatRequest, ChatSession
+from app.models.data_result import DataResult, DataResultPosition
 from app.models.deletion import DeletionOperation
 from app.models.favorite import Favorite, FavoriteGroup
 from app.models.notification import Notification
@@ -25,7 +26,7 @@ __all__ = [
     "AuthProof", "AuthSession", "EmailChange", "RefreshUse",
     "Bank", "BankMember", "Document", "DocumentChunk",
     "ChatApproval", "ChatAttachment", "ChatMessage", "ChatRequest", "ChatSession",
-    "DeletionOperation",
+    "DataResult", "DataResultPosition", "DeletionOperation",
     "Favorite", "FavoriteGroup",
     "Notification",
     "OpsRun",

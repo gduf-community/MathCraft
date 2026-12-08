@@ -30,7 +30,9 @@ backend/
 │           ├── skills.py # 模式分发与领域执行上下文
 │           ├── sdk_runtime.py # Agents SDK 运行器和模型快照
 │           ├── sdk_tools.py   # 教材、附件、出题条件工具
-│           ├── sdk_data_tools.py # 受限数据查询与写预览工具
+│           ├── data_workflow.py  # 数据管理：多轮查询、附件、写预览与回执
+│           ├── data_results.py   # 限时查询快照与稳定序号
+│           ├── sdk_data_tools.py # 数据筛选和结果目标契约
 │           ├── sdk_validation_tools.py # Agents SDK 数学验算工具
 │           ├── material_retrieval.py # 预检与 SDK 共用的授权检索服务
 │           ├── chapter_material.py # 固定教材版本的章界、正文和检索范围
@@ -155,9 +157,11 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 按章请求由 SDK 提取逐章约束并规划，后端从固定的已发布原文核验章界和母题库存，校验并冻结计划，再在各章的范围内审核和补题。全书请求需要可核验的完整章目录。各组可使用不同取材方式，证明题以独立的 `proof` 类型参与出题、覆盖统计、组卷、批阅和导出。
 
-`GET /api/generate/batches/latest` 读取最近已提交批次。按章结果的 `chapter_delivery` 可从消息响应、请求状态、助手历史和最近批次读取。正常完成的零交付也保存分章报告。通用 `GET /api/questions` 可按 `batch_id` 读取题目及其目标章节和实际取材方式。清空走 `POST /api/questions/batch-delete`，沿用题目权限与引用保护。
+出题、知识答疑和数据管理由服务端意图分发，共享 SDK Runner。出题先收集自然语言要求，再根据候选审核结果决定取材和补题。详情见[通用 Agent 工作流设计](../docs/design/通用Agent工作流设计.md)。
 
-数据工具可查询授权实体或提供写操作预览。`chat_approvals` 将冻结的目标、账号、会话和五分钟有效期保存在 SQL 中。确认时，业务写入、首次决定和会话回执在同一事务提交。重试读取已提交回执，升级前的有效 Redis 凭证可在原期限内续接。[对话与任务设计](../docs/design/对话四模式与主线整合.md)
+`GET /api/generate/batches/latest` 读取最近已提交批次。旧批次已保存的 `chapter_delivery` 可从请求状态、助手历史和最近批次读回。新请求把章节作为普通范围，不再生成分章报告。通用 `GET /api/questions` 可按 `batch_id` 读取题目及其目标章节和实际取材方式。清空走 `POST /api/questions/batch-delete`，沿用题目权限与引用保护。
+
+数据工具可查询授权实体或提供写操作预览。`chat_approvals` 将逐项目标 ID、版本、预期原值、新值、账号、会话、原任务和五分钟有效期保存在 SQL 中。确认先核验整批目标，冲突拒绝整批；业务写入、首次决定和绑定具体消息的回执在同一事务提交。预览与回执区分取消收藏、移除组卷记录、整卷删除和改名，并说明历史保留影响。`GET /api/chat/sessions/{session_id}/confirm/{confirm_id}` 只读恢复原任务回执；历史消息从自己的 `mode`、`data_receipt_json` 恢复 `mode=data` 和 `data_receipt`，不依据会话当前模式推断。重复确认返回首次结果，升级前的有效 Redis 凭证可在原期限内续接。[通用 Agent 工作流设计](../docs/design/通用Agent工作流设计.md)
 
 `POST /api/export/docx` 要求登录，接收题目内容、标题、题型顺序及答案／解析开关，返回 DOCX 文件；只转换本次提交内容，不查询题库、保存试卷或调用模型。正文按题型分组、全卷连续编号，公式转 OMML，转换失败保留公式文本。字段限制、异常和验收标准见 [Word 导出说明](../docs/design/题目Word导出与公式呈现.md)，完整接口入口见 [API 文档](../docs/api.md)。
 
@@ -171,7 +175,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 迁移链保留正文证据版本 `j5e6f7a89012` 和出题运行版本 `k6f7a8b90123`，通过 `m8f9a0b12345` 与 ACID 分支汇合，再应用台账迁移 `n9a0b1c23456`。旧 V2 曾用与 ACID 相同的 `j5e6f7a8b901` 创建台账；已使用旧迁移或来源不明的数据库不得直接升级或仅覆盖版本标记，须先按[台账兼容性说明](../docs/design/运维后台运行台账基础.md#旧-v2-同号迁移的部署兼容性)核对结构与数据并制定修复方案。
 
-当前唯一迁移头 `retiregen20261204` 接在 `s4f5a6b78901` 之后。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
+当前唯一迁移头 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
 
 在 `backend/` 目录执行以下命令。`heads` 列出当前检出代码的迁移头，`current` 显示配置所指数据库已应用的迁移版本。升级完成后，两者应显示同一个版本。
 

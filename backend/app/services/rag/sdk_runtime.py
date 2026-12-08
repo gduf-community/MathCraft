@@ -16,7 +16,7 @@ from agents import (
     ModelSettings, ModelTracing, RunConfig, RunContextWrapper, RunHooks, Runner, RunResult, Tool,
     ToolsToFinalOutputResult,
 )
-from agents.exceptions import AgentsException
+from agents.exceptions import AgentsException, MaxTurnsExceeded, UserError
 from agents.items import ItemHelpers, TResponseInputItem
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.run_config import CallModelData, ModelInputData
@@ -39,6 +39,18 @@ class ContextLimitError(llm.LLMError):
 
     def __init__(self) -> None:
         super().__init__(llm.CONTEXT_LIMIT)
+
+
+class InvalidTermination(llm.LLMError):
+    """The model ended the turn without a validated business outcome."""
+
+    code = "invalid_termination"
+
+
+class TurnBudgetExceeded(llm.LLMError):
+    """The current workflow exhausted its model turns."""
+
+    code = "turn_budget_exceeded"
 
 
 CompactContext = Callable[
@@ -181,14 +193,21 @@ class _ModelInputFilter:
         return projected
 
 
-def user_input(text: str, images: list[str] | None) -> TResponseInputItem:
-    """Build a multimodal SDK message without changing the original attachment order."""
+def user_input(
+    text: str, images: list[str] | None, *, image_filenames: tuple[str, ...] = (),
+) -> TResponseInputItem:
+    """按上传顺序组装图片，可选的等长文件名元组逐图标注。"""
+    if image_filenames and len(image_filenames) != len(images or ()):
+        raise ValueError("图片与文件名数量不一致")
     if not images:
         return {"role": "user", "content": text}
     parts: ResponseInputMessageContentListParam = [
         {"type": "input_text", "text": text},
     ]
-    for image in images:
+    for index, image in enumerate(images):
+        if image_filenames:
+            label = json.dumps(image_filenames[index], ensure_ascii=False)
+            parts.append({"type": "input_text", "text": f"上传图片 {index + 1} 的文件名：{label}"})
         parts.append({"type": "input_image", "detail": "auto", "image_url": image})
     return {"role": "user", "content": parts}
 
@@ -224,6 +243,10 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
                     previous_response_id=previous_response_id, conversation_id=conversation_id,
                     prompt=prompt,
                 )
+                if options.parallel_tool_calls is False and sum(
+                    item.type == "function_call" for item in response.output
+                ) > 1:
+                    raise InvalidTermination("模型未返回唯一的工具操作")
                 if self.input_filter is not None:
                     self.input_filter.calibrate(response.usage.input_tokens)
                 return response
@@ -299,15 +322,20 @@ async def _run_turn(
     agent: Agent, input_items: str | list[TResponseInputItem],
     cancel_check: Callable[[], None] | None, *,
     input_filter: _ModelInputFilter | None = None, evaluation: bool = True,
+    max_turns: int = 5,
 ) -> RunResult:
     if not evaluation or not capture_enabled():
-        return await _execute_turn(agent, input_items, cancel_check, input_filter=input_filter)
+        return await _execute_turn(
+            agent, input_items, cancel_check, input_filter=input_filter, max_turns=max_turns,
+        )
     from app.evaluation.sdk_capture import EvaluationHooks, captured_agent, is_cancellation, snapshot
 
     text, images = snapshot({"instructions": agent.instructions, "messages": input_items})
     span = start_span("agent", agent.name, text, image_count=images)
     if span is None:
-        return await _execute_turn(agent, input_items, cancel_check, input_filter=input_filter)
+        return await _execute_turn(
+            agent, input_items, cancel_check, input_filter=input_filter, max_turns=max_turns,
+        )
     with span_parent(span):
         hooks = EvaluationHooks(cancel_check)
         if input_filter is not None:
@@ -330,7 +358,7 @@ async def _run_turn(
         try:
             result = await _execute_turn(
                 captured_agent(agent), input_items, cancel_check, hooks,
-                input_filter=input_filter,
+                input_filter=input_filter, max_turns=max_turns,
             )
         except BaseException as exc:
             finish_span(span, None, status="canceled" if is_cancellation(exc) else "error")
@@ -343,10 +371,10 @@ async def _run_turn(
 async def _execute_turn(
     agent: Agent, input_items: str | list[TResponseInputItem],
     cancel_check: Callable[[], None] | None, hooks: RunHooks | None = None, *,
-    input_filter: _ModelInputFilter | None = None,
+    input_filter: _ModelInputFilter | None = None, max_turns: int = 5,
 ) -> RunResult:
     run = Runner.run(
-        agent, input_items, max_turns=5,
+        agent, input_items, max_turns=max_turns,
         hooks=hooks or (_CancellationHooks(cancel_check) if cancel_check is not None else None),
         run_config=RunConfig(
             tracing_disabled=True, trace_include_sensitive_data=False,
@@ -375,9 +403,11 @@ def run_agent(
     api_key: str | None, tools: list[FunctionTool], *, terminal_tools: list[str] | None = None,
     max_output_tokens: int | None = None, cancel_check: Callable[[], None] | None = None,
     first_tool: str | None = None, temperature: float | None = None,
+    max_turns: int = 5, accept_terminal: Callable[[object], bool] | None = None,
 ) -> object:
     """Return the validated terminal tool result, or a conversational text answer."""
     terminal_names = frozenset(terminal_tools or ())
+    tools_ran = False
 
     async def invoke(runtime: llm.LlmRuntime) -> object:
         terminal_outputs: list[object] = []
@@ -385,11 +415,15 @@ def run_agent(
         def finish_on_tool(
             _context: RunContextWrapper, results: list[FunctionToolResult],
         ) -> ToolsToFinalOutputResult:
+            nonlocal tools_ran
+            tools_ran = tools_ran or bool(results)
             terminal = [result for result in results if result.tool.name in terminal_names]
             if not terminal:
                 return ToolsToFinalOutputResult(is_final_output=False)
-            if len(terminal) != 1:
-                raise llm.LLMError("模型未返回唯一的工具操作")
+            if len(results) != 1:
+                raise InvalidTermination("模型未返回唯一的工具操作")
+            if accept_terminal is not None and not accept_terminal(terminal[0].output):
+                return ToolsToFinalOutputResult(is_final_output=False)
             terminal_outputs.append(terminal[0].output)
             return ToolsToFinalOutputResult(is_final_output=True, final_output="")
 
@@ -409,17 +443,20 @@ def run_agent(
                 tool_use_behavior=finish_on_tool if terminal_names else "run_llm_again",
             )
             output = (await _run_turn(
-                agent, input_items, cancel_check, input_filter=input_filter,
+                agent, input_items, cancel_check, input_filter=input_filter, max_turns=max_turns,
             )).final_output
             if not terminal_names:
                 return output
             if not terminal_outputs:
-                raise llm.LLMError("模型未返回唯一的工具操作")
+                raise InvalidTermination("模型未返回唯一的工具操作")
             return terminal_outputs[0]
 
     check_cancellation(cancel_check)
     runtime = llm.resolve_llm_runtime(api_key)
-    result, _ = _run_with_platform_retry(invoke, runtime, cancel_check)
+    result, _ = _run_with_platform_retry(
+        invoke, runtime, cancel_check, can_restart=lambda: not tools_ran,
+        propagate_tool_errors=True,
+    )
     return result
 
 
@@ -429,18 +466,28 @@ _T = TypeVar("_T")
 def _run_with_platform_retry(
     invoke: Callable[[llm.LlmRuntime], Coroutine[object, object, _T]],
     runtime: llm.LlmRuntime, cancel_check: Callable[[], None] | None, *,
-    allow_fallback: bool = True,
+    allow_fallback: bool = True, can_restart: Callable[[], bool] | None = None,
+    propagate_tool_errors: bool = False,
 ) -> tuple[_T, llm.LlmRuntime]:
     try:
         try:
             return asyncio.run(invoke(runtime)), runtime
         except OpenAIError as exc:
-            fallback = llm.platform_retry(runtime, exc) if allow_fallback else None
+            fallback = (
+                llm.platform_retry(runtime, exc)
+                if allow_fallback and (can_restart is None or can_restart()) else None
+            )
             if fallback is None:
                 raise
             check_cancellation(cancel_check)
             return asyncio.run(invoke(fallback)), fallback
+    except MaxTurnsExceeded:
+        raise TurnBudgetExceeded("本轮已达到工作流的推理次数上限") from None
     except (OpenAIError, AgentsException) as exc:
+        if (propagate_tool_errors and isinstance(exc, UserError)
+                and isinstance(exc.__cause__, Exception)
+                and not isinstance(exc.__cause__, AgentsException)):
+            raise exc.__cause__ from None
         if isinstance(exc, APIStatusError) and _is_context_overflow(exc):
             raise ContextLimitError() from None
         raise llm.LLMError(llm.friendly_error(exc)) from None

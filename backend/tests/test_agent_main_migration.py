@@ -97,14 +97,15 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                     preserved[table] = connection.execute(select(table)).all()
                     assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["chatcontext20261207"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["datareceipts20261208"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
                    for index in inspector.get_indexes("chat_requests"))
         assert {
             "platform_llm_settings", "generation_batches", "ops_runs", "questions",
-            "chat_requests", "chat_attachments", "chat_approvals",
+            "chat_requests", "chat_attachments", "chat_approvals", "data_results",
+            "data_result_positions",
         } <= tables
         assert "deepseek_base_url" in {
             column["name"] for column in inspector.get_columns("user_model_settings")
@@ -114,6 +115,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
             ("questions", "target_chapter_json"), ("generation_batches", "chapter_delivery_json"),
             ("chat_messages", "chapter_delivery_json"), ("documents", "chapter_contents_json"),
             ("chat_sessions", "context_summary_json"), ("chat_messages", "context_reply_to_id"),
+            ("chat_messages", "mode"), ("chat_messages", "data_receipt_json"),
         ):
             assert any(
                 item["name"] == column and item["nullable"]
@@ -122,7 +124,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["chatcontext20261207"]
+            )).scalars().all() == ["datareceipts20261208"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             for table, rows in preserved.items():
                 assert connection.execute(select(table)).all() == rows

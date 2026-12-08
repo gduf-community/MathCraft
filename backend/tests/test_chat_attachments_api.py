@@ -1,4 +1,5 @@
 """附件从 HTTP 上传到回复、重试与删除的生命周期。"""
+import base64
 import io
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pymupdf
 import pytest
 from docx import Document
@@ -19,9 +21,10 @@ from app.db import SessionLocal
 from app.models import ChatAttachment, ChatMessage, ChatRequest
 from app.models.base import new_id
 from app.services import chat_attachments
-from app.services.rag import llm, qa
+from app.services.rag import chat_attachment_context, llm, qa
 from app.services.rag.llm import LLMError
 from test_generation_runs import resources as resources
+from test_sdk_runtime_request import _completion, wire as wire
 
 
 def _session_url(resources):
@@ -37,9 +40,9 @@ def _send(client, headers, base, request_id, files, message="请解答资料中�
     )
 
 
-def _png():
+def _png(color="white"):
     data = io.BytesIO()
-    Image.new("RGB", (2, 2), "white").save(data, format="PNG")
+    Image.new("RGB", (2, 2), color).save(data, format="PNG")
     return data.getvalue()
 
 
@@ -83,7 +86,8 @@ def test_mixed_attachments_reach_same_model_and_download_unchanged(
     result = _send(client, teacher, base, request_id, files)
     assert result.status_code == 200, result.text
     reply = result.json()
-    content, image_part = seen[0]
+    content, label, image_part = seen[0]
+    assert "截图.png" in label["text"]
     for text in ("请解答资料中的数学问题", "Quadratic formula", "Factorization",
                  "Difference of squares", "# Training notes"):
         assert text in content["text"]
@@ -117,6 +121,88 @@ def test_mixed_attachments_reach_same_model_and_download_unchanged(
     assert not any(path.exists() for path in originals)
     with SessionLocal() as db:
         assert db.query(ChatAttachment).count() == 0
+
+
+def test_generation_first_request_receives_current_documents_and_image(
+    client, teacher, resources, monkeypatch, sdk_model,
+):
+    _intent(monkeypatch, "generate")
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    files = [_markup("条件.md", b"scope-token-19"), _markup("补充.md", b"quota-token-31"),
+             ("files", ("题图.png", _png(), "image/png"))]
+    response = _send(client, teacher, _session_url(resources), str(uuid4()), files,
+                     message="", mode="generate")
+    assert response.status_code == 200, response.text
+    first = next(call for call in sdk_model.calls if "request_questions" in call.tools)
+    content = first.input[-1]["content"]
+    prompt = next(part["text"] for part in content if part["type"] == "input_text")
+    assert all(token in prompt for token in ("条件.md", "scope-token-19", "补充.md", "quota-token-31"))
+    image, = [part for part in content if part["type"] == "input_image"]
+    assert image["image_url"].startswith("data:image/png;base64,")
+
+
+@pytest.mark.parametrize("mode", ["generate", "qa"])
+def test_labeled_images_and_partial_pdf_reach_first_model_and_retry(
+    client, teacher, resources, monkeypatch, wire, mode,
+):
+    _intent(monkeypatch, mode)
+    monkeypatch.setattr(llm.settings, "deepseek_base_url", "https://model.example.test/v1")
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *a, **kw: {})
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        qa.material_retrieval.MaterialHits(None, []), None,
+    ))
+    with SessionLocal.begin() as db:
+        session = db.get(chat.ChatSession, resources["session_id"])
+        session.mode = mode
+        if mode == "generate":
+            session.slot_state_json = json.dumps({"image_exercise": "old-stem-marker",
+                                                 "screenshot_scope": "old-message"})
+    red, blue = _png("red"), _png("blue")
+    with pymupdf.open() as pdf:
+        pdf.new_page().insert_text((60, 60), "first-page-marker")
+        page = pdf.new_page()
+        page.insert_image(page.rect, stream=red)
+        document = pdf.tobytes()
+    attempts = []
+
+    def respond(_request, body):
+        names = [tool["function"]["name"] for tool in body["tools"]]
+        tool = "request_questions" if mode == "generate" else "answer_from_material"
+        assert tool in names
+        attempts.append(body["messages"][-1]["content"])
+        if len(attempts) == 1:
+            return httpx.Response(503, json={"error": {"message": "temporary fixture outage"}})
+        args = {"requirements": {}} if mode == "generate" else {
+            "related": True, "answer": "已按本轮图片和第一页回答。", "coverage": "",
+        }
+        return _completion(body["model"], tool=(tool, args))
+
+    wire(respond)
+    files = [("files", ("左图.png", red, "image/png")),
+             ("files", ("混合.pdf", document, "application/pdf")),
+             ("files", ("右图.png", blue, "image/png"))]
+    base, request_id = _session_url(resources), str(uuid4())
+    first = _send(client, teacher, base, request_id, files,
+                  message="不要参考上一张截图，请按本轮上传的图片和混合.pdf处理", mode=mode)
+    assert first.status_code == 200 and first.json().get("error"), first.text
+    retry = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "retry_of": request_id,
+    })
+    assert retry.status_code == 200 and not retry.json().get("error"), retry.text
+    assert retry.json()["user_message"] == first.json()["user_message"]
+    initial, resumed = attempts
+    assert initial == resumed
+    prompt, left_label, left_image, right_label, right_image = initial
+    assert all(token in prompt["text"] for token in (
+        "混合.pdf", "first-page-marker", "共 2 页，第 2 页没有已提取的文字",
+    ))
+    assert "old-stem-marker" not in prompt["text"]
+    for label, image, name, original in (
+        (left_label, left_image, "左图.png", red), (right_label, right_image, "右图.png", blue),
+    ):
+        assert label["type"] == "text" and name in label["text"]
+        assert image["type"] == "image_url"
+        assert base64.b64decode(image["image_url"]["url"].split(",", 1)[1]) == original
 
 
 def test_parse_failure_is_replayable_without_committing_a_partial_message(

@@ -192,8 +192,11 @@ def _pdf_blocks(
             except RuntimeError as exc:
                 raise AttachmentError("attachment_format", f"「{filename}」的 PDF 页面无法读取") from exc
             if page_text:
+                block: dict[str, str | int] = {"text": page_text, "page": index + 1}
+                if not has_text:
+                    block["pdf_page_count"] = document.page_count
                 has_text = True
-                yield {"text": page_text, "page": index + 1}
+                yield block
     if has_text:
         return
 
@@ -468,15 +471,22 @@ def recover_orphan_files() -> None:
                     pass
 
 
-def load_message_images(db: Session, session_id: str, message_id: str) -> list[str]:
-    """按上传顺序从本轮原件重建多模态图片。"""
+def load_named_message_images(
+    db: Session, session_id: str, message_id: str,
+) -> list[tuple[str, str]]:
+    """按上传顺序返回本轮图片的原始文件名和 data URL。"""
     rows = db.scalars(select(ChatAttachment).where(
         ChatAttachment.session_id == session_id,
         ChatAttachment.message_id == message_id,
         ChatAttachment.kind == "image",
     ).order_by(ChatAttachment.position))
     return [
-        f"data:{row.mime_type};base64,"
-        + base64.b64encode(open_path(session_id, row.id).read_bytes()).decode("ascii")
+        (row.filename, f"data:{row.mime_type};base64,"
+         + base64.b64encode(open_path(session_id, row.id).read_bytes()).decode("ascii"))
         for row in rows
     ]
+
+
+def load_message_images(db: Session, session_id: str, message_id: str) -> list[str]:
+    """按上传顺序从本轮原件重建多模态图片。"""
+    return [url for _, url in load_named_message_images(db, session_id, message_id)]

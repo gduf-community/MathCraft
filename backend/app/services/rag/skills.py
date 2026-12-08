@@ -1,10 +1,4 @@
-"""对话技能注册表：Router 只做模式分发，四个模式各自封装执行体。
-
-分段控制器是最高选择层级：显式 mode 参数直接查表进入对应技能；
-意图识别只产建议，不在这里抢控制权。每个技能自行决定要消费的上下文字段，
-Router 统一兜底 ChatCanceled、NeedConfirmError 与 LLMError。
-技能内部延迟导入服务函数，测试可按模块属性替换实现。
-"""
+"""按已确认的产品模式分发到出题、知识答疑或数据管理工作流；兼容旧创新会话。"""
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable
@@ -14,7 +8,6 @@ from sqlalchemy.orm import Session
 from app.models import ChatSession, User
 from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
-from app.schemas.chapter_generation import ChapterPlan
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext
@@ -51,8 +44,9 @@ class ChatContext:
     source_selection: bool = False
     screenshot_message_id: str | None = None
     existing_questions: list[ExistingQuestion] | None = None
-    chapter_plan: ChapterPlan | None = None
-    freeze_chapter_plan: Callable[[ChapterPlan], None] | None = None
+    task_id: str = ""
+    check_access: Callable[[], None] | None = None
+    image_filenames: tuple[str, ...] = ()
 
     @property
     def resuming_originals(self) -> bool:
@@ -138,6 +132,7 @@ def run_qa(ctx: ChatContext) -> dict:
             ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
             mode="qa", doc_name=ctx.doc_name, cancel_check=check,
             images=ctx.images, attachment_context=attachment_context, material_source=ctx.qa_source,
+            image_filenames=ctx.image_filenames,
             user_id=ctx.user.id if ctx.user else None,
             has_original=ctx.has_original, make_tools=partial(material_tools, ctx),
         )
@@ -146,12 +141,11 @@ def run_qa(ctx: ChatContext) -> dict:
     except GenerationCanceled as exc:
         raise ChatCanceled() from exc
     except LLMError as exc:
-        result = {"reply": friendly_error(exc), "done": True}
-        if attachment_context or ctx.images:
-            result["generation_error"] = RunErrorCode.MODEL_ERROR
-        return result
+        return {"reply": friendly_error(exc), "done": False,
+                "generation_error": RunErrorCode.MODEL_ERROR}
     except Exception:  # noqa: BLE001  答疑链路保持整段可用，不把内部异常抛给前端
-        return {"reply": "答疑服务异常，请稍后再试。", "done": True}
+        return {"reply": "答疑服务异常，请稍后再试。", "done": False,
+                "generation_error": RunErrorCode.MODEL_ERROR}
     return {"reply": reply, "done": True}
 
 
@@ -159,13 +153,16 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
     """Run mode-scoped SDK tools, then execute the operation under the HTTP transaction owner."""
     from dataclasses import replace
 
-    from app.services.rag.data_agent import execute_data_plan
     from app.services.rag.sdk_tools import plan_turn
 
     if ctx.resuming_originals:
         return run_generate(ctx)
     if mode == "qa":
         return run_qa(ctx)
+    if mode == "data":
+        from app.services.rag.data_workflow import run_data_turn
+
+        return run_data_turn(ctx)
     if mode != "data" and (
         ctx.source_selection
         or confirms_knowledge_only(ctx.slot_state, ctx.message, ctx.source_mode)
@@ -174,12 +171,6 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
         execute = run_creative if mode == "creative" else run_generate
         return execute(replace(ctx, extracted_slots={}))
     plan = plan_turn(ctx, mode)
-    if mode == "data":
-        if "clarification" in plan:
-            return {"reply": plan["clarification"], "questions": [], "done": False}
-        return execute_data_plan(ctx.db, ctx.user, plan, session_id=ctx.session.id)
-    if "chapter_requirements" in plan:
-        return {"chapter_request": plan}
     execute = run_creative if mode == "creative" else run_generate
     return execute(replace(ctx, extracted_slots=plan))
 

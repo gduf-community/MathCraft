@@ -1,0 +1,479 @@
+"""Account-scoped data queries. Tools stage observations; only publish_results writes SQL."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Session
+
+from app.deps import resolve_bank_access
+from app.errors import AppError
+from app.models import Bank, ChatSession, DataResult, DataResultPosition, User
+from app.models.base import as_utc, new_id, utcnow
+from app.services.rag.data_rows import collect_rows
+
+PAGE_DEFAULT = 50
+PAGE_MAX = 200
+RESULT_LIMIT = 1000
+RESULT_TTL = timedelta(minutes=30)
+_RECENT_LIMIT = 8
+_STATE_KEY = "data_result_turn"
+
+
+@dataclass
+class _Snapshot:
+    id: str
+    session_id: str
+    user_id: str
+    task_id: str
+    created_at: datetime
+    expires_at: datetime
+    payload: dict
+
+    @classmethod
+    def stored(cls, row: DataResult) -> _Snapshot:
+        return cls(row.id, row.session_id, row.user_id, row.task_id, as_utc(row.created_at),
+                   as_utc(row.expires_at), row.payload)
+
+
+@dataclass
+class _Turn:
+    session_id: str
+    user_id: str
+    task_id: str | None = None
+    new: dict[str, _Snapshot] = field(default_factory=dict)
+    shown: dict[str, set[int]] = field(default_factory=dict)
+    origins: dict[str, str] = field(default_factory=dict)
+
+
+def _forbidden() -> AppError:
+    return AppError("DATA_PERMISSION", "查询结果不属于当前账号、会话或发布任务", 403)
+
+
+def _state(db: Session, session_id: str, user_id: str) -> _Turn:
+    state = db.info.setdefault(_STATE_KEY, _Turn(session_id, user_id))
+    if (state.session_id, state.user_id) != (session_id, user_id):
+        raise _forbidden()
+    return state
+
+
+def bind_turn(db: Session, session_id: str, user_id: str, task_id: str) -> None:
+    """Bind a dedicated reader to this publishing turn (including old-result-only turns)."""
+    state = _state(db, session_id, user_id)
+    if not task_id or len(task_id) > 64 or state.task_id not in (None, task_id):
+        raise _forbidden()
+    state.task_id = task_id
+
+
+def _actor(db: Session, session_id: str, user_id: str) -> User:
+    bank_id = db.scalar(select(ChatSession.bank_id).where(
+        ChatSession.id == session_id, ChatSession.user_id == user_id,
+    ))
+    actor = db.get(User, user_id, populate_existing=True)
+    if bank_id is None or actor is None or actor.status != "active":
+        raise _forbidden()
+    db.get(Bank, bank_id, populate_existing=True)
+    resolve_bank_access(db, actor, bank_id)
+    return actor
+
+
+def _rows(db: Session, user: User, dsl: dict) -> list[dict]:
+    return collect_rows(db, user, dsl["entity"], dsl, apply_limit=False)
+
+
+def _stats(rows: list[dict], dsl: dict) -> dict:
+    aggregate = dsl.get("aggregate", "none")
+    if aggregate in ("none", "count"):
+        return {"aggregate": aggregate, "count": len(rows),
+                "value": len(rows) if aggregate == "count" else None}
+    op, _, key = str(aggregate).partition(":")
+    numeric = {"attempts": "score", "questions": "difficulty_score", "favorites": "difficulty_score"}
+    if op not in ("avg", "max", "min") or numeric.get(dsl["entity"]) != key:
+        raise AppError("DATA_AGGREGATE", "该类数据不支持指定的数值统计", 400)
+    values = [value for row in rows if (value := row["raw"][key]) is not None and value >= 0]
+    value = None
+    if values:
+        value = {"min": min, "max": max, "avg": lambda nums: sum(nums) / len(nums)}[op](values)
+    return {"aggregate": aggregate, "count": len(values), "value": _json_value(value)}
+
+
+def _decimal_json(value: object) -> int | str:
+    if isinstance(value, Decimal) and value.is_finite():
+        return int(value) if value == value.to_integral_value() else str(value)
+    raise TypeError("无法编码该查询数值")
+
+
+def _json_value(value: object):
+    return json.loads(json.dumps(value, default=_decimal_json, allow_nan=False))
+
+
+def _fingerprint(row: dict) -> str:
+    content = [row["id"], row["version"], row["raw"], row["cells"], row.get("question_version"),
+               row.get("expected_name")]
+    encoded = json.dumps(content, sort_keys=True, default=_decimal_json, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _overflow(rows: list[dict]) -> str:
+    # Historical totals include overflow rows too. Compare their cohort without storing details.
+    return hashlib.sha256("".join(sorted(_fingerprint(r) for r in rows)).encode()).hexdigest()
+
+
+def _changed() -> AppError:
+    return AppError("DATA_RESULT_CHANGED", "查询时的记录或访问范围已变化，请重新查询", 409)
+
+
+def _require_live(snap: _Snapshot) -> None:
+    if snap.expires_at <= utcnow():
+        raise AppError("DATA_RESULT_EXPIRED", "查询结果已过期，请重新查询", 410)
+
+
+def _validate(
+    db: Session, user: User, snap: _Snapshot, positions: list[int] | None = None,
+) -> dict[str, dict]:
+    _require_live(snap)
+    data = snap.payload
+    frozen = data["records"]
+    records = frozen if positions is None else [frozen[n - 1] for n in positions]
+    check_overflow = positions is None and data["overflow"] is not None
+    rows = collect_rows(db, user, data["dsl"]["entity"], data["dsl"], apply_limit=False,
+                        record_ids=None if check_overflow else [r["id"] for r in records])
+    current = {r["id"]: r for r in rows}
+    for record in records:
+        row = current.get(record["id"])
+        if row is None or _fingerprint(row) != record["fingerprint"]:
+            raise _changed()
+    if check_overflow:
+        saved = {r["id"] for r in frozen}
+        if _overflow([r for k, r in current.items() if k not in saved]) != data["overflow"]:
+            raise _changed()
+    return current
+
+
+def _lookup(db: Session, state: _Turn, result_id: str) -> _Snapshot:
+    if result_id in state.new:
+        snap = state.new[result_id]
+    else:
+        row = db.scalar(select(DataResult).where(
+            DataResult.id == result_id, DataResult.session_id == state.session_id,
+            DataResult.user_id == state.user_id,
+        ).execution_options(populate_existing=True))
+        if row is None:
+            raise AppError("DATA_RESULT_NOT_FOUND", "当前会话没有该查询结果", 404)
+        snap = _Snapshot.stored(row)
+    _require_live(snap)
+    return snap
+
+
+def _shown(db: Session, state: _Turn, snap: _Snapshot) -> set[int]:
+    shown = state.shown.get(snap.id, set()).copy()
+    if snap.id not in state.new:
+        shown.update(db.scalars(select(DataResultPosition.position).where(
+            DataResultPosition.result_id == snap.id,
+        )))
+    return shown
+
+
+def _metadata(snap: _Snapshot, shown: set[int]) -> dict:
+    data = snap.payload
+    stored = len(data["records"])
+    return {
+        "result_id": snap.id, "task_id": snap.task_id, "entity": data["dsl"]["entity"],
+        "total": data["total"], "stored_count": stored, "truncated": stored < data["total"],
+        "page_size": data["page_size"], "result_limit": RESULT_LIMIT,
+        "stats": deepcopy(data["stats"]), "shown_positions": sorted(shown),
+        "created_at": snap.created_at.isoformat(), "expires_at": snap.expires_at.isoformat(),
+    }
+
+
+def _item(snap: _Snapshot, position: int) -> dict:
+    record = snap.payload["records"][position - 1]
+    entity = snap.payload["dsl"]["entity"]
+    item = {"position": position, "id": record["id"], "entity": entity,
+            "cells": deepcopy(record["cells"])}
+    if entity in ("papers", "favorites"):
+        item["version"] = record["version"]
+    if entity == "papers":
+        item["expected_name"] = record["cells"]["试卷"]
+    return item
+
+
+def _page(db: Session, state: _Turn, snap: _Snapshot, offset: int) -> dict:
+    data = snap.payload
+    size = len(data["records"])
+    if type(offset) is not int or offset < 0 or offset > size:
+        raise AppError("DATA_OFFSET", "页偏移量超出快照明细范围", 400)
+    end = min(offset + data["page_size"], size)
+    positions = range(offset + 1, end + 1)
+    if positions:
+        state.shown.setdefault(snap.id, set()).update(positions)
+    state.origins[snap.id] = snap.task_id
+    return {**_metadata(snap, _shown(db, state, snap)), "offset": offset,
+            "next_offset": end if end < size else None, "items": [_item(snap, n) for n in positions]}
+
+
+def query(db: Session, user: User, session_id: str, task_id: str, dsl: dict) -> dict:
+    """Freeze an ordered result and its full-set statistics in the reader's memory."""
+    actor = _actor(db, session_id, user.id)
+    bind_turn(db, session_id, actor.id, task_id)
+    if not isinstance(dsl.get("entity"), str) or dsl.get("action", "select") != "select":
+        raise AppError("DATA_QUERY", "需要单实体只读查询", 400)
+    page_size = dsl.get("limit", PAGE_DEFAULT)
+    if type(page_size) is not int or not 1 <= page_size <= PAGE_MAX:
+        raise AppError("DATA_QUERY", "分页大小须为 1 至 200", 400)
+    rows = _rows(db, actor, dsl)
+    now = utcnow()
+    snap = _Snapshot(new_id("res"), session_id, actor.id, task_id, now, now + RESULT_TTL, {
+        "dsl": _json_value(dsl), "total": len(rows), "stats": _stats(rows, dsl),
+        "page_size": page_size, "records": [
+            {"id": r["id"], "cells": _json_value(r["cells"]), "fingerprint": _fingerprint(r),
+             "version": r["version"]}
+            for r in rows[:RESULT_LIMIT]
+        ],
+        "overflow": _overflow(rows[RESULT_LIMIT:]) if len(rows) > RESULT_LIMIT else None,
+    })
+    state = _state(db, session_id, actor.id)
+    state.new[snap.id] = snap
+    return _page(db, state, snap, 0)
+
+
+def read_page(db: Session, user: User, session_id: str, result_id: str, offset: int) -> dict:
+    """Revalidate and expose a page in the immutable original order."""
+    actor = _actor(db, session_id, user.id)
+    state = _state(db, session_id, actor.id)
+    snap = _lookup(db, state, result_id)
+    _validate(db, actor, snap)
+    return _page(db, state, snap, offset)
+
+
+def resolve_targets(
+    db: Session, user: User, session_id: str, result_id: str, positions: list[int],
+) -> list[dict]:
+    """Resolve only explicitly displayed positions and preserve requested order."""
+    actor = _actor(db, session_id, user.id)
+    state = _state(db, session_id, actor.id)
+    snap = _lookup(db, state, result_id)
+    shown = _shown(db, state, snap)
+    if (not positions or len(positions) > PAGE_MAX
+            or any(type(p) is not int or p not in shown for p in positions)
+            or len(set(positions)) != len(positions)):
+        raise AppError("DATA_POSITION", "请选择已展示且不重复的序号（最多 200 条）", 400)
+    current = _validate(db, actor, snap, positions)
+    items = [_item(snap, n) for n in positions]
+    if snap.payload["dsl"]["entity"] == "favorites":
+        for item in items:
+            item["expected_name"] = current[item["id"]]["expected_name"]
+    return items
+
+
+def recent_results(db: Session, user: User, session_id: str) -> list[dict]:
+    """Return up to eight currently usable references without exposing another page."""
+    actor = _actor(db, session_id, user.id)
+    _state(db, session_id, actor.id)
+    stored = db.scalars(select(DataResult).where(
+        DataResult.user_id == actor.id, DataResult.session_id == session_id,
+    ).order_by(DataResult.presented_at.desc(), DataResult.reply_order, DataResult.id).limit(_RECENT_LIMIT))
+    rows = list(stored)
+    result = []
+    for row in rows:
+        snap = _Snapshot.stored(row)
+        try:
+            _validate(db, actor, snap)
+        except AppError as exc:
+            if exc.code not in ("DATA_RESULT_CHANGED", "DATA_RESULT_EXPIRED", "DATA_PERMISSION"):
+                raise
+            continue
+        published = set(db.scalars(select(DataResultPosition.position).where(
+            DataResultPosition.result_id == snap.id,
+        )))
+        result.append({**_metadata(snap, published),
+                       "latest_reply": row.presented_at == rows[0].presented_at,
+                       "multiple_results_in_reply": sum(
+                           other.presented_at == row.presented_at for other in rows
+                       ) > 1,
+                       "last_shown_positions": list(row.last_shown_positions)})
+    return result
+
+
+_NUMBER = r"[0-9零一二两三四五六七八九十百千]+"
+_UNIT = r"(?:条|项|份|个|行|张|本|道|笔)"
+_COUNT = re.compile(rf"({_NUMBER}){_UNIT}")
+_SELECTOR = re.compile(
+    rf"第(?P<ordinal>{_NUMBER}){_UNIT}|前(?P<prefix>{_NUMBER}){_UNIT}"
+    rf"|最后(?P<suffix>{_NUMBER}){_UNIT}|(?:序号|编号)[为是:#]?(?P<label>{_NUMBER})"
+)
+_JOIN = re.compile(r"(?:以及|并且|还有|加上|和|及|与|跟|、|,)+")
+_PRIOR = re.compile(r"刚才|刚刚|上次|上回|上轮|上页|上一(?:次|轮|页|条|个)|之前|先前|前面|上面|上述|前述|方才|已展示|已显示|已列出")
+_DEICTIC = re.compile(rf"[这那](?:些|几|{_NUMBER})?{_UNIT}|[这那]些(?:结果|记录|试卷|收藏)")
+_REFERENCE_ID = re.compile(r"(?<![A-Za-z0-9_])res_[A-Za-z0-9_]+")
+_ATTACHMENT_ROW = re.compile(
+    rf"(?:附件|名单|表格|文件)(?:里|内|中|上|的)*(?:第|前){_NUMBER}{_UNIT}"
+)
+
+
+def _ordinal_number(token: str) -> int:
+    if token.isascii() and token.isdecimal():
+        return int(token) if len(token) <= 4 else 0
+    digits = "零一二三四五六七八九"
+    total = digit = 0
+    for char in token.replace("两", "二"):
+        if char in digits:
+            digit = digits.index(char)
+        elif char in "十百千":
+            total += (digit or 1) * {"十": 10, "百": 100, "千": 1000}[char]
+            digit = 0
+        else:
+            return 0
+    return total + digit
+
+
+def _reference_error() -> AppError:
+    return AppError("DATA_DISPLAY_REFERENCE", "无法对应上次展示的记录，请核对结果和序号。", 409)
+
+
+def resolve_display_reference(
+    recent_catalog: list[dict], message: str, result_id: str | None, positions: list[int],
+) -> bool:
+    """Validate a user's reference against committed displays; False permits ordinary matching."""
+    text = "".join(unicodedata.normalize("NFKC", message).split())
+    ids = _REFERENCE_ID.findall(text)
+    text = re.sub(r"(?:刚才|刚刚|之前)(?:上传|发来|发送|提供)的?(?=附件|名单|文件)", "", text)
+    text = _ATTACHMENT_ROW.sub("", text)
+    text = re.sub(rf"首({_UNIT})", r"第一\1", text)
+    prior = _PRIOR.search(text)
+    selectors = list(_SELECTOR.finditer(text))
+    if not (ids or prior or _DEICTIC.search(text) or selectors):
+        return False
+    if not result_id or not positions or any(type(n) is not int for n in positions):
+        raise _reference_error()
+    if ids:
+        matches = [r for r in recent_catalog if r["result_id"] == result_id]
+        if set(ids) != {result_id} or len(matches) != 1:
+            raise _reference_error()
+    else:
+        matches = [r for r in recent_catalog if r.get("latest_reply", True)]
+        if (len(matches) != 1 or matches[0]["result_id"] != result_id
+                or matches[0].get("multiple_results_in_reply")):
+            raise _reference_error()
+    entry = matches[0]
+    shown = entry["last_shown_positions"]
+    if not shown or re.search(r"不要|除了|排除|以外|之外|倒数|到第|至第|任选|任意一|其中一|选一", text):
+        raise _reference_error()
+
+    # Enumerations and ranges without repeated units must not silently select a subset.
+    if re.search(rf"{_NUMBER}(?:{_UNIT})?[、,和及与至到~-]{_NUMBER}", text):
+        raise _reference_error()
+    if selectors:
+        start, end = selectors[0].start(), selectors[-1].end()
+        if (re.search(r"(?:以及|还有|和|与|或|跟|、|到|至)$", text[:start])
+                or re.match(r"(?:以及|还有|和|与|或|跟|、|到|至|加上|及)", text[end:])):
+            raise _reference_error()
+        wanted = []
+        for i, match in enumerate(selectors):
+            if i and not _JOIN.fullmatch(text[selectors[i - 1].end():match.start()]):
+                raise _reference_error()
+            kind = match.lastgroup
+            assert kind is not None
+            number = _ordinal_number(match[kind])
+            if kind == "label":
+                if number not in (shown if prior else entry["shown_positions"]):
+                    raise _reference_error()
+                wanted.append(number)
+            elif not 1 <= number <= len(shown):
+                raise _reference_error()
+            elif kind == "ordinal":
+                wanted.append(shown[number - 1])
+            elif kind == "prefix":
+                wanted.extend(shown[:number])
+            else:
+                wanted.extend(shown[-number:])
+        wanted = list(dict.fromkeys(wanted))
+    else:
+        count_match = _COUNT.search(text)
+        if count_match:
+            if _ordinal_number(count_match[1]) != len(shown):
+                raise _reference_error()
+        elif len(shown) != 1 and not re.search(r"全部|所有|都|每一|逐项|这些|那些", text):
+            raise _reference_error()
+        wanted = shown
+    if positions != wanted:
+        raise _reference_error()
+    return True
+
+
+@dataclass
+class ResultDrafts:
+    """Opaque, detached handoff between the reader and the final transaction."""
+
+    turn: _Turn
+    displayed: dict[str, list[int]]
+    presented_at: datetime
+
+
+def take_drafts(db: Session, displayed: dict[str, list[int]] | None = None) -> ResultDrafts | None:
+    """Keep only results and positions actually rendered in the final reply."""
+    state: _Turn | None = db.info.get(_STATE_KEY)
+    if not displayed:
+        db.info.pop(_STATE_KEY, None)
+        return None
+    if state is None or state.task_id is None:
+        raise _forbidden()
+    for rid, positions in displayed.items():
+        if rid not in state.origins or any(
+            type(n) is not int or n not in state.shown.get(rid, set()) for n in positions
+        ):
+            raise AppError("DATA_POSITION", "最终回复引用了本轮未读的结果或序号", 400)
+    chosen = _Turn(state.session_id, state.user_id, state.task_id,
+                   {k: v for k, v in state.new.items() if k in displayed},
+                   {k: set(v) for k, v in displayed.items()},
+                   {k: state.origins[k] for k in displayed})
+    db.info.pop(_STATE_KEY)
+    return ResultDrafts(chosen, {k: list(dict.fromkeys(v)) for k, v in displayed.items()}, utcnow())
+
+
+def publish_results(
+    db: Session, session_id: str, user_id: str, task_id: str, drafts: ResultDrafts | None,
+) -> None:
+    """Write only in the caller's final transaction. The caller owns commit/rollback."""
+    if drafts is None:
+        return
+    turn = drafts.turn
+    if (turn.session_id, turn.user_id, turn.task_id) != (session_id, user_id, task_id):
+        raise _forbidden()
+    actor = _actor(db, session_id, user_id)
+    for order, (rid, displayed) in enumerate(drafts.displayed.items()):
+        snap = _lookup(db, turn, rid)
+        if (snap.user_id, snap.session_id) != (user_id, session_id):
+            raise _forbidden()
+        if rid in turn.new and snap.task_id != task_id:
+            raise _forbidden()
+        if rid in turn.shown and turn.origins.get(rid) != snap.task_id:
+            raise _forbidden()
+        _validate(db, actor, snap)
+        if rid in turn.new:
+            inserted = db.scalar(insert(DataResult).values(
+                id=snap.id, session_id=session_id, user_id=user_id, task_id=snap.task_id,
+                created_at=snap.created_at, expires_at=snap.expires_at, payload=snap.payload,
+                presented_at=drafts.presented_at, reply_order=order, last_shown_positions=displayed,
+            ).on_conflict_do_nothing(index_elements=["id"]).returning(DataResult.id))
+            if inserted is None:
+                existing = db.get(DataResult, rid, populate_existing=True)
+                if existing is None or _Snapshot.stored(existing) != snap:
+                    raise _forbidden()
+        db.execute(update(DataResult).where(
+            DataResult.id == rid, DataResult.session_id == session_id, DataResult.user_id == user_id,
+            DataResult.task_id == snap.task_id, DataResult.presented_at < drafts.presented_at,
+        ).values(presented_at=drafts.presented_at, reply_order=order, last_shown_positions=displayed),
+                   execution_options={"synchronize_session": False})
+        positions = turn.shown.get(rid, set())
+        if positions:
+            db.execute(insert(DataResultPosition).on_conflict_do_nothing(),
+                       [{"result_id": rid, "position": n} for n in sorted(positions)])

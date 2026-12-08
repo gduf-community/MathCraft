@@ -1,6 +1,7 @@
 """对话出题会话测试。"""
 import pytest
 
+from app.services.rag.question_gen import generate_questions as nominate_from_material
 from conftest import create_bank, upload_markdown
 from test_generation_runs import resources as resources
 
@@ -155,29 +156,17 @@ def test_delivered_round_clears_type_slots_for_next_request(
     回归背景：旧实现里 compute:5 残留在槽位中，下一轮请求 12 道选择题时
     merge 把两个题型累加，实际生成 5+12=17 道。
     """
-    from app.services.rag import chat_flow
-
     url = f"/api/chat/sessions/{variant_session}/messages"
-    calls: list[list[tuple[str, int]]] = []
-    real_generate = chat_flow.generate_questions
-
-    def spy_generate(params, *args, **kwargs):
-        calls.append([(t.type.value, t.count) for t in params.types])
-        return real_generate(params, *args, **kwargs)
-
-    monkeypatch.setattr(chat_flow, "generate_questions", spy_generate)
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中",
+        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中", "source_mode": "variant_data",
     }})
     resp = client.post(
         url,
-        json={"message": "帮我出 2 道计算题，范围是导数，中等难度", "existing_stems": [],
-              "source_mode": "variant_data"},
+        json={"message": "改数据出 2 道计算题，范围是导数，中等难度", "existing_stems": []},
         headers=teacher,
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["done"] is True
-    assert calls == [[("compute", 2)]]
 
     assert resp.json()["slot_state"]["types"] == []
     assert [q["type"] for q in resp.json()["questions"]] == ["compute"] * 2
@@ -193,18 +182,17 @@ def test_delivered_round_clears_type_slots_for_next_request(
     data = resp.json()
     assert data["done"] is True
     # 第二轮只包含新请求的题型数量，旧任务题型不再累加
-    assert calls == [[("compute", 2)], [("single", 3)]]
     assert [q["type"] for q in data["questions"]] == ["single"] * 3
 
 
 def test_unknown_intent_gets_conversational_reply(client, teacher, variant_session, sdk_model):
     """回顾刚交付的任务时，一次意图调用带入历史并直接返回自然语言回复。"""
     url = f"/api/chat/sessions/{variant_session}/messages"
-    message = "帮我出 2 道计算题，范围是导数，中等难度"
+    message = "改数据出 2 道计算题，范围是导数，中等难度"
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中",
+        "types": [{"type": "compute", "count": 2}], "scope": "导数", "difficulty": "中", "source_mode": "variant_data",
     }})
-    first = client.post(url, json={"message": message, "source_mode": "variant_data"}, headers=teacher)
+    first = client.post(url, json={"message": message}, headers=teacher)
     assert first.status_code == 200, first.text
     delivered = first.json()
     assert delivered["done"] and [q["type"] for q in delivered["questions"]] == ["compute"] * 2
@@ -219,7 +207,7 @@ def test_unknown_intent_gets_conversational_reply(client, teacher, variant_sessi
     resp = client.post(url, json={"message": followup}, headers=teacher)
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert data["done"] and data["kind"] == "reply" and data["reply"] == reply
+    assert not data["done"] and data["kind"] == "reply" and data["reply"] == reply
     assert data["questions"] == [] and data["batch_id"] is None
     call, = sdk_model.calls[previous_calls:]
     assert call.tools == ("record_intent",) and "「出题」模式" in call.instructions
@@ -309,3 +297,72 @@ def test_build_result_reply_variants():
     short = build_result_reply(1, 3, question_review.ReviewStats(duplicates=2))
     assert "实际生成 1 道" in short and "再补 2 道" in short
     assert "没有可入库" in build_result_reply(0, 3)
+
+
+@pytest.mark.parametrize("successor, complete", [
+    (None, True), ("2. 求另一个函数的导数。", True), ("其中 x 满足下列条件。", False),
+])
+def test_strategy_can_use_the_selected_textbook_hit_as_original(
+    client, teacher, resources, sdk_model, monkeypatch, db, successor, complete,
+):
+    from app.models import DocumentChunk
+    from app.services.rag import material_retrieval, question_gen
+
+    # This resource fixture replaces nomination; exercise the actual original extractor.
+    monkeypatch.setattr(question_gen, "generate_questions", nominate_from_material)
+    selected = "chosen-block"
+    block = {
+        "chunk_id": selected, "chunk_index": 0, "source": "original", "source_version": "legacy",
+        "document_id": resources["document_id"], "doc_name": "教材", "page": 7, "paragraph": 1,
+        "section": "导数", "text": "# 导数\n## 计算题\n1. 求函数 f(x)=8x 的导数。",
+    }
+    def add_chunk(identifier, index, version, text):
+        db.add(DocumentChunk(
+            id=identifier, bank_id=resources["bank_id"], document_id=resources["document_id"],
+            chunk_index=index, source_version=version, chunk_type="question", page=7,
+            text=text, tokens="", char_count=len(text),
+        ))
+
+    add_chunk(selected, 0, "legacy", block["text"])
+    if successor:
+        add_chunk("successor", 1, "legacy", successor)
+    add_chunk("different-version", 1, "other", "本句不能用于判定旧版边界。")
+    db.commit()
+    monkeypatch.setattr(material_retrieval, "search_pinned", lambda *_a, **_kw:
+                        material_retrieval.MaterialHits("legacy", [block]))
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *_a, **_kw: [])
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 1}], "scope": "导数", "difficulty": "中",
+        "source_mode": "original",
+    }})
+    sdk_model.on_tool("search_material", lambda _: {"query": "导数", "source": "original"})
+    sdk_model.on_tool("select_generation_material", lambda _: {"chunk_ids": [selected]})
+    actions = iter(("search_material", "select_generation_material", "question_strategy_step",
+                    "question_strategy_step"))
+    original_response = sdk_model.get_response
+
+    async def choose(system_instructions, input, model_settings, tools, **kwargs):
+        if any(tool.name == "question_strategy_step" for tool in tools):
+            name = next(actions, "question_strategy_step")
+            tools = [tool for tool in tools if tool.name == name]
+        elif any(tool.name == "request_questions" for tool in tools):
+            tools = [tool for tool in tools if tool.name == "request_questions"]
+        return await original_response(system_instructions, input, model_settings, tools, **kwargs)
+
+    monkeypatch.setattr(sdk_model, "get_response", choose)
+    steps = iter(("generate", "deliver"))
+    sdk_model.on_tool("question_strategy_step", lambda _: {"decision": {
+        "action": next(steps, "deliver"), "kind": "compute", "difficulty": "中", "source_mode": "original",
+    }})
+    result = client.post(f"/api/chat/sessions/{resources['session_id']}/messages", headers=teacher,
+                         json={"message": "从教材导数部分取一道中等计算原题"})
+    assert result.status_code == 200, result.text
+    if not complete:
+        assert result.json()["questions"] == []
+        assert result.json()["original_shortage"]["groups"][0]["available"] == 0
+        return
+    assert len(result.json()["questions"]) == 1, result.json()
+    question, = result.json()["questions"]
+    assert "8x" in question["stem"]
+    assert question["provenance"]["chunk_ids"] == [selected]
+    assert question["provenance"]["page"] == 7

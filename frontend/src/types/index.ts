@@ -110,10 +110,6 @@ export const GENERATION_SOURCE_LABELS = {
 
 export type GenerationSourceMode = keyof typeof GENERATION_SOURCE_LABELS
 
-export function isGenerationSourceMode(value: unknown): value is GenerationSourceMode {
-  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(GENERATION_SOURCE_LABELS, value)
-}
-
 export interface DocumentSourceAvailability {
   simplified?: boolean
   original?: boolean
@@ -240,6 +236,8 @@ export interface ChatAttachment {
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
+  mode?: ChatMode
+  data_receipt?: ChatDataReceipt | null
   original_shortage?: OriginalShortage | null
   chapter_delivery?: ChapterDelivery | null
   text: string
@@ -260,8 +258,39 @@ export const CHAT_MODE_LABELS: Record<ChatMode, string> = {
   data: '数据管理',
 }
 
-/** 数据管理高危操作的确认载荷 */
+export const CHAT_DATA_OPERATION_LABELS = {
+  remove_record: '移除组卷记录',
+  delete_paper: '整卷删除',
+  remove_favorite: '取消收藏',
+  rename_paper: '改名',
+} as const
+
+export type ChatDataOperation = keyof typeof CHAT_DATA_OPERATION_LABELS
+
+export interface ChatDataTarget {
+  id: string
+  expected_name: string
+  version: string
+  new_name?: string | null
+}
+
+export interface ChatDataReceipt {
+  operation?: ChatDataOperation | null
+  explanation?: string | null
+  confirm_id: string
+  task_id: string | null
+  session_id: string
+  targets: ChatDataTarget[]
+  reply: string
+  done: boolean
+  accepted: boolean | null
+  status?: 'pending' | 'accepted' | 'rejected' | 'expired'
+  expires_at?: string
+}
+
+/** 数据管理高危操作的确认载荷，旧预览可能没有逐项目标。 */
 export interface ChatConfirm {
+  operation?: ChatDataOperation | null
   id: string
   action: 'delete' | 'update'
   entity: string
@@ -270,10 +299,16 @@ export interface ChatConfirm {
   samples: string[]
   explanation: string
   new_name?: string | null
+  targets?: ChatDataTarget[]
+  task_id?: string | null
+  session_id?: string | null
+  expires_at?: string | null
 }
 
 export interface ChatReply {
   reply: string
+  delivery_status?: 'complete' | 'partial' | 'budget_exhausted' | 'waiting_input' | 'failed' | null
+  delivery_reason?: string | null
   questions: unknown[]
   done: boolean
   batch_id: string | null

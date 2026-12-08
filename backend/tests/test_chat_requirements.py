@@ -4,8 +4,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.schemas.question import Difficulty, Question, QuestionType, TypeCount
+from app.schemas.question import Difficulty, Question, QuestionRequest, QuestionType, TypeCount
 from app.services.rag import chat_flow, question_gen, slots
+from app.services.rag.chat_attachment_context import (
+    SCOPE_ATTACHMENT_REFERENCES, AttachmentContext, _Read,
+)
 
 
 @pytest.fixture
@@ -22,7 +25,7 @@ def mocked_services(monkeypatch):
         stem="求函数 $f(x)=x^2$ 的导数", answer="2x", analysis="幂函数求导",
     )])
     monkeypatch.setattr(chat_flow, "extract_slots", extract)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     return extract, generate
 
 
@@ -34,6 +37,152 @@ def _assert_followup(result, generate):
     assert result["done"] is False
     assert result["questions"] == []
     assert result["reply"]
+    generate.assert_not_called()
+
+
+def test_unified_task_preserves_range_and_source_constraints_across_turns():
+    """章节文字与普通范围共用任务，后轮补数量不放宽来源硬约束。"""
+    state = slots.merge_slots({}, {
+        "scope": "第三章 导数", "types": [{"type": "proof"}], "difficulty": "高",
+        "allowed_sources": ["original", "variant_data", "new"],
+        "maximum_original_percent": 30, "detailed_analysis": True,
+        "constraints": ["原题最多30%，其余改编或新题"],
+    })
+    assert slots.missing_keys(state) == ["count"]
+    state = slots.merge_slots(state, {"types": [{"type": "proof", "count": 6}]})
+    params, scope = slots.build_params(state, "bank", "doc")
+    assert scope == "第三章 导数"
+    assert params.allowed_sources == ["original", "variant_data", "new"]
+    assert params.maximum_original_percent == 30
+    assert params.detailed_analysis
+    assert params.constraints == ["原题最多30%，其余改编或新题"]
+    assert params.types == [TypeCount(type=QuestionType.proof, count=6)]
+
+
+@pytest.mark.parametrize("maximum", [0, 2])
+def test_mixed_sources_replace_previous_exclusive_original_task(complete_state, maximum):
+    state = {**complete_state, "source_mode": "original", "allowed_sources": ["original"]}
+    state = slots.merge_slots(state, {
+        "allowed_sources": ["original", "new"], "maximum_original_count": maximum,
+    })
+    state = slots.merge_slots(state, {})
+    assert "source_mode" not in state
+    params, _ = slots.build_params(state, "bank", "doc")
+    assert params.allowed_sources == ["original", "new"]
+    assert params.maximum_original_count == maximum
+
+
+@pytest.mark.parametrize("missing", ["source", "count"])
+def test_scoped_task_retains_uploaded_parent_when_supplementing_requirements(complete_state, missing):
+    parent = "例1 已知函数 f(x)=x^2，求 f 在 x=3 处的导数。"
+    read = _Read(attachment_id="parent-upload")
+    requirements = {**complete_state, "source_mode": "variant_data"}
+    if missing == "source":
+        requirements.pop("source_mode")
+        supplement = {"source_mode": "variant_data"}
+        message = "改数据"
+    else:
+        requirements["types"] = [{"type": "single"}]
+        supplement = {"count": 3}
+        message = "三道"
+    first = chat_flow.handle_chat(
+        "bank", "doc", "教材", "按上传母题出导数题", [], {}, extracted_slots=requirements,
+        attachment_context=AttachmentContext(text=parent, fresh_text=parent, fresh_reads=(read,)),
+    )
+    assert not first["done"] and first["questions"] == []
+    assert first["slot_state"][SCOPE_ATTACHMENT_REFERENCES] == [{"attachment_id": "parent-upload"}]
+    last = chat_flow.handle_chat(
+        "bank", "doc", "教材", message, [], first["slot_state"], extracted_slots=supplement,
+        attachment_context=AttachmentContext(text=parent, carried_reads=(read,)),
+    )
+    assert last["generation_ready"]
+    assert last["generation_params"].source_mode == "variant_data"
+    assert last["generation_params"].scope == "导数"
+    assert last["generation_attachment_context"] == parent
+    assert last["slot_state"][SCOPE_ATTACHMENT_REFERENCES] == [{"attachment_id": "parent-upload"}]
+
+
+@pytest.mark.parametrize("supplement,expected", [
+    ({}, (30, 2)),
+    ({"maximum_original_percent": None, "maximum_original_count": None}, (30, 2)),
+    ({"clear_original_limits": ["maximum_original_percent"]}, (None, 2)),
+    ({"clear_original_limits": ["maximum_original_count"]}, (30, None)),
+    ({"clear_original_limits": ["maximum_original_percent", "maximum_original_count"]}, (None, None)),
+    ({"clear_original_limits": ["maximum_original_count"], "maximum_original_count": 0}, (30, 0)),
+])
+def test_only_explicit_limit_removal_changes_confirmed_original_caps(
+    complete_state, supplement, expected,
+):
+    """缺项补充保留上限，显式解除可分别生效，同轮新的明确数值优先。"""
+    state = {**complete_state, "allowed_sources": ["original", "new"],
+             "maximum_original_percent": 30, "maximum_original_count": 2}
+    original = deepcopy(state)
+    extracted = QuestionRequest.model_validate(supplement).model_dump(exclude_none=True)
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材", "调整原题要求", [], state, extracted_slots=extracted,
+    )
+    params = result["generation_params"]
+    assert (params.maximum_original_percent, params.maximum_original_count) == expected
+    assert state == original
+    resumed = chat_flow.handle_chat(
+        "bank", "doc", "教材", "继续", [], result["slot_state"], extracted_slots={},
+    )["generation_params"]
+    assert (resumed.maximum_original_percent, resumed.maximum_original_count) == expected
+    if expected == (None, None):
+        assert "原题" not in result["generation_directive"]
+
+
+@pytest.mark.parametrize("message,excluded", [
+    ("改数据，也参考本轮上传的补充材料", False),
+    ("不要参考附件，改数据", True),
+    ("不再用上传的文件出题，改数据", True),
+])
+def test_scoped_parent_reads_merge_new_material_and_respect_explicit_exclusion(
+    complete_state, message, excluded,
+):
+    old = _Read(attachment_id="parent-upload")
+    fresh = _Read(attachment_id="fresh-upload")
+    state = {**complete_state, SCOPE_ATTACHMENT_REFERENCES: [{"attachment_id": "parent-upload"}]}
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材", message, [], state,
+        extracted_slots={"source_mode": "variant_data"},
+        attachment_context=AttachmentContext(
+            text="母题片段\n补充材料", fresh_text="补充材料",
+            carried_reads=(old,), fresh_reads=(fresh,),
+        ),
+    )
+    if excluded:
+        assert result["generation_attachment_context"] == ""
+        assert SCOPE_ATTACHMENT_REFERENCES not in result["slot_state"]
+    else:
+        assert result["generation_attachment_context"] == "母题片段\n补充材料"
+        assert result["slot_state"][SCOPE_ATTACHMENT_REFERENCES] == [
+            {"attachment_id": "parent-upload"}, {"attachment_id": "fresh-upload"},
+        ]
+
+
+def test_excluding_upload_still_allows_selected_document_scope(complete_state):
+    state = {key: value for key, value in complete_state.items() if key != "scope"}
+    read = _Read(attachment_id="parent-upload")
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材", "不要参考附件，按当前文档改数据", [], state,
+        extracted_slots={"source_mode": "variant_data"},
+        attachment_context=AttachmentContext(text="旧母题", carried_reads=(read,)),
+    )
+    assert result["generation_ready"]
+    assert result["generation_params"].scope == "当前所选知识库文档覆盖的知识点"
+    assert result["generation_attachment_context"] == ""
+    assert SCOPE_ATTACHMENT_REFERENCES not in result["slot_state"]
+
+
+def test_complete_requirements_prepare_task_without_generating(complete_state, mocked_services):
+    """需求入口不能在策略决定动作之前执行首批生成。"""
+    extract, generate = mocked_services
+    extract.return_value = complete_state
+    result = _chat({})
+    assert result["generation_ready"] and not result["done"]
+    assert result["questions"] == []
+    assert result["generation_params"].scope == "导数"
     generate.assert_not_called()
 
 
@@ -63,9 +212,9 @@ def test_counts_complete_across_turns_preserving_confirmed_values(complete_state
         assert "选择" not in result["reply"]
         state = result["slot_state"]
     result = _chat(state)
-    assert result["done"] is True
-    generate.assert_called_once()
-    assert {item.type.value: item.count for item in generate.call_args.args[0].types} == {
+    assert result["generation_ready"] and not result["done"]
+    generate.assert_not_called()
+    assert {item.type.value: item.count for item in result["generation_params"].types} == {
         "single": 3, "judge": 2,
     }
 
@@ -118,11 +267,13 @@ def test_build_params_rejects_one_missing_count(complete_state):
 
 
 @pytest.mark.parametrize("count", [1, 20, 50, 100, 1.0, 50.0, 100.0])
-def test_valid_boundaries_reach_generator(count, complete_state, mocked_services):
+def test_valid_boundaries_prepare_task(count, complete_state, mocked_services):
     extract, generate = mocked_services
     extract.return_value = {**complete_state, "types": [{"type": "single", "count": count}]}
-    assert _chat({})["done"] is True
-    assert generate.call_args.args[0].types == [TypeCount(type=QuestionType.single, count=count)]
+    result = _chat({})
+    assert result["generation_ready"] and not result["done"]
+    assert result["generation_params"].types == [TypeCount(type=QuestionType.single, count=count)]
+    generate.assert_not_called()
 
 
 def test_null_extraction_preserves_count_without_mutating_input(complete_state, mocked_services):
@@ -158,10 +309,13 @@ def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_ser
     _assert_followup(first, generate)
     assert "全新命题" in first["reply"]
     extract.return_value = {}
-    assert chat_flow.handle_chat(
-        "bank-test", "doc-test", "导数教材", "改数据", [], first["slot_state"], source_mode="variant_data",
-    )["done"]
-    assert generate.call_args.args[0].source_mode == "variant_data"
+    extract.return_value = {"source_mode": "variant_data"}
+    result = chat_flow.handle_chat(
+        "bank-test", "doc-test", "导数教材", "改数据", [], first["slot_state"],
+    )
+    assert result["generation_ready"] and not result["done"]
+    assert result["generation_params"].source_mode == "variant_data"
+    generate.assert_not_called()
 
 
 def test_followup_remains_callable_without_state():
@@ -174,10 +328,9 @@ def test_multi_level_difficulty_phrase_becomes_mixed_without_followup(complete_s
     extract.return_value = {**complete_state,
                             "difficulty": "简单，中等，高难", "mixed_difficulty": True}
     result = _chat({})
-    assert result["done"] is True
-    generate.assert_called_once()
-    assert generate.call_args.kwargs.get("mixed_difficulty") is True
-    assert generate.call_args.kwargs.get("difficulty_note") == "简单，中等，高难"
+    assert result["generation_ready"] and not result["done"]
+    generate.assert_not_called()
+    assert result["slot_state"]["difficulty_note"] == "简单，中等，高难"
     assert result["slot_state"]["difficulty"] == "中"
     assert result["slot_state"]["mixed_difficulty"] is True
 
@@ -194,9 +347,11 @@ def test_mixed_phrase_falls_back_to_first_level_without_mid(complete_state, mock
     extract, generate = mocked_services
     extract.return_value = {**complete_state,
                             "difficulty": "简单和高难", "mixed_difficulty": True}
-    assert _chat({})["done"] is True
-    assert generate.call_args.kwargs.get("difficulty_note") == "简单和高难"
-    assert generate.call_args.kwargs.get("mixed_difficulty") is True
+    result = _chat({})
+    assert result["generation_ready"] and not result["done"]
+    assert result["slot_state"]["difficulty_note"] == "简单和高难"
+    assert result["slot_state"]["mixed_difficulty"]
+    generate.assert_not_called()
 
 
 def test_per_type_difficulty_satisfies_requirement_without_followup(complete_state, mocked_services):
@@ -287,27 +442,19 @@ def test_natural_followup_uses_high_when_model_echoes_legacy_difficulty(monkeypa
 
 
 @pytest.mark.parametrize("handler", [chat_flow.handle_chat, chat_flow.handle_creative])
-def test_injected_slots_and_missing_parent_choice(handler, monkeypatch):
+def test_injected_slots_and_explicit_knowledge_only_consent(handler, monkeypatch):
     monkeypatch.setattr(chat_flow, "extract_slots", Mock(side_effect=AssertionError("duplicate extraction")))
     monkeypatch.setattr(chat_flow, "build_natural_followup", lambda *args, **kwargs: None)
     assert not handler("bank", "doc", "教材", "继续", [], {}, extracted_slots={})["done"]
     supplied = {"types": [{"type": "compute", "count": 2, "difficulty": "中"},
                           {"type": "essay", "count": 1, "difficulty": "高"}],
                 "source_mode": "new", "scope": "第一章"}
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [])
-    nominate = Mock(side_effect=AssertionError("missing parent must pause before nomination"))
-    monkeypatch.setattr(question_gen.llm, "chat_stream", nominate)
     first = handler("bank", "doc", "教材", "命题", [], {}, extracted_slots=supplied)
-    assert not first["done"] and "母题" in first["reply"]
-    nominate.assert_not_called()
-    state = first["slot_state"]
-    again = handler("bank", "doc", "教材", "不同意只按知识点创新", [], state, extracted_slots={})
-    assert not again["done"] and "母题" in again["reply"]
-    generate = Mock(return_value=[])
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    assert first["generation_ready"] and not first["generation_params"].allow_knowledge_only
+    state = {**first["slot_state"], "parent_confirmation_pending": True}
     last = handler("bank", "doc", "教材", "同意只按知识点创新", [], state, extracted_slots={})
-    assert last["done"]
-    params = generate.call_args.args[0]
+    assert last["generation_ready"] and not last["done"]
+    params = last["generation_params"]
     assert params.allow_knowledge_only and params.scope == "第一章"
     assert [(g.type.value, g.count, g.difficulty.value) for g in params.types] == [
         ("compute", 2, "中"), ("essay", 1, "高"),
@@ -315,27 +462,20 @@ def test_injected_slots_and_missing_parent_choice(handler, monkeypatch):
     assert "parent_confirmation_pending" not in last["slot_state"]
 
 
-def test_missing_parent_requires_attachment_with_question_or_changed_scope(monkeypatch):
-    slots_ = {"types": [{"type": "compute", "count": 1}], "difficulty": "低",
-              "scope": "第一章", "source_mode": "new"}
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [{
-        "document_id": "doc", "source": "original", "chunk_id": "ref", "page": 7,
-        "text": "# 第二章\n例1 求导数。",
-    }])
-    monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *a, **kw: [])
-    def turn(state, message, extracted, attachment=""):
-        return chat_flow.handle_chat("bank", "doc", "教材", message, [], state,
-                                     extracted_slots=extracted, attachment_context=attachment)
-
-    blocked = turn({}, "按第一章出题", slots_, "附件仅有章节目录和知识点列表。")
-    assert blocked["slot_state"]["parent_confirmation_pending"]
-    state = blocked["slot_state"]
-    attached = turn(state, "已补充母题", {}, "例1 已知半径为 3，求圆的面积。")
-    question, = attached["questions"]
-    assert question.classification == "innovative" and question.provenance is None
-    rescoped = turn(state, "改成第二章", {"scope": "第二章"})
-    question, = rescoped["questions"]
-    assert question.provenance is not None and question.provenance.page == 7
+def test_preparation_retains_new_material_and_changed_scope_for_strategy():
+    state = {"types": [{"type": "compute", "count": 1}], "difficulty": "低",
+             "scope": "第一章", "source_mode": "new", "parent_confirmation_pending": True}
+    attached = chat_flow.handle_chat(
+        "bank", "doc", "教材", "已补充母题", [], state, extracted_slots={},
+        attachment_context="例1 已知半径为 3，求圆的面积。",
+    )
+    assert attached["generation_ready"]
+    assert "半径为 3" in attached["generation_attachment_context"]
+    assert not attached["generation_params"].allow_knowledge_only
+    rescoped = chat_flow.handle_chat(
+        "bank", "doc", "教材", "改成第二章", [], state, extracted_slots={"scope": "第二章"},
+    )
+    assert rescoped["generation_params"].scope == "第二章"
 
 
 @pytest.mark.parametrize(("previous", "extracted", "button", "expected"), [
@@ -345,26 +485,24 @@ def test_missing_parent_requires_attachment_with_question_or_changed_scope(monke
 ])
 def test_legacy_creative_source_precedence(previous, extracted, button, expected, monkeypatch):
     generate = Mock(return_value=[])
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     state = {"types": [{"type": "compute", "count": 1}], "difficulty": "低", "scope": "导数"}
     if previous:
         state["source_mode"] = previous
-    chat_flow.handle_creative("bank", "doc", "教材", "继续", [], state, source_mode=button,
-                              extracted_slots={"source_mode": extracted})
-    assert generate.call_args.args[0].source_mode == expected
+    result = chat_flow.handle_creative("bank", "doc", "教材", "继续", [], state, source_mode=button,
+                                     extracted_slots={"source_mode": extracted})
+    assert result["generation_params"].source_mode == expected
+    generate.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["variant_data", "variant_context", "new"])
-@pytest.mark.parametrize("attachment", ["本章学习要求掌握导数。", "1. 学习目标"])
-def test_explicit_source_requires_exercise_before_knowledge_only(mode, attachment, monkeypatch):
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [])
-    supplied = {"types": [{"type": "compute", "count": 1}], "difficulty": "低", "scope": "导数"}
-    first = chat_flow.handle_chat("b", "d", "教材", "出题", [], {}, source_mode=mode,
-                                  extracted_slots=supplied, attachment_context=attachment)
-    assert first["slot_state"]["parent_confirmation_pending"] and not first["questions"]
-    generate = Mock(return_value=[])
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    chat_flow.handle_chat("b", "d", "教材", "同意只按知识点创新", [], first["slot_state"],
-                          source_mode=mode, extracted_slots={})
-    effective = generate.call_args.args[0]
+def test_knowledge_only_consent_replaces_original_source_constraint(mode):
+    state = {"types": [{"type": "compute", "count": 1}], "difficulty": "低", "scope": "导数",
+             "source_mode": mode, "allowed_sources": [mode], "parent_confirmation_pending": True}
+    result = chat_flow.handle_chat(
+        "b", "d", "教材", "同意只按知识点创新", [], state,
+        source_mode=mode, extracted_slots={},
+    )
+    effective = result["generation_params"]
     assert effective.source_mode == "new" and effective.allow_knowledge_only
+    assert effective.allowed_sources == ["new"]

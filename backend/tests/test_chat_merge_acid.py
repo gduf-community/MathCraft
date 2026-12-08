@@ -16,13 +16,15 @@ from app.models import (
 from app.models import Question as SavedQuestion
 from app.schemas.api import GenerationReviewGroup
 from app.schemas.question import (
-    Difficulty, GenerateParams, OptionItem, OriginalAvailability, Question, QuestionProvenance,
+    Difficulty, GenerateParams, OptionItem, Question, QuestionProvenance,
     QuestionType, TypeCount,
 )
 from app.services import generation, question_review
 from app.services.question_delivery import review_with_refill
 from app.services.rag import chat_flow, question_gen, slots
 from app.services.rag.original_source import original_candidate_id
+from app.services.rag.question_gen import generate_questions as generate_from_material
+from sdk_model_support import question_strategy_state
 from test_generation_runs import post_chat
 from test_generation_runs import resources as resources
 
@@ -34,6 +36,7 @@ def _question(stem: str, kind: str = "single") -> Question:
     ] if kind == "single" else []
     return Question(
         type=QuestionType(kind), stem=stem, options=options, answer="A", analysis="合成解析",
+        classification="variant",
     )
 
 
@@ -90,7 +93,7 @@ def test_refill_uses_per_type_deficits_and_excludes_attempted_originals():
     assert {question.stem for question in calls[-1][0].existing_questions} == {
         "首题", "多余填空", "填空补题",
     }
-    assert calls[-1][0].refill_reasons == ("重复题目",)
+    assert [p.refill_reasons for p, _ in calls] == [(), (), ("重复题目",)]
     assert reviewed[-1][0] == {QuestionType.single: 1}
     assert stats.duplicates == 4 and stats.repaired == 6 and stats.solved == 4
     assert percents == sorted(percents) and min(percents) >= 0 and max(percents) <= 100
@@ -199,7 +202,14 @@ def test_approval_business_and_messages_rollback_together_and_retry(
     replay = client.post(endpoint, headers=teacher,
                          json={"confirm_id": confirm_id, "accepted": True})
     assert replay.status_code == 200, replay.text
+    assert replay.json()["accepted"] is True
+    assert client.post(endpoint, headers=teacher, json={
+        "confirm_id": confirm_id, "accepted": True,
+    }).json() == replay.json()
     with SessionLocal() as db:
+        paper = db.get(Paper, "synthetic-approval-paper")
+        assert paper.deleted if action == "delete" else paper.name == "审批新名"
+        assert db.get(ChatApproval, confirm_id).status == "accepted"
         assert db.get(ChatApproval, confirm_id).receipt == replay.json()["reply"]
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 4
 
@@ -296,7 +306,6 @@ def test_creative_refill_retains_source_scope_image_directive_and_run(
         kwargs["cancel_check"]()
         return (questions if len(reviews) > 1 else []), question_review.ReviewStats()
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
     monkeypatch.setattr(question_gen, "generate_questions", generate)
     monkeypatch.setattr(question_review, "review_questions", review)
     response = post_chat(client, teacher, resources, mode="creative", message=message)
@@ -331,16 +340,12 @@ def test_initial_original_shortage_keeps_need_confirm_classification(
         "source_mode": "original", "difficulty": "中",
     })
 
-    group = OriginalAvailability(
-        type=QuestionType.single, difficulty=Difficulty.mid, requested=2, available=0,
-        reasons={"原题选项缺失": 1}, items=[],
-    )
-
-    def insufficient(*args, **kwargs):
-        raise question_gen.NeedConfirmError.from_groups("导数", [group])
-
-    monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
-    response = post_chat(client, teacher, resources)
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *a, **kw: [{
+        "document_id": resources["document_id"], "source": "original", "page": 1,
+        "chunk_id": "incomplete-choice", "text": "# 导数\n## 选择题\n1. 求导数。\nA. 1 C. 3",
+    }])
+    monkeypatch.setattr(question_gen, "generate_questions", generate_from_material)
+    response = post_chat(client, teacher, resources, message="从教材取两道导数原题，单选，中等难度")
     assert response.status_code == 200, response.text
     assert response.json()["questions"] == [] and response.json()["batch_id"] is None
     assert not response.json()["done"] and "可用 0/2 道" in response.json()["reply"]
@@ -372,7 +377,7 @@ def test_original_shortage_confirmation_binds_snapshot_and_replays_after_new_car
         return {"types": [{"type": "single", "count": 2}], "scope": message,
                 "source_mode": "original", "difficulty": "中"}
 
-    def insufficient(params, *args, **kwargs):
+    def available_original(params, *args, **kwargs):
         question = _question(f"合成原题：{params.scope}")
         question.difficulty = Difficulty.mid
         question.classification = "original"
@@ -384,14 +389,10 @@ def test_original_shortage_confirmation_binds_snapshot_and_replays_after_new_car
         question.id = original_candidate_id(
             params.kb_id, params.scope, question.type, question.stem, question.options, question.provenance,
         )
-        group = OriginalAvailability(
-            type=question.type, difficulty=question.difficulty, requested=2, available=1,
-            reasons={}, items=[],
-        )
-        raise question_gen.NeedConfirmError.from_groups(params.scope, [group], approved_questions=[question])
+        return [question] if not params.existing_questions else []
 
     monkeypatch.setattr(slots, "extract_slots", extract)
-    monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
+    monkeypatch.setattr(question_gen, "generate_questions", available_original)
 
     def issue_card(scope):
         result = post_chat(client, teacher, resources, message=scope, request_id=str(uuid4()))
@@ -418,7 +419,7 @@ def test_original_shortage_confirmation_binds_snapshot_and_replays_after_new_car
         request_id = str(uuid4())
         rejected_ids.append(request_id)
         refused = confirm(confirmation_id, request_id) if confirmation_id else post_chat(
-            client, teacher, resources, message=message, request_id=request_id, source_mode="original",
+            client, teacher, resources, message=message, request_id=request_id,
         )
         assert refused.status_code == 409 and refused.json()["detail"]["code"] == expected_code, refused.text
         if confirmation_id is None:
@@ -480,20 +481,17 @@ def test_original_shortage_provider_failure_retries_only_without_delivery(
     original.id = original_candidate_id(
         resources["bank_id"], "积分", original.type, original.stem, original.options, original.provenance,
     )
-    group = OriginalAvailability(
-        type=original.type, difficulty=original.difficulty, requested=2, available=int(has_original),
-        reasons={}, items=[],
-    )
-
-    def insufficient(*args, **kwargs):
-        raise question_gen.NeedConfirmError.from_groups(
-            "积分", [group], approved_questions=[original] if has_original else [],
-        )
-
     recovered = False
     calls = []
 
     def refill(params, *_a, **_kw):
+        if params.source_mode == "original":
+            assert not params.variants_only
+            inventory = question_gen.OriginalCandidates(has_source=True)
+            if has_original:
+                inventory.append(original)
+                inventory.source_ids.add(original.id)
+            return inventory
         assert params.variants_only and params.scope == "积分"
         assert params.original_version == "frozen-source"
         calls.append(params.types[0].count)
@@ -502,12 +500,12 @@ def test_original_shortage_provider_failure_retries_only_without_delivery(
         variant = original.model_copy(update={"id": "synthetic-variant", "stem": "合成变式", "classification": "variant"})
         return [variant]
 
-    monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
     monkeypatch.setattr(question_gen, "generate_questions", refill)
     monkeypatch.setattr(question_review, "review_questions", lambda _db, _user, pool, *_a, **_kw: (
         pool, question_review.ReviewStats(),
     ))
-    initial = post_chat(client, teacher, resources, request_id=str(uuid4()))
+    initial = post_chat(client, teacher, resources, message="从教材取两道积分原题，单选，中等难度",
+                        request_id=str(uuid4()))
     assert initial.status_code == 200, initial.text
     card_id = initial.json()["assistant_message_id"]
     request_id = str(uuid4())
@@ -563,9 +561,6 @@ def test_chat_refill_rejects_punctuation_variants_before_delivery_and_persistenc
 ):
     stem = "求函数 $f(x)=x^2$ 的导数？"
     unique_stem = "求函数 $g(x)=x^3$ 在 $x=2$ 处的切线斜率？"
-    monkeypatch.setattr(chat_flow, "generate_questions", lambda *a, **k: [
-        _question(stem), _question("首轮未通过审核的合成题"),
-    ])
     reviews = []
 
     def review(db, owner, pool, params, *args, **kwargs):
@@ -576,6 +571,9 @@ def test_chat_refill_rejects_punctuation_variants_before_delivery_and_persistenc
 
     def generate(params, doc_name, **kwargs):
         kwargs["cancel_check"]()
+        if not reviews:
+            assert sum(item.count for item in params.types) == 2
+            return [_question(stem), _question("首轮未通过审核的合成题")]
         refills.append([question.stem for question in params.existing_questions])
         assert sum(item.count for item in params.types) == 1
         return [_question(stem[:-1] + punctuation), _question(unique_stem)]
@@ -600,34 +598,38 @@ def test_chat_refill_rejects_punctuation_variants_before_delivery_and_persistenc
 
 @pytest.mark.parametrize("phase", ["initial", "refill"])
 def test_chat_generation_value_error_is_safe_in_response_history_and_ledger(
-    client, teacher, resources, monkeypatch, phase,
+    client, teacher, resources, monkeypatch, sdk_model, phase,
 ):
     private_detail = "synthetic-private-generation-detail"
+    attempts = 0
 
-    def reject(*args, **kwargs):
+    def generate(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if phase == "refill" and attempts == 1:
+            return [_question("未通过审核的候选题")]
         raise ValueError(private_detail)
 
-    if phase == "initial":
-        monkeypatch.setattr(chat_flow, "generate_questions", reject)
-    else:
-        monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
-            [], question_review.ReviewStats(),
-        ))
-        monkeypatch.setattr(question_gen, "generate_questions", reject)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
+    monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
+        [], question_review.ReviewStats(),
+    ))
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200, response.text
-    if phase == "initial":
-        assert response.json()["reply"] == "模型调用失败，请稍后重试"
-    else:
-        assert response.json()["questions"] == [] and response.json()["batch_id"] is None
-        assert "请求 2 道，交付 0 道，缺额 2 道" in response.json()["reply"]
-        assert "生成未返回可用候选题 3 次" in response.json()["reply"]
+    body = response.json()
+    assert not body["done"] and body["questions"] == [] and body["batch_id"] is None
+    feedback = [question_strategy_state(call) for call in sdk_model.calls
+                if "question_strategy_step" in call.tools]
+    group, = feedback[-1]["groups"]
+    assert group["requested"] == group["missing"] == 2
+    assert group["remaining_generations"] == 0
+    failures = attempts - int(phase == "refill")
+    assert failures > 0 and group["generation_events"]["生成未返回可用候选题"] == failures
     assert private_detail not in response.text
     detail = client.get(f"/api/chat/sessions/{resources['session_id']}", headers=teacher)
     assert detail.status_code == 200 and private_detail not in detail.text
     with SessionLocal() as db:
         ledger = db.scalar(select(OpsRun))
-        expected = "GENERATION_ERROR" if phase == "initial" else "NO_PERSISTABLE_QUESTIONS"
-        assert ledger.status == "failed" and ledger.error_code == expected
+        assert ledger.status == "failed" and ledger.error_code == "GENERATION_ERROR"
         assert ledger.delivered_count == 0 and ledger.batch_id is None
         assert db.scalar(select(func.count()).select_from(GenerationBatch)) == 0

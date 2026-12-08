@@ -11,10 +11,49 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db import SessionLocal
-from app.models import BankMember, ChatApproval, ChatMessage, ChatRequest, Paper
+from app.models import BankMember, ChatApproval, ChatMessage, ChatRequest, ChatSession, Paper
 from app.models.base import as_utc, utcnow
 from test_chat_merge_acid import _approval
 from test_generation_runs import resources as resources
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_history_restores_original_receipt_after_session_mode_changes(
+    client, teacher, resources, monkeypatch, sdk_model, accepted,
+):
+    confirm_id = _approval(client, teacher, resources, monkeypatch, sdk_model, "update")
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    pending = client.get(f"{base}/confirm/{confirm_id}", headers=teacher)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["accepted"] is None and pending.json()["done"] is False
+    decided = client.post(f"{base}/confirm", headers=teacher,
+                          json={"confirm_id": confirm_id, "accepted": accepted})
+    assert decided.status_code == 200, decided.text
+    with SessionLocal.begin() as db:
+        db.get(ChatSession, resources["session_id"]).mode = "qa"
+        approval = db.get(ChatApproval, confirm_id)
+        approval.expires_at = utcnow() - timedelta(seconds=1)
+    history = client.get(base, headers=teacher)
+    assert history.status_code == 200, history.text
+    messages = history.json()["messages"]
+    receipt_messages = [m for m in messages if m.get("data_receipt")]
+    assert len(receipt_messages) == 1
+    message = receipt_messages[0]
+    assert message["role"] == "assistant" and message["mode"] == "data"
+    receipt = message["data_receipt"]
+    assert receipt["confirm_id"] == confirm_id
+    assert receipt["session_id"] == resources["session_id"]
+    assert receipt["task_id"] == decided.json()["task_id"]
+    assert receipt["targets"] == decided.json()["targets"]
+    assert receipt["reply"] == message["text"] == decided.json()["reply"]
+    assert receipt["accepted"] is accepted and receipt["done"] is True
+    assert messages[1]["mode"] == "data" and not messages[1].get("data_receipt")
+    reread = client.get(f"{base}/confirm/{confirm_id}", headers=teacher)
+    assert reread.status_code == 200 and reread.json()["task_id"] == receipt["task_id"]
+    assert reread.json()["accepted"] is accepted
+    assert client.post(f"{base}/confirm", headers=teacher,
+                       json={"confirm_id": confirm_id, "accepted": not accepted}).json() == decided.json()
+    assert client.get(base, headers=teacher).json()["messages"] == messages
 
 
 def test_committed_decision_survives_lost_response(
@@ -43,7 +82,10 @@ def test_committed_decision_survives_lost_response(
                         lambda db: pytest.fail("重读回执不应申请业务写权限"))
     replay = client.post(url, headers=teacher, json={**body, "accepted": False})
     assert replay.status_code == 200
-    assert replay.json() == {"reply": stored, "accepted": True, "done": True}
+    receipt = replay.json()
+    assert receipt["reply"] == stored and receipt["accepted"] is True and receipt["done"] is True
+    assert receipt["confirm_id"] == confirm_id and receipt["session_id"] == resources["session_id"]
+    assert receipt["task_id"] and receipt["targets"][0]["new_name"] == "审批新名"
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 4
         assert db.get(Paper, "synthetic-approval-paper").name == "审批新名"

@@ -181,7 +181,8 @@ def _ctx(canceled):
         user=None, session=SimpleNamespace(bank_id="fake-bank", document_id="fake-doc"),
         message="解释定义", history=[], api_key="fake-personal-key", doc_name="fake.pdf",
         progress_cb=lambda *_: None, cancel_check=canceled.is_set,
-        images=None, attachment_context="", qa_source="simplified", has_original=False,
+        images=None, image_filenames=(), attachment_context="",
+        qa_source="simplified", has_original=False,
     )
 
 

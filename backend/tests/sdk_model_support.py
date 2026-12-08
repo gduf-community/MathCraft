@@ -1,5 +1,6 @@
 """Offline SDK model for tests that exercise the application's actual Runner and tools."""
 
+import ast
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -55,6 +56,42 @@ def _intent_arguments(call: SdkCall) -> dict:
             "reply": "", "slots": None}
 
 
+def question_strategy_state(call: SdkCall) -> dict:
+    """Read the business feedback visible to the offline strategy model."""
+    assert isinstance(call.input, list)
+    for item in reversed(call.input):
+        if item.get("type") == "function_call_output":
+            try:
+                return json.loads(item["output"])
+            except json.JSONDecodeError:
+                return ast.literal_eval(item["output"])
+    return json.loads(call.input[0]["content"])
+
+
+def _question_strategy_arguments(call: SdkCall) -> dict:
+    state = question_strategy_state(call)
+    if state.get("error") == "用户已确认只交付现有可用原题，不再生成。":
+        return {"decision": {"action": "deliver"}}
+    missing = [group for group in state["groups"] if group["missing"]
+               and group["remaining_generations"]]
+    if not missing:
+        return {"decision": {"action": "deliver"}}
+    group = max(missing, key=lambda group: group["remaining_generations"])
+    allowed = state["task"]["allowed_sources"]
+    source = allowed[0]
+    if state["task"].get("original_shortage_choice") == "fill_with_variants" and (
+        state["task"].get("resuming_originals") or state.get("error") or any(
+            count for reason, count in group["generation_events"].items()
+            if reason != "首轮候选产出不足"
+        )
+    ):
+        source = "variant_data"
+    return {"decision": {
+        "action": "generate", "kind": group["type"], "difficulty": group["difficulty"],
+        "count": min(100, group["missing"]), "source_mode": source,
+    }}
+
+
 class FakeSdkModel(Model):
     """Return SDK response items and retain each model request for mode isolation assertions."""
 
@@ -65,11 +102,13 @@ class FakeSdkModel(Model):
         self.reply_fallback: Callable[[SdkCall], str] = lambda _: "你好。"
         self._defaults: dict[str, Callable[[SdkCall], dict]] = {
             "record_intent": _intent_arguments,
+            "question_strategy_step": _question_strategy_arguments,
             "request_questions": _question_arguments,
             "verify_question_symbolically": lambda _: {},
             "answer_from_material": lambda _: {"related": True, "answer": "根据材料可知。", "coverage": ""},
             "query_data": lambda _: {"queries": [{"entity": "favorites", "aggregate": "count",
                                                 "selection": {}}]},
+            "finish_data": lambda _: {"result_ids": []},
         }
 
     def on_tool(self, name: str, handler: Callable[[SdkCall], dict]) -> None:
@@ -102,6 +141,10 @@ class FakeSdkModel(Model):
         else:
             handlers = self._defaults | self._handlers
             priority = [*reversed(self._handlers), *self._defaults]
+            if "finish_data" in call.tools and isinstance(input, list) and any(
+                item.get("type") == "function_call_output" for item in input
+            ):
+                priority.insert(0, "finish_data")
             name = next((name for name in priority if name in call.tools), None)
             if name is None:
                 raise AssertionError(f"没有为 SDK 工具配置测试回复：{call.tools}")

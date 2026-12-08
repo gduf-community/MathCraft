@@ -1,23 +1,62 @@
 """Review and refill candidate questions for a single conversation turn."""
 
+import json
+from hashlib import sha256
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+from agents import function_tool
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
 from app.models.ops_run import RunErrorCode
-from app.schemas.api import ChapterDelivery, GenerationReviewGroup
+from app.schemas.api import DeliveryStatus, GenerationReviewGroup
 from app.schemas.question import GenerateParams, OriginalShortage, Question
-from app.services import chapter_generation, generation, question_review
+from app.services import generation, question_review
 from app.services.generation import GenerationEvents
 from app.services.generation_lifecycle import error_code
 from app.services.question_dedup import QuestionDeduper
 from app.services.question_delivery import Progress, review_with_refill
-from app.services.rag import chat_flow, question_gen
-from app.services.rag.chat_attachment_context import AttachmentContext
+from app.services.rag import chat_flow, material_retrieval, question_gen, retrieval, sdk_tools
+from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import LLMError, friendly_error
-from app.services.rag.question_gen import TYPE_LABELS, FailureCB
+from app.services.rag.original_source import SourceExercise
+from app.services.rag.question_gen import TYPE_LABELS, FailureCB, QuestionWithParent
 from app.services.rag.skills import ChatContext
+
+PENDING_QUESTION_BATCH = "pending_question_batch"
+
+
+class PendingCandidate(BaseModel):
+    """Reviewed content with the parent evidence needed if requirements change."""
+
+    question: Question
+    parent: SourceExercise | None = None
+
+    def restore(self) -> Question:
+        """Restore the internal comparison material without changing public Question."""
+        return QuestionWithParent.from_parent(self.question, self.parent) if self.parent else self.question
+
+
+class PendingQuestionBatch(BaseModel):
+    """Session-owned approvals bound to the exact reviewed task conditions."""
+
+    signature: str
+    candidates: list[PendingCandidate]
+
+
+def _task_signature(
+    ctx: ChatContext, params: GenerateParams, slots: dict, directive: str, material: str,
+) -> str:
+    task = params.model_dump(mode="json")
+    task["existing_questions"] = [q.model_dump(mode="json") for q in params.existing_questions]
+    payload = {
+        "user": ctx.user.id, "session": ctx.session.id, "task": task,
+        "difficulty_note": slots.get("difficulty_note"),
+        "mixed_difficulty": slots.get("mixed_difficulty"), "directive": directive,
+        "material": material,
+    }
+    return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,11 +75,42 @@ def approve_candidates(
     attachment_context: str, difficulty_note: str, mixed_difficulty: bool,
     cancel_check: Callable[[], None], progress: Progress, review_progress: Progress,
     initial_events: GenerationEvents, preapproved_originals: list[Question] | None = None,
+    preapproved_questions: list[Question] | None = None,
+    ctx: ChatContext,
 ) -> QuestionTurnResult:
     """Apply review and refill using the same frozen requirements and duplicate corpus."""
     deduper = QuestionDeduper(
         db, user_id, params.kb_id, existing_stems, params.existing_questions, api_key, cancel_check,
     )
+
+    seen: dict[str, dict] = {}
+    selected: list[dict] = []
+    pinned = material_retrieval.MaterialScope(
+        params.kb_id, params.doc_id, params.original_version, params.simplified_version,
+    )
+
+    def remember(hit: dict, _text: str) -> None:
+        identifier = hit.get("chunk_id")
+        if (isinstance(identifier, str) and hit.get("source") == "original"
+                and hit.get("document_id") == pinned.document_id
+                and (hit.get("source_version") or "legacy") == pinned.original_version):
+            seen[identifier] = hit
+
+    @function_tool(failure_error_function=None)
+    def select_generation_material(chunk_ids: list[str]) -> dict:
+        """选择本轮 search_material 读过的教材原文块作为后续命题材料，空列表恢复默认取材。"""
+        cancel_check()
+        if len(chunk_ids) > 8 or any(key not in seen for key in chunk_ids):
+            return {"error": "只能选择本轮读过的至多八个教材原文块。"}
+        selected[:] = retrieval.annotate_source_boundaries(
+            [seen[key] for key in dict.fromkeys(chunk_ids)], pinned.bank_id,
+            source_version=pinned.original_version,
+        )
+        cancel_check()
+        return {"selected": list(dict.fromkeys(chunk_ids))}
+
+    tools = [*sdk_tools.material_tools(ctx, remember, pinned, include_chunk_ids=True),
+             select_generation_material]
 
     def review(
         pool: list[Question], review_params: GenerateParams, _stems: list[str],
@@ -54,11 +124,17 @@ def approve_candidates(
     def refill(
         refill_params: GenerateParams, stems: list[str], report: Progress, on_failure: FailureCB,
     ) -> list[Question]:
+        def selected_blocks(_query: str) -> list[dict]:
+            cancel_check()
+            return list(selected)
+
         return question_gen.generate_questions(
             refill_params, doc_name, scope=refill_params.scope, mixed_difficulty=mixed_difficulty,
             difficulty_note=difficulty_note, existing_stems=stems, api_key=api_key,
             directive=directive, progress_cb=report, cancel_check=cancel_check,
-            allow_partial=True, on_failure=on_failure, attachment_context=attachment_context,
+            allow_partial=True, on_failure=on_failure,
+            retrieve_fn=selected_blocks if selected else None,
+            attachment_context=attachment_context,
         )
 
     requested = sum(item.count for item in params.types)
@@ -66,6 +142,8 @@ def approve_candidates(
         candidates, params, requested, existing_stems, review, refill,
         progress_cb=progress, cancel_check=cancel_check, initial_events=initial_events,
         deduper=deduper, preapproved_originals=preapproved_originals,
+        preapproved_questions=preapproved_questions,
+        api_key=api_key, material_tools=tools,
     )
     return QuestionTurnResult(questions, stats, groups, requested)
 
@@ -83,54 +161,26 @@ class PreparedQuestionTurn:
     failure_code: RunErrorCode | None = None
     shortage: OriginalShortage | None = None
     approved_originals: list[Question] = field(default_factory=list)
-    chapter_delivery: ChapterDelivery | None = None
+    delivery_status: DeliveryStatus = "waiting_input"
+    delivery_reason: str | None = "requirements_incomplete"
 
 
-def _prepare_chapter_turn(
-    ctx: ChatContext, request: dict, check: Callable[[], None], review_progress: Progress,
-) -> PreparedQuestionTurn:
-    slots = dict(ctx.slot_state)
-    result = PreparedQuestionTurn("", slots, False)
-    try:
-        plan = ctx.chapter_plan
-        if plan is None:
-            requirements = chapter_generation.requirements_from_request(slots, request)
-            slots["chapter_requirements"] = requirements.model_dump(mode="json", exclude_none=True)
-            if request.get("difficulty"):
-                slots["chapter_difficulty"] = request["difficulty"]
-            requirements = chapter_generation.apply_source_selection(
-                requirements, request, ctx.source_mode,
-            )
-            slots["chapter_requirements"] = requirements.model_dump(mode="json", exclude_none=True)
-            ctx.progress_cb(4, "正在定位章节并规划出题")
-            plan = chapter_generation.build_plan(ctx, requirements, request, check)
-            if ctx.freeze_chapter_plan is not None:
-                ctx.freeze_chapter_plan(plan)
-        result.params = chapter_generation.batch_params(plan)
-        if ctx.on_generate is not None:
-            ctx.on_generate(result.params)
-        result.questions, result.chapter_delivery, result.failure_code = (
-            chapter_generation.execute_plan(ctx, plan, check, review_progress)
-        )
-    except chapter_generation.ChapterClarification as exc:
-        result.reply = str(exc)
-        return result
-    except LLMError as exc:
-        result.reply = friendly_error(exc)
-        result.failure_code = error_code(exc)
-        return result
-    delivered = len(result.questions)
-    complete = sum(chapter.complete for chapter in result.chapter_delivery.chapters)
-    chapters = len(result.chapter_delivery.chapters)
-    result.reply = f"共交付 {delivered} 道题，{complete}/{chapters} 章完成。"
-    if not delivered and result.failure_code == RunErrorCode.MODEL_ERROR:
-        result.reply += "模型暂不可用，请重试此请求。"
-    result.done = result.failure_code is None
-    if result.done:
-        slots.pop("chapter_requirements", None)
-        slots.pop("chapter_difficulty", None)
-        slots["types"] = []
-    return result
+def legacy_question_turn(
+    slots: dict, frozen_plan: dict[str, object] | None = None,
+) -> PreparedQuestionTurn | None:
+    """Retire pending chapter execution while preserving the user's old requirements."""
+    requirements = slots.get("chapter_requirements")
+    if requirements is None and frozen_plan is None:
+        return None
+    prior = {"requirements": requirements, "difficulty": slots.get("chapter_difficulty")}
+    if frozen_plan is not None:
+        prior["frozen_plan"] = frozen_plan
+    return PreparedQuestionTurn(
+        "旧按章任务已停止续跑，历史消息、题目和报告仍可查看。"
+        "请重新发送原出题要求，确认总题量、题型、范围和来源约束；不会自动改写每章配额。"
+        "\n旧要求供核对：" + json.dumps(prior, ensure_ascii=False),
+        {}, False, delivery_reason="legacy_request_resubmission",
+    )
 
 
 def prepare_question_turn(
@@ -141,8 +191,9 @@ def prepare_question_turn(
     """Resolve the generation, clarification, shortage or failure before committing a turn."""
     generation_params: GenerateParams | None = None
     initial_events = GenerationEvents()
-    if ctx.chapter_plan is not None:
-        return _prepare_chapter_turn(ctx, {}, cancel_check, review_progress)
+    legacy = legacy_question_turn(ctx.slot_state)
+    if legacy is not None:
+        return legacy
 
     def begin(params: GenerateParams) -> None:
         nonlocal generation_params
@@ -160,10 +211,8 @@ def prepare_question_turn(
         return PreparedQuestionTurn(
             friendly_error(exc), ctx.slot_state, False, generation_params,
             failure_code=error_code(exc),
+            delivery_status="failed", delivery_reason=error_code(exc).value,
         )
-
-    if "chapter_request" in result:
-        return _prepare_chapter_turn(ctx, result["chapter_request"], cancel_check, review_progress)
 
     raw_failure = result.get("generation_error")
     failure_code = RunErrorCode(raw_failure) if raw_failure is not None else None
@@ -172,6 +221,11 @@ def prepare_question_turn(
         generation_params, failure_code=failure_code, shortage=result.get("original_shortage"),
         approved_originals=result.get("approved_originals", []),
     )
+    if failure_code is not None:
+        prepared.delivery_status = (
+            "waiting_input" if failure_code == RunErrorCode.NEED_CONFIRM else "failed"
+        )
+        prepared.delivery_reason = failure_code.value
     if not result.get("questions") and (generation_params is None or failure_code is not None):
         return prepared
 
@@ -187,11 +241,26 @@ def prepare_question_turn(
         ctx.attachment_context.text if isinstance(ctx.attachment_context, AttachmentContext)
         else ctx.attachment_context
     )
+    generation_material = result.get("generation_attachment_context", attachment_text)
+    signature = _task_signature(ctx, params, prepared.slots, directive, generation_material)
+    pending = None
+    if raw_pending := ctx.slot_state.get(PENDING_QUESTION_BATCH):
+        try:
+            pending = PendingQuestionBatch.model_validate(raw_pending)
+        except ValidationError:
+            prepared.slots.pop(PENDING_QUESTION_BATCH, None)
+    approved = []
+    if pending is not None:
+        previous = [candidate.restore() for candidate in pending.candidates]
+        if pending.signature == signature:
+            approved = previous
+        else:
+            candidates = [*previous, *candidates]
     try:
         delivery = approve_candidates(
             ctx.db, ctx.user.id, candidates, params, doc_name=ctx.doc_name, api_key=ctx.api_key,
             existing_stems=ctx.existing_stems or [], directive=directive,
-            attachment_context=result.get("generation_attachment_context", attachment_text),
+            attachment_context=generation_material,
             difficulty_note=str(prepared.slots.get("difficulty_note") or ""),
             mixed_difficulty=bool(prepared.slots.get("mixed_difficulty")), cancel_check=cancel_check,
             progress=ctx.progress_cb, review_progress=review_progress, initial_events=initial_events,
@@ -199,10 +268,25 @@ def prepare_question_turn(
                 [Question.model_validate(item) for item in prior_shortage["approved"]]
                 if prior_shortage is not None else None
             ),
+            preapproved_questions=approved,
+            ctx=ctx,
         )
+    except chat_flow.ParentRequired as exc:
+        cancel_check()
+        prepared.reply = str(exc)
+        prepared.slots = {**prepared.slots, "parent_confirmation_pending": True}
+        prepared.done = False
+        prepared.failure_code = RunErrorCode.NEED_CONFIRM
+        prepared.delivery_reason = "parent_material_required"
+        return prepared
     except (chat_flow.NeedConfirmError, LLMError, ValueError) as exc:
         cancel_check()
         prepared.failure_code = error_code(exc)
+        prepared.done = False
+        prepared.delivery_status = (
+            "waiting_input" if isinstance(exc, chat_flow.NeedConfirmError) else "failed"
+        )
+        prepared.delivery_reason = prepared.failure_code.value
         if isinstance(exc, chat_flow.NeedConfirmError):
             shortage = chat_flow.original_shortage_result({**prepared.slots, "scope": params.scope}, exc)
             prepared.reply = shortage["reply"]
@@ -218,11 +302,35 @@ def prepare_question_turn(
 
     prepared.questions = delivery.questions
     prepared.groups = delivery.groups
+    status = delivery.stats.delivery_status
+    prepared.delivery_status = status
+    prepared.delivery_reason = delivery.stats.delivery_reason or {
+        "complete": "requirements_satisfied", "partial": "quota_shortfall",
+        "waiting_input": "clarification_required", "budget_exhausted": "turn_budget_exhausted",
+    }[status]
+    prepared.done = status in ("complete", "partial")
+    if status == "waiting_input":
+        prepared.reply = delivery.stats.clarification or "请补充出题要求后继续。"
+        prepared.slots[PENDING_QUESTION_BATCH] = PendingQuestionBatch(
+            signature=signature, candidates=[PendingCandidate(
+                question=q, parent=q.parent if isinstance(q, QuestionWithParent) else None,
+            ) for q in delivery.questions],
+        ).model_dump(mode="json")
+        prepared.questions = []
+        return prepared
+    if status == "budget_exhausted":
+        prepared.reply = "本轮出题预算已用尽，尚未完成要求。请调整要求后重试。"
+        prepared.failure_code = RunErrorCode.GENERATION_ERROR
+        prepared.questions = []
+        return prepared
     prepared.reply = chat_flow.build_result_reply(
         len(delivery.questions), delivery.requested, delivery.stats, scope=params.scope or None,
         groups=delivery.groups, type_label=(TYPE_LABELS[params.types[0].type] if len(params.types) == 1
                                           else f"{len(params.types)} 类题型组合"),
     )
+    prepared.slots.pop(PENDING_QUESTION_BATCH, None)
     if delivery.questions:
         prepared.slots["types"] = []
+        for key in (SCOPE_ATTACHMENT_REFERENCES, "image_exercise", "image_note", "screenshot_scope"):
+            prepared.slots.pop(key, None)
     return prepared

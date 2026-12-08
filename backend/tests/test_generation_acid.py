@@ -14,6 +14,7 @@ from app.models import Question as QuestionRow
 from app.models.base import new_id
 from app.schemas.question import Question
 from app.services import cache, generation, question_review
+from app.services.rag import question_gen
 from conftest import create_bank
 
 
@@ -70,17 +71,26 @@ def test_canceled_chat_never_persists_turn(client, teacher, db, monkeypatch):
 def one_question():
     return Question(type="single", score=5, difficulty="中", stem="导数事务测试题",
                     options=[{"label": "A", "text": "1"}, {"label": "B", "text": "2"}],
-                    answer="A", analysis="测试解析", knowledgePoint="导数")
+                    answer="A", analysis="测试解析", knowledgePoint="导数", classification="variant")
 
 
-def fake_chat(monkeypatch, hook=None, questions=False):
+def fake_chat(monkeypatch, hook=None):
     def run(ctx):
         if hook:
             hook(ctx)
-        return {"reply": "模型完成", "done": True,
-                "slot_state": {"scope": "导数", "difficulty": "中",
-                               "types": [{"type": "single", "count": 1}]},
-                "questions": [one_question().model_dump()] if questions else []}
+        state = {"scope": "导数", "difficulty": "中", "source_mode": "variant_data",
+                 "types": [{"type": "single", "count": 1}]}
+        params = generation.build_params_from_slots(
+            state, ctx.session.bank_id, ctx.session.document_id,
+        )
+        ctx.on_generate(params)
+        return {"reply": "", "done": False, "generation_ready": True,
+                "generation_params": params, "slot_state": state, "questions": []}
+
+    monkeypatch.setattr(question_gen, "generate_questions", lambda *a, **k: [one_question()])
+    monkeypatch.setattr(question_review, "review_questions", lambda db, user, pool, *a, **k: (
+        pool, question_review.ReviewStats(solved=len(pool)),
+    ))
 
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {
         "intent": "generate", "confidence": "high",
@@ -157,9 +167,11 @@ def test_review_has_no_pending_writes_and_cancel_prevents_entire_turn(
 ):
     _, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
-    fake_chat(monkeypatch, questions=True)
+    fake_chat(monkeypatch)
+    reviewed = []
 
     def review(review_db, user_id, questions, *args, **kwargs):
+        reviewed.extend(questions)
         assert not review_db.new and not review_db.dirty
         assert client.post(f"/api/chat/sessions/{session_id}/cancel", headers=teacher).status_code == 202
         return questions, question_review.ReviewStats()
@@ -169,6 +181,7 @@ def test_review_has_no_pending_writes_and_cancel_prevents_entire_turn(
                            json={"message": "出题"})
     assert response.status_code == 200, response.text
     assert response.json()["questions"] == []
+    assert len(reviewed) == 1
     db.expire_all()
     assert db.query(ChatMessage).count() == db.query(GenerationBatch).count() == 0
 
@@ -176,10 +189,11 @@ def test_review_has_no_pending_writes_and_cancel_prevents_entire_turn(
 def test_chat_commit_failure_rolls_back_batch_messages_and_slots(client, teacher, db, monkeypatch):
     _, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
-    fake_chat(monkeypatch, questions=True)
+    fake_chat(monkeypatch)
 
     def reject_assistant(mapper, connection, target):
         if target.role == "assistant":
+            assert connection.execute(GenerationBatch.__table__.select()).first() is not None
             raise RuntimeError("fake-assistant-write-failure")
 
     event.listen(ChatMessage, "before_insert", reject_assistant)
@@ -211,7 +225,7 @@ def test_canceled_old_response_cannot_overwrite_new_completed_turn(client, teach
             assert newer.status_code == 409
             assert newer.json()["detail"]["code"] == "CHAT_BUSY"
 
-    fake_chat(monkeypatch, supersede, questions=True)
+    fake_chat(monkeypatch, supersede)
     older = client.post(endpoint, headers=teacher, json={"message": "被取消的旧一轮"})
     assert older.status_code == 200 and older.json()["batch_id"] is None
     assert older.json()["questions"] == []
@@ -229,7 +243,7 @@ def test_canceled_old_response_cannot_overwrite_new_completed_turn(client, teach
 def test_successful_chat_results_remain_readable_with_sql_state(client, teacher, db, monkeypatch):
     user_id, body = resources(client, teacher, db)
     session_id = session_for(client, teacher, body)
-    fake_chat(monkeypatch, questions=True)
+    fake_chat(monkeypatch)
 
     def unavailable():
         raise RedisError("fake-redis-unavailable")
@@ -238,6 +252,7 @@ def test_successful_chat_results_remain_readable_with_sql_state(client, teacher,
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
                            json={"message": "出题"})
     assert response.status_code == 200, response.text
+    assert response.json()["delivery_status"] == "complete"
     batch_id = response.json()["batch_id"]
     assert len(response.json()["questions"]) == 1
     db.expire_all()
@@ -257,7 +272,7 @@ def test_chat_final_write_rejects_deleted_document(client, teacher, db, monkeypa
             other.delete(other.get(Document, body["document_id"]))
             other.commit()
 
-    fake_chat(monkeypatch, remove, questions=True)
+    fake_chat(monkeypatch, remove)
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
                            json={"message": "出题"})
     assert response.status_code == 404, response.text

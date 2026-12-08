@@ -2,6 +2,7 @@
 /** 主线整合风险回归：真实 React/题库适配层，内存假服务，浏览器所有网络均阻断。 */
 import assert from 'node:assert/strict'
 import { runChatHistoryCases } from './merge-session-cases.mjs'
+import { runDataAgentCases } from './merge-data-cases.mjs'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -46,8 +47,8 @@ const bundle = await build({
     import TopBar from './src/components/layout/TopBar';
     import ChatInput from './src/components/tabs/GenerateTab/ChatInput';
     import GenerateTab from './src/components/tabs/GenerateTab';
-    import {downloadChatAttachment, sendChatMessage} from './src/api/backend.ts';
-    window.mergeChatTransport = {downloadChatAttachment, sendChatMessage};
+    import {confirmChat, downloadChatAttachment, readChatConfirmation, sendChatMessage} from './src/api/backend.ts';
+    window.mergeChatTransport = {confirmChat, downloadChatAttachment, readChatConfirmation, sendChatMessage};
     import TabBar from './src/components/layout/TabBar';
     import HistorySidebar from './src/components/layout/HistorySidebar';
     import RecordsTab from './src/components/tabs/RecordsTab';
@@ -310,7 +311,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
       '/api/chat/sessions/session-A/attachments/0')
   }, 'attachments')
 
-  await providerCase('explicit generation intents and free text use the same chat on an original-only document', async page => {
+  await providerCase('natural language generation preserves constraints without source overrides and keeps three modes', async page => {
     await page.evaluate(() => {
       const h = window.mergeHarness
       h.documents['bank-A'] = [{...h.doc('bank-A'), simplified_status:'unavailable'}]
@@ -327,26 +328,24 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     const modes = page.getByRole('group', {name:'对话模式'})
     assert.deepEqual(await modes.getByRole('button').allTextContents(), ['出题模式', '知识答疑', '数据管理'])
     await modes.getByRole('button', {name:'出题模式'}).click()
-    const intent = page.getByLabel('出题意图')
-    for (const [source, text] of [
-      ['', '你好'], ['original', '第一章，两道原题'], ['variant_data', '调整例一的数据'],
-      ['variant_context', '换成测量场景'], ['new', '两道中等单选和一道高难计算'], ['', '再来一道变式'],
+    assert.equal(await page.getByLabel('出题意图').count(), 0)
+    for (const text of [
+      '你好', '第一章，两道原题', '调整例一的数据',
+      '换成测量场景', '两道中等单选和一道高难计算', '再来一道变式',
     ]) {
-      assert.equal(await intent.inputValue(), '')
-      if (source) await intent.selectOption(source)
       await page.getByRole('textbox', {name:'出题消息'}).fill(text)
       await page.getByRole('button', {name:'发送', exact:true}).click()
       await page.getByText(`已收到 ${text}`, {exact:true}).waitFor()
       const payload = await page.evaluate(() => window.mergeHarness.payloads.at(-1))
       assert.equal(payload.mode, 'generate')
       assert.equal(payload.message, text)
-      assert.equal(Object.hasOwn(payload, 'source_mode'), Boolean(source))
-      if (source) assert.equal(payload.source_mode, source)
+      assert.equal(Object.hasOwn(payload, 'source_mode'), false)
+      assert.equal(Object.hasOwn(payload, 'source_clarification_id'), false)
     }
     assert.equal(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'createChatSession').length), 1)
   }, 'attachments')
 
-  await providerCase('source clarification survives opening history and accepts only a dropdown choice', async page => {
+  await providerCase('legacy source clarification keeps history readable and resumes with natural language', async page => {
     const pending = { id: '28d51f25-9d98-4ff0-9bf5-13b5a3c1c4f7', choices: ['original', 'variant_context'] }
     await page.evaluate(pendingSource => {
       const h = window.mergeHarness
@@ -361,7 +360,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
       h.backend.request = (_url, init) => {
         const payload = JSON.parse(init.body)
         h.choice = payload
-        const answer = {id:'choice-user', role:'user', text:'取教材原题'}
+        const answer = {id:'choice-user', role:'user', text:payload.message}
         return h.chatReply({reply:'已确认取材方式', user_message:answer, pending_source_clarification:null})
       }
     }, pending)
@@ -369,21 +368,22 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await page.evaluate(() => window.mergeApp.openSession({id:'session-A', title:'历史', bankId:'bank-A', docId:'doc-bank-A'}))
     await page.getByText('取材要求有冲突，请选择。', {exact:true}).waitFor()
     const send = page.getByRole('button', {name:'发送', exact:true})
-    assert.equal(await page.getByRole('button', {name:'重新生成'}).count(), 0)
+    assert.equal(await page.getByRole('button', {name:'重新生成'}).count(), 1)
+    assert.equal(await page.getByLabel('出题意图').count(), 0)
     assert.equal(await send.isEnabled(), false)
-    await page.getByLabel('出题意图').selectOption('original')
+    await page.getByRole('textbox', {name:'出题消息'}).fill('第二章，两道中等计算题，只取教材原题')
     assert.equal(await send.isEnabled(), true)
     await send.click()
     await page.getByText('已确认取材方式', {exact:true}).waitFor()
     const payload = await page.evaluate(() => window.mergeHarness.choice)
-    assert.equal(payload.source_clarification_id, pending.id)
-    assert.equal(payload.source_mode, 'original')
-    assert.equal(payload.message, '')
+    assert.equal(Object.hasOwn(payload, 'source_clarification_id'), false)
+    assert.equal(Object.hasOwn(payload, 'source_mode'), false)
+    assert.equal(payload.message, '第二章，两道中等计算题，只取教材原题')
     assert.match(payload.request_id, /^[0-9a-f-]{36}$/)
-    assert.equal(await page.evaluate(() => window.mergeApp.messages.at(-2)?.text), '取教材原题')
+    await page.getByText('第二章，两道中等计算题，只取教材原题', {exact:true}).waitFor()
   }, 'attachments')
 
-  await providerCase('published original remains selectable during reparse and shortage actions follow the server message', async page => {
+  await providerCase('natural language original request works during reparse and shortage actions follow the server message', async page => {
     const shortage = {scope:'第一章', groups:[], choices:['original_only', 'fill_with_variants']}
     await page.evaluate(shortage => {
       const h = window.mergeHarness
@@ -396,17 +396,14 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await selectBank(page)
     await page.getByRole('button', {name:'题库选择'}).click()
     await page.getByRole('button', {name:/bank-A[.]txt/}).click()
-    const source = page.getByLabel('出题意图')
     const send = page.getByRole('button', {name:'发送', exact:true})
     await page.getByRole('textbox', {name:'出题消息'}).fill('申请原题')
-    assert.equal(await source.inputValue(), '')
     assert.equal(await send.isEnabled(), true)
-    await source.selectOption('original')
     await send.click()
     const confirm = page.getByRole('button', {name:'仅使用可用原题'})
     await confirm.waitFor()
     assert.equal(await page.evaluate(() => window.mergeApp.pendingOriginalShortageMessageId), 'live-shortage')
-    assert.equal(await page.evaluate(() => window.mergeHarness.calls.find(call => call.name === 'sendChatMessage').args[8].sourceMode), 'original')
+    assert.equal(await page.evaluate(() => Object.hasOwn(window.mergeHarness.calls.find(call => call.name === 'sendChatMessage').args[8], 'sourceMode')), false)
     await page.evaluate(async shortage => {
       const h = window.mergeHarness
       h.backend.getChatSession = () => ({
@@ -886,7 +883,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
         }
         await window.mergeApp.openSession(session)
       }, {session, recovery})
-      await page.getByLabel('出题意图').selectOption('variant_context')
+      await page.getByRole('textbox', {name:'出题消息'}).fill('换背景')
       await page.getByRole('button', {name:'发送', exact:true}).click()
       if (recovery === 'manual') {
         const check = page.getByRole('button', {name:'查看发送状态'})
@@ -902,13 +899,12 @@ async function prepareConfirmation(page, entity, action = 'delete') {
         const app = window.mergeApp
         return {
           confirmation:app.pendingConfirm?.id ?? null, mode:app.sessionMode,
-          pendingSource:app.pendingSourceClarification,
           questions:app.questions.map(question => question.id),
           queriedBatches:calls.filter(call => call.name === 'listQuestions' && call.args[0].batch_id)
             .map(call => call.args[0].batch_id),
           sends:calls.filter(call => call.name === 'sendChatMessage').length,
         }
-      }), {confirmation:'new-approval', mode:'data', pendingSource:null, questions:['new-question'],
+      }), {confirmation:'new-approval', mode:'data', questions:['new-question'],
         queriedBatches:['new-batch'], sends:1})
       await page.getByRole('alertdialog', {name:'高危操作确认'}).getByText('另一标签页选中的收藏').waitFor()
     }, 'attachments')
@@ -2035,6 +2031,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
 
   }
   await runChatHistoryCases({providerCase, selectBank, settleRender})
+  await runDataAgentCases({providerCase, selectBank, settleRender})
 
   if (!(process.argv.includes('--chat-only') || process.argv.includes('--generation-only'))) {
   const chat = await mount('context')

@@ -6,6 +6,7 @@ Fernet 加密存库）→ 部署环境变量。前两者均可覆盖模型与接
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -71,6 +72,7 @@ class LLMError(RuntimeError):
 
 MISSING_KEY = "DeepSeek API Key 未配置：请到个人中心 → API 配置中填写"
 CONTEXT_LIMIT = "当前模型的上下文空间不足，请缩短输入或减少附件。"
+IMAGE_UNSUPPORTED = "当前模型不支持图片输入，请切换支持图片的模型，或将图片内容转为文字后重试。"
 _INVALID_JSON = "模型返回的 JSON 无法解析，请重试"
 _GENERIC_ERROR = "模型调用失败，请稍后重试"
 _BALANCE_ERROR = "DeepSeek 账户余额不足，请到个人中心 → API 配置更换密钥或充值后重试"
@@ -79,7 +81,7 @@ _RATE_ERROR = "模型接口请求过于频繁，请等一两分钟再试"
 _TIMEOUT_ERROR = "模型响应超时，请稍后重试"
 _STATUS_ERRORS = {401: _AUTH_ERROR, 402: _BALANCE_ERROR, 429: _RATE_ERROR}
 _SAFE_ERRORS = frozenset({
-    MISSING_KEY, CONTEXT_LIMIT, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
+    MISSING_KEY, CONTEXT_LIMIT, IMAGE_UNSUPPORTED, _INVALID_JSON, _GENERIC_ERROR, _BALANCE_ERROR,
     _AUTH_ERROR, _RATE_ERROR, _TIMEOUT_ERROR,
 })
 
@@ -107,6 +109,17 @@ def reset_thinking_probe() -> None:
     _thinking_off_cache.clear()
 
 
+def _rejects_image_input(exc: Exception) -> bool:
+    if not isinstance(exc, APIStatusError) or exc.status_code not in (400, 415, 422):
+        return False
+    return bool(re.search(
+        r"\bmodel does not support (?:image(?: inputs?)?|vision)\b"
+        r"|\bimage inputs? (?:is|are) not supported (?:by|for) (?:this|the) model\b"
+        r"|\bimage_url is only supported by certain models\b",
+        str(exc).lower(),
+    ))
+
+
 def friendly_error(exc: Exception) -> str:
     """仅返回固定提示，LLMError 的任意文本同样视为不可信。"""
     text = str(exc)
@@ -118,6 +131,8 @@ def friendly_error(exc: Exception) -> str:
         return _TIMEOUT_ERROR
     if isinstance(exc, APIStatusError) and exc.status_code in _STATUS_ERRORS:
         return _STATUS_ERRORS[exc.status_code]
+    if _rejects_image_input(exc):
+        return IMAGE_UNSUPPORTED
     lower = text.lower()
     if "insufficient balance" in lower or "402" in text:
         return _BALANCE_ERROR
@@ -131,6 +146,7 @@ def friendly_error(exc: Exception) -> str:
 
 
 _MODEL_ERROR_TRACE_CODES = {
+    IMAGE_UNSUPPORTED: "model_image_unsupported",
     _TIMEOUT_ERROR: "model_timeout",
     _RATE_ERROR: "model_rate_limit",
     _GENERIC_ERROR: "model_error",
@@ -278,7 +294,8 @@ def _rejects_parameter(exc: Exception) -> bool:
     鉴权、余额、限流、超时、网络错误换写法也没用，直接抛出去，
     否则一次 401 会被放大成两次无谓等待。
     """
-    if not isinstance(exc, APIStatusError) or exc.code == "model_not_found":
+    if (not isinstance(exc, APIStatusError) or exc.code == "model_not_found"
+            or _rejects_image_input(exc)):
         return False
     if exc.status_code == 404:
         return exc.param in (

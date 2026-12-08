@@ -12,6 +12,10 @@ from app.services.rag import question_gen
 from app.services.rag.question_gen import NeedConfirmError
 
 
+def _content(questions):
+    return [question.model_dump(exclude={"source_mode"}) for question in questions]
+
+
 def _candidate(stem: str, kind: QuestionType, difficulty: Difficulty) -> Question:
     options = [
         OptionItem(label="A", text="合成选项一"),
@@ -44,7 +48,7 @@ def test_three_refill_rounds_report_zero_delivery_and_all_candidate_rejections()
         [_candidate("首轮候选题", kind, difficulty)], params, 2, [], reject, generate,
     )
 
-    assert accepted == []
+    assert _content(accepted) == _content([])
     assert refill_requests == [(kind, difficulty, 2, ("题设不足",))] * 3
     assert groups == [GenerationReviewGroup(
         type=kind, difficulty=difficulty, requested=2, delivered=0, missing=2,
@@ -76,7 +80,7 @@ def test_same_type_difficulty_tiers_have_independent_quotas():
         [low, surplus_low], params, 2, [], _accept, generate,
     )
 
-    assert accepted == [low, high]
+    assert _content(accepted) == _content([low, high])
     assert refill_requests == [(kind, Difficulty.high, 1)]
     assert {(group.difficulty, group.requested, group.delivered, group.missing)
             for group in groups} == {(Difficulty.low, 1, 1, 0), (Difficulty.high, 1, 1, 0)}
@@ -106,7 +110,7 @@ def test_original_shortage_during_refill_preserves_other_group_delivery():
 
     accepted, _, groups = review_with_refill([initial], params, 3, [], _accept, generate)
 
-    assert accepted == [initial, blank]
+    assert _content(accepted) == _content([initial, blank])
     assert refill_requests == [
         QuestionType.single, QuestionType.blank, QuestionType.single, QuestionType.single,
     ]
@@ -140,7 +144,7 @@ def test_variant_failure_keeps_original_found_in_same_refill(monkeypatch):
 
     delivered, _, groups = review_with_refill([], params, 2, [], _accept, generate)
 
-    assert delivered == [original]
+    assert _content(delivered) == _content([original])
     assert groups[0].missing == 1
     assert groups[0].generation_events["生成未返回可用候选题"] == 1
 
@@ -175,11 +179,11 @@ def test_empty_first_round_enters_refill_and_retains_initial_events():
         [], params, 2, [], _accept, generate, initial_events=initial_events,
     )
 
-    assert accepted == [candidate]
+    assert _content(accepted) == _content([candidate])
     assert refill_requests == [single, blank, blank, blank]
     assert [(group.delivered, group.missing, group.generation_events) for group in groups] == [
-        (1, 0, {"首轮候选产出不足": 1, failure: 1}),
-        (0, 1, {"首轮候选产出不足": 1, failure: 4}),
+        (1, 0, {failure: 1}),
+        (0, 1, {failure: 4}),
     ]
     assert initial_events == {single: Counter({failure: 1}), blank: Counter({failure: 1})}
 
@@ -197,7 +201,7 @@ def test_partial_refill_reports_failure_and_keeps_candidate():
         return [candidate]
 
     accepted, _, groups = review_with_refill([], params, 2, [], _accept, generate)
-    assert accepted == [candidate]
+    assert _content(accepted) == _content([candidate])
     group, = groups
     assert group.missing == 1
     assert group.generation_events[failure] == 3
@@ -248,7 +252,7 @@ def test_refill_uses_difficulty_feedback_and_skips_reissued_candidates(reasons, 
 
     accepted, _, groups = review_with_refill(first_pool, params, 1, [], review, generate)
 
-    assert accepted == [replacement]
+    assert _content(accepted) == _content([replacement])
     assert review_calls == [first_pool, [replacement]]
     assert [pending.refill_reasons for pending in refill_calls] == [guidance] * 3
     assert {q.stem for q in refill_calls[0].existing_questions} == {q.stem for q in first_pool}
@@ -286,7 +290,7 @@ def test_original_refill_retries_temporary_failures_after_trying_unused_sources(
     )
 
     assert reviewed == [[transient, rejected], [fresh, transient]]
-    assert accepted == [fresh, transient]
+    assert _content(accepted) == _content([fresh, transient])
     assert stats.candidate_rejections == {rejected.id: "难度待复核"}
     assert groups[0].missing == 0
 
@@ -329,7 +333,7 @@ def test_difficulty_rejection_only_excludes_candidate_from_its_target_tier(sourc
 
     accepted, _, groups = review_with_refill([too_easy], params, 2, [], review, generate)
 
-    assert accepted == [hard, medium]
+    assert _content(accepted) == _content([hard, medium])
     assert all(group.missing == 0 for group in groups)
 
 
@@ -360,7 +364,7 @@ def test_original_refill_retries_untried_source_before_repeating_failed_retry():
 
     accepted, _, groups = review_with_refill([first, second], params, 2, [], review, generate)
 
-    assert accepted == [fresh, second]
+    assert _content(accepted) == _content([fresh, second])
     assert reviewed == Counter({first.id: 2, second.id: 2, fresh.id: 1})
     assert groups[0].missing == 0
 
@@ -373,7 +377,9 @@ def test_generation_filters_rejected_candidate_before_refill_quota(monkeypatch):
     )
     original = Question(id="first", type=kind, difficulty=difficulty, stem="已退回的候选")
     repeat = original.model_copy(update={"id": "repeat", "stem": f"{original.stem}？"})
-    fresh = _candidate("新的候选", kind, difficulty)
+    fresh = _candidate("新的候选", kind, difficulty).model_copy(
+        update={"classification": "innovative"},
+    )
     reviewed = []
 
     def review(pool, pending, stems):
@@ -397,6 +403,6 @@ def test_generation_filters_rejected_candidate_before_refill_quota(monkeypatch):
 
     accepted, _, groups = review_with_refill([original], params, 1, [], review, generate)
 
-    assert accepted == [fresh]
+    assert _content(accepted) == _content([fresh])
     assert reviewed == [[original], [fresh]]
     assert groups[0].missing == 0

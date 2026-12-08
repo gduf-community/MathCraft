@@ -9,12 +9,12 @@ from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShort
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
-from app.services.rag.llm import friendly_error
 from app.services.rag.original_source import has_attachment_exercise
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import (
-    TYPE_LABELS, FailureCB, NeedConfirmError, ParentRequired, generate_questions,
+    TYPE_LABELS, FailureCB, NeedConfirmError,
 )
+from app.services.rag.question_gen import ParentRequired as ParentRequired
 from app.services.rag.slots import (
     build_followup, build_natural_followup, build_params, extract_slots, merge_slots,
     missing_keys,
@@ -100,7 +100,8 @@ _DOCUMENT_REFERENCE = re.compile(
 _SCREENSHOT_REFERENCE = re.compile(
     r"(?P<negated>不要|不需要|无需|不用|不必|不再|不是|别|勿|不|排除|忽略)?\s*"
     r"(?:只|仅)?\s*(?:按照?|根据|依据|基于|参照|参考|围绕|结合|使用|用|以)?\s*"
-    r"(?:这张|这幅|这个|上传的|原来的|上一张)?(?:截图|图片|图中|图里|图上的|图(?=[，。,.\s出命做]|$))"
+    r"(?:(?P<previous>上一张|上张|上轮|上次|之前|原来|旧)(?:上传)?的?"
+    r"|这张|这幅|这个|本轮上传的|上传的|新)?(?:截图|图片|图中|图里|图上的|图(?=[，。,.\s出命做]|$))"
     r"(?:\s*(?P<excluded_after>不用|不使用|不参考|不采用|不要用|不要参考|不再用)"
     r"(?:了|啦)?(?=\s*(?:[，,。.!！?？;；:：\r\n]|$)))?"
 )
@@ -109,9 +110,10 @@ _SCREENSHOT_SCOPE = "截图覆盖的知识点"
 _SOURCE_CHOICES: list[SourceMode] = ["original", "variant_data", "variant_context", "new"]
 
 
-def screenshot_reference(message: str) -> str | None:
-    """Identify how this turn refers to a screenshot."""
-    matches = list(_SCREENSHOT_REFERENCE.finditer(message))
+def screenshot_reference(message: str, *, current_images: bool = False) -> str | None:
+    """有新上传时，只用针对当前图片的指令决定是否使用它们。"""
+    matches = [match for match in _SCREENSHOT_REFERENCE.finditer(message)
+               if not (current_images and match["previous"])]
     if any(match["negated"] or match["excluded_after"] for match in matches):
         return "exclude"
     return "include" if matches else None
@@ -147,7 +149,7 @@ def _await_source(state: dict, *, conflict: bool) -> dict:
         state["source_clarification_id"] = str(uuid4())
     reply = (
         "这次的取材要求有冲突，请确认要取教材原题、改数据、换背景，还是全新命题？"
-        if conflict else "请选择取教材原题、改数据、换背景或全新命题。"
+        if conflict else "请用文字说明要取教材原题、改数据、换背景、全新命题，或允许哪些混合来源。"
     )
     return {"reply": reply, "slot_state": state, "questions": [], "done": False}
 
@@ -212,7 +214,7 @@ def _guard(cancel_check: CancelCheck | None) -> None:
 
 def _with_document_scope(
     state: dict, message: str, document_id: str, attachment_context: str | AttachmentContext,
-    *, preserve_source_material: bool,
+    *, replace_scope: bool = False,
 ) -> tuple[dict, str]:
     context = (
         attachment_context if isinstance(attachment_context, AttachmentContext)
@@ -220,21 +222,27 @@ def _with_document_scope(
     )
     fresh_text = context.fresh_text
     state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
+    references = list(_DOCUMENT_REFERENCE.finditer(message))
+    attachment_declined = any(
+        reference["negated"] and reference["attachment"]
+        and re.match(r"(?:$|[，。；！？,.;!?]|的|中|里|出题)", message[reference.end():].lstrip())
+        for reference in references
+    )
+    if attachment_declined:
+        fresh_text = ""
     if str(state.get("scope") or "").strip():
-        if preserve_source_material:
-            reads = context.fresh_reads if message.strip() else context.carried_reads
-            if reads:
-                state[SCOPE_ATTACHMENT_REFERENCES] = [
-                    read.model_dump(exclude_defaults=True) for read in reads
-                ]
-                if not message.strip():
-                    return state, context.text
-        return state, fresh_text
+        if attachment_declined:
+            return state, ""
+        reads = [] if replace_scope else list(context.carried_reads)
+        reads.extend(read for read in context.fresh_reads if read not in reads)
+        if reads:
+            state[SCOPE_ATTACHMENT_REFERENCES] = [
+                read.model_dump(exclude_defaults=True) for read in reads
+            ]
+        return state, context.text if context.carried_reads and not replace_scope else fresh_text
 
-    attachment_declined = False
-    for reference in _DOCUMENT_REFERENCE.finditer(message):
+    for reference in references:
         if reference["negated"]:
-            attachment_declined |= bool(reference["attachment"])
             continue
         if reference["attachment"] and fresh_text.strip():
             if context.fresh_reads:
@@ -282,6 +290,7 @@ def handle_chat(
             progress_cb(percent, stage)
 
     report(3, "正在理解你的要求")
+    replace_scope = False
     if repeats_source_prompt(slot_state, message, source_mode):
         return _await_source(dict(slot_state), conflict=True)
     confirmed_parent = confirms_knowledge_only(slot_state, message, source_mode)
@@ -289,12 +298,17 @@ def handle_chat(
         state = {**slot_state}
         if confirmed_parent:
             state["source_mode"] = "new"
+            state["allowed_sources"] = ["new"]
     else:
         extracted = extracted_slots if extracted_slots is not None else extract_slots(
             message, history, api_key=api_key, images=images,
         )
         state = merge_slots(slot_state or {}, extracted)
-        reference = screenshot_reference(message)
+        replace_scope = bool(
+            str(extracted.get("scope") or "").strip()
+            and state.get("scope") != slot_state.get("scope")
+        )
+        reference = screenshot_reference(message, current_images=bool(images))
         replaces_scope = reference is None and bool(
             extracted.get("scope") and _SCREENSHOT_REPLACEMENT.search(message)
         )
@@ -323,23 +337,21 @@ def handle_chat(
             state["source_clarification_id"] = str(uuid4())
             state["source_clarification_pending"] = True
             state["source_conflict_message"] = message.strip()
-        elif source_mode or stated_source:
+        elif source_mode or stated_source or extracted.get("allowed_sources"):
             for key in (
                 "source_clarification_pending", "source_clarification_id", "source_conflict_message",
             ):
                 state.pop(key, None)
             if source_mode:
                 state["source_mode"] = source_mode
+                state["allowed_sources"] = [source_mode]
     state.pop("parent_confirmation_pending", None)
     state.pop("original_shortage_pending", None)
     source_conflict = bool(state.get("source_clarification_pending"))
     if source_conflict:
         state.pop("source_mode", None)
-    source_selection = bool(slot_state.get("source_clarification_id") and source_mode and not message.strip())
     generation_state, generation_context = _with_document_scope(
-        state, message, document_id, attachment_context,
-        preserve_source_material=source_conflict or source_selection
-        or bool(document_id and not state.get("source_mode")),
+        state, message, document_id, attachment_context, replace_scope=replace_scope,
     )
     if source_conflict:
         return _await_source(state, conflict=True)
@@ -358,7 +370,8 @@ def handle_chat(
         )
         return {"reply": reply, "slot_state": state,
                 "questions": [], "done": False}
-    if document_id and not generation_state.get("source_mode"):
+    if document_id and not (generation_state.get("source_mode")
+                            or generation_state.get("allowed_sources")):
         return _await_source(state, conflict=False)
 
     _guard(cancel_check)
@@ -370,71 +383,35 @@ def handle_chat(
     })
     if on_generate:
         on_generate(params)
-    requested = sum(t.count for t in params.types)
-    report(8, f"已确定 {requested} 道题，开始检索知识点")
-
-    def gen_progress(percent: int, stage: str) -> None:
-        _guard(cancel_check)
-        # 生成阶段占 10~75
-        report(10 + int(percent * 0.65), stage)
-
-    directive = creative_directive(params, state)
-    try:
-        questions = [] if shortage_choice else generate_questions(
-            params,
-            doc_name,
-            scope=scope,
-            mixed_difficulty=bool(state.get("mixed_difficulty")),
-            difficulty_note=str(state.get("difficulty_note") or ""),
-            existing_stems=existing_stems,
-            api_key=api_key,
-            hyde_text=hyde_text,
-            retrieve_fn=retrieve_fn,
-            progress_cb=gen_progress, directive=directive,
-            allow_partial=True,
-            on_failure=on_generation_failure,
-            attachment_context=generation_context,
-            **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
-        )
-    except ParentRequired as exc:
-        _guard(cancel_check)
-        return {"reply": str(exc), "slot_state": {
-            **state, "parent_confirmation_pending": True,
-            **({"scope": scope} if scope != _SCREENSHOT_SCOPE else {}),
-        }, "questions": [], "done": False, "generation_error": RunErrorCode.NEED_CONFIRM}
-    except NeedConfirmError as exc:
-        return original_shortage_result({**state, "scope": scope}, exc)
-    except ValueError as exc:
-        _guard(cancel_check)
-        return {"reply": friendly_error(exc), "slot_state": state, "questions": [], "done": True,
-                "generation_error": RunErrorCode.GENERATION_ERROR}
-
-    _guard(cancel_check)
-    report(78, f"已生成 {len(questions)} 道，正在查重与评估难度")
-    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
-    state.pop("image_exercise", None)
-    state.pop("image_note", None)
-    state.pop("screenshot_scope", None)
+    report(8, "出题需求已确认，交由策略安排首次生成")
     if scope != _SCREENSHOT_SCOPE:
         state["scope"] = scope
     return {
-        "reply": DONE_REPLY.format(n=len(questions)),
+        "reply": "",
+        "generation_ready": True,
+        "generation_params": params,
         "generation_attachment_context": generation_context,
-        "generation_directive": directive,
+        "generation_directive": creative_directive(params, state),
         "slot_state": state,
-        "questions": questions,
-        "done": True,
+        "questions": [],
+        "done": False,
     }
 
 
 def creative_directive(params: GenerateParams, state: dict) -> str:
     """Keep innovation and image instructions consistent during generation and refill."""
+    constraints = "\n".join(params.constraints)
+    if params.maximum_original_percent is not None:
+        constraints += f"\n最终交付的原题占比不得超过 {params.maximum_original_percent}%。"
+    if params.maximum_original_count is not None:
+        constraints += f"\n最终交付的原题最多 {params.maximum_original_count} 道。"
     if params.allow_knowledge_only:
-        return CREATIVE_SYSTEM_EXTRA
+        return CREATIVE_SYSTEM_EXTRA + ("\n" + constraints if constraints else "")
     if params.source_mode != "new":
-        return ""
+        return constraints.strip()
     note = state.get("image_note")
-    return CREATIVE_SYSTEM_EXTRA + (f"\n参考图片的题型说明：{note}" if note else "")
+    return (CREATIVE_SYSTEM_EXTRA + (f"\n参考图片的题型说明：{note}" if note else "")
+            + ("\n" + constraints if constraints else ""))
 
 
 def handle_creative(

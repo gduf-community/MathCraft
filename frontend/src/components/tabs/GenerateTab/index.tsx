@@ -12,6 +12,7 @@ import { OriginalShortageNotice } from '../../ui/OriginalShortageNotice'
 import RobotAvatar from './RobotAvatar'
 import ChatInput from './ChatInput'
 import { QuestionRevisionPanel, RevisionQuestion } from './QuestionRevisionPanel'
+import { DataOperationReceipt } from './DataOperationDetails'
 
 function MessageAttachment({ sessionId, attachment }: { sessionId: string; attachment: ChatAttachment }) {
   const { showToast } = useApp()
@@ -63,7 +64,7 @@ export default function GenerateTab() {
     messages, botThinking, profile, retryChat, editChat, activeSessionId, failedChatTurns, questionRevision,
     showToast, chatProgress, chatStartedAt, addChatAttachments, pendingConfirm, confirmBusy,
     sessionLoading, questionsClearing, chatStatusUnconfirmed,
-    chatPauseStatus, confirmChatShortage, pendingOriginalShortageMessageId, pendingSourceClarification, sessionMode,
+    chatPauseStatus, confirmChatShortage, pendingOriginalShortageMessageId, sessionMode,
   } = useApp()
   const showWelcome = !questionRevision && messages.length === 0 && !botThinking
     && pendingConfirm === null && !sessionLoading
@@ -93,7 +94,7 @@ export default function GenerateTab() {
   const lastAssistantIndex = messages.reduce((acc, m, i) => (m.role === 'assistant' ? i : acc), -1)
   const lastUserIndex = messages.reduce((acc, m, i) => (m.role === 'user' ? i : acc), -1)
   const regenerateFrom = (assistantIndex: number) => {
-    if (interactionBusy || pendingSourceClarification) return
+    if (interactionBusy) return
     for (let j = assistantIndex - 1; j >= 0; j--) {
       if (messages[j].role === 'user') {
         retryChat(messages[j].id)
@@ -175,8 +176,9 @@ export default function GenerateTab() {
                             ))}
                           </ul>
                         ) : null}
-                        {m.role === 'assistant' ? <Latex text={m.text} /> : m.text}
+                        {m.role === 'assistant' && m.mode !== 'data' && !m.data_receipt ? <Latex text={m.text} /> : m.text}
                       </div>
+                      {m.role === 'assistant' && m.data_receipt && <DataOperationReceipt receipt={m.data_receipt} />}
                       {m.role === 'assistant' && m.chapter_delivery && (
                         <div className="mt-2">
                           <ChapterDeliveryReport delivery={m.chapter_delivery} />
@@ -249,7 +251,7 @@ export default function GenerateTab() {
                           >
                             <Copy size={13} />
                           </button>
-                          {!questionRevision && !pendingSourceClarification && i === lastAssistantIndex && (
+                          {!questionRevision && i === lastAssistantIndex && (
                             <button
                               type="button"
                               title="基于你的上一条消息重新生成"

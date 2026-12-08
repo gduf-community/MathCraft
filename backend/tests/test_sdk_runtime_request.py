@@ -39,12 +39,12 @@ def wire(monkeypatch):
     return install
 
 
-def _completion(model, *, text=None, tool=None):
+def _completion(model, *, text=None, tool=None, call_id=None):
     message = {"role": "assistant", "content": text}
     if tool is not None:
         name, arguments = tool
         message["tool_calls"] = [{
-            "id": f"call_{name}", "type": "function",
+            "id": call_id or f"call_{name}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)},
         }]
     return httpx.Response(200, json={
@@ -389,3 +389,72 @@ def test_json_agent_rejects_invalid_output_without_implicit_retry(wire, text):
     with pytest.raises(llm.LLMError, match=llm._INVALID_JSON):
         sdk_runtime.run_json_agent("fixture", "Return JSON", "Solve", _user_key(_COMPATIBLE))
     assert len(calls) == 1
+
+
+def test_domain_gate_returns_missing_items_to_same_agent(wire):
+    attempts = []
+
+    @function_tool(failure_error_function=None)
+    def deliver() -> dict[str, int]:
+        """Check the current reviewed items."""
+        attempts.append(None)
+        return {"missing": max(0, 2 - len(attempts))}
+
+    def handler(request, body):
+        if attempts:
+            assert body["messages"][-1]["role"] == "tool"
+            assert "missing" in body["messages"][-1]["content"]
+        return _completion(body["model"], tool=("deliver", {}), call_id=f"call_{len(attempts)}")
+
+    wire(handler)
+    result = sdk_runtime.run_agent(
+        "delivery", "Deliver reviewed items", "Generate", _user_key(_OFFICIAL), [deliver],
+        terminal_tools=["deliver"], accept_terminal=lambda output: output == {"missing": 0},
+        max_turns=2,
+    )
+    assert result == {"missing": 0}
+    assert len(attempts) == 2
+
+def test_auth_failure_after_observation_cannot_replay_business_action(wire, monkeypatch):
+    runs = []
+
+    @function_tool(failure_error_function=None)
+    def attempt() -> str:
+        """Run a fixture business action."""
+        runs.append(1)
+        return "reviewed"
+
+    def handler(request, body):
+        if body["messages"][-1]["role"] == "tool":
+            return httpx.Response(401, json={"error": {"message": "fixture expired"}})
+        return _completion(body["model"], tool=("attempt", {}))
+
+    wire(handler)
+    monkeypatch.setattr(llm, "get_platform_llm", lambda: ("fixture-backup", _COMPATIBLE, "backup"))
+    with pytest.raises(llm.LLMError):
+        sdk_runtime.run_agent(
+            "delivery", "Review", "Generate", _user_key(_OFFICIAL), [attempt],
+            terminal_tools=["attempt"], accept_terminal=lambda _: False,
+        )
+    assert len(runs) == 1
+
+def test_parallel_actions_from_noncompliant_provider_never_run(wire):
+    actions = []
+
+    @function_tool(failure_error_function=None)
+    def change() -> str:
+        """Stage a fixture change."""
+        actions.append(1)
+        return "ok"
+
+    def handler(request, body):
+        data = _completion(body["model"], tool=("change", {})).json()
+        calls = data["choices"][0]["message"]["tool_calls"]
+        calls.append({**calls[0], "id": "call_another"})
+        return httpx.Response(200, json=data)
+
+    wire(handler)
+    with pytest.raises(sdk_runtime.InvalidTermination):
+        sdk_runtime.run_agent("fixture", "Stage changes", "Go", _user_key(_OFFICIAL), [change],
+                              terminal_tools=["change"])
+    assert actions == []

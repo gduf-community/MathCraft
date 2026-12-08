@@ -1,4 +1,4 @@
-import type { DocumentSourceAvailability, DocumentStatus, GenerationSourceMode } from '../types'
+import type { DocumentSourceAvailability } from '../types'
 import type { ApiDocument } from './backend'
 
 export function mapDocumentSourceAvailability(
@@ -13,15 +13,4 @@ export function mapDocumentSourceAvailability(
     originalError: original_error,
     simplifiedError: simplified_error,
   }
-}
-
-export function documentSourceIssue(
-  document: { status?: DocumentStatus; sourceAvailability?: DocumentSourceAvailability } | undefined,
-  source: GenerationSourceMode,
-): string | undefined {
-  const availability = document?.sourceAvailability
-  if (!document) return '文档来源状态暂不可用'
-  if (document.status === 'deleting') return '文档正在删除'
-  if (source !== 'original' || availability?.original) return undefined
-  return availability?.originalError ? `原文段落不可用：${availability.originalError}` : '原文段落尚未就绪'
 }

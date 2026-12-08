@@ -6,12 +6,161 @@ from uuid import uuid4
 import pytest
 
 from app.models import Paper
+from app.models.chat import ChatSession
 from app.models.base import new_id
-from app.services.rag import material_retrieval, qa, retrieval, slots
+from app.schemas.question import Question
+from app.services import question_turn
+from app.services.question_review import ReviewStats
+from app.services.rag import material_retrieval, qa, retrieval, sdk_runtime, slots
 from test_chat_modes import chat_context as chat_context
 
 MATERIAL_TOOLS = {"document_sources", "search_material", "read_chat_attachment"}
-DATA_TOOLS = {"query_data", "preview_data_change", "clarify_data"}
+DATA_TOOLS = {"query_data", "read_result_page", "preview_data_change", "preview_result_change",
+              "read_chat_attachment", "clarify_data", "read_execution_receipt", "finish_data"}
+
+
+@pytest.mark.parametrize("status", ["complete", "partial", "budget_exhausted", "waiting_input", "failed"])
+def test_delivery_outcome_is_preserved_in_first_response_and_request_replay(
+    client, teacher, chat_context, sdk_model, monkeypatch, status,
+):
+    _, _, session_id, _ = chat_context
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "source_mode": "new", "scope": "导数", "difficulty": "中",
+        "types": [{"type": "compute", "count": 2}],
+    }})
+
+    def deliver(_db, _user_id, _candidates, params, **kwargs):
+        if status == "failed":
+            raise sdk_runtime.InvalidTermination("fixture invalid termination")
+        count = {"complete": 2, "partial": 1}.get(status, 0)
+        questions = [Question(type="compute", stem=f"计算 {i}+2", answer=str(i + 2), analysis="相加")
+                     for i in range(count)]
+        return question_turn.QuestionTurnResult(questions, ReviewStats(
+            delivery_status=status, delivery_reason="fixture_reason", clarification="请补充材料。",
+        ), [], 2)
+
+    monkeypatch.setattr(question_turn, "approve_candidates", deliver)
+    request_id = str(uuid4())
+    url = f"/api/chat/sessions/{session_id}"
+    payload = {"message": "出两道中难导数计算题，全新命题", "request_id": request_id}
+    first = client.post(url + "/messages", headers=teacher, json=payload)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["delivery_status"] == status
+    assert body["delivery_reason"] == ("MODEL_ERROR" if status == "failed" else "fixture_reason")
+    assert body["done"] == (status in ("complete", "partial"))
+    calls = len(sdk_model.calls)
+    replay = client.post(url + "/messages", headers=teacher, json=payload)
+    receipt = client.get(url + f"/requests/{request_id}", headers=teacher)
+    assert replay.status_code == receipt.status_code == 200
+    for result in (replay.json(), receipt.json()["result"]):
+        assert result["delivery_status"] == body["delivery_status"]
+        assert result["delivery_reason"] == body["delivery_reason"]
+    assert len(sdk_model.calls) == calls
+
+
+@pytest.mark.parametrize("error", [sdk_runtime.InvalidTermination, sdk_runtime.TurnBudgetExceeded])
+def test_qa_protocol_failure_without_attachments_is_not_completed(
+    client, teacher, chat_context, sdk_model, monkeypatch, error,
+):
+    """SDK 协议失败不能被无附件答疑降级伪装成成功。"""
+    _, _, session_id, _ = chat_context
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        material_retrieval.MaterialHits("test-version", [{"text": "导数描述变化率。"}]),
+        None,
+    ))
+
+    def fail(_call):
+        raise error("fixture protocol failure")
+
+    sdk_model.on_tool("answer_from_material", fail)
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "解释一下导数", "mode": "qa"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert not body["done"] and body["questions"] == []
+    assert body["error"]["code"] == "MODEL_ERROR"
+    assert any("answer_from_material" in call.tools for call in sdk_model.calls)
+
+
+def test_old_pending_chapter_request_requires_resubmission_without_losing_history(
+    client, teacher, chat_context, sdk_model, db,
+):
+    """旧任务不再调用章节控制器，也不把旧配额静默变成普通总量。"""
+    _, _, session_id, _ = chat_context
+    session = db.get(ChatSession, session_id)
+    session.slot_state_json = json.dumps({
+        "chapter_requirements": {"chapters": ["第三章"], "minimum_per_chapter": 6,
+                                 "maximum_original_percent": 30},
+    }, ensure_ascii=False)
+    db.commit()
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "继续出题", "mode": "generate"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert not body["done"] and body["questions"] == []
+    assert "重新发送" in body["reply"] and "30" in body["reply"]
+    assert "chapter_requirements" not in body["slot_state"]
+    history = client.get(f"/api/chat/sessions/{session_id}", headers=teacher).json()["messages"]
+    assert history[-2]["text"] == "继续出题"
+
+
+def test_old_pending_chapter_request_routes_cross_mode_before_legacy_notice(
+    client, teacher, chat_context, db, monkeypatch,
+):
+    from app.api import chat
+
+    _, _, session_id, _ = chat_context
+    session = db.get(ChatSession, session_id)
+    session.slot_state_json = json.dumps({"chapter_requirements": {"minimum_per_chapter": 6}})
+    db.commit()
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "data", "confidence": "high", "reason": "查询试卷",
+    })
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "查询我的试卷", "mode": "generate"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "mode_mismatch" and body["suggested_template"] == "data"
+    assert "重新发送" not in body["reply"]
+    assert body["slot_state"]["chapter_requirements"]["minimum_per_chapter"] == 6
+
+
+def test_uncovered_qa_answer_can_complete_normally(
+    client, teacher, chat_context, sdk_model, monkeypatch,
+):
+    _, _, session_id, _ = chat_context
+    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
+        material_retrieval.MaterialHits("test-version", [{"text": "导数描述变化率。"}]), None,
+    ))
+    sdk_model.on_tool("answer_from_material", lambda _: {
+        "related": False, "answer": "", "coverage": "导数",
+    })
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "解释一下群论", "mode": "qa"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["done"] and body["delivery_status"] == "complete"
+    assert "覆盖范围" in body["reply"] and not body.get("error")
+
+
+def test_ordinary_message_ignores_legacy_source_override_and_keeps_stated_intent(
+    client, teacher, chat_context, sdk_model,
+):
+    """普通发送不再由旧客户端下拉值覆盖文字中的来源要求。"""
+    _, _, session_id, _ = chat_context
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "source_mode": "new", "scope": "第三章 导数",
+        "types": [{"type": "proof", "count": None}], "difficulty": "高",
+    }})
+    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                           json={"message": "第三章出高难全新证明题", "source_mode": "original"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["slot_state"]["source_mode"] == "new"
+    assert not body["done"] and body["questions"] == []
+    assert body.get("pending_source_clarification") is None
 
 
 @pytest.mark.parametrize("mode", ["generate", "creative"])
@@ -35,24 +184,18 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
     ]
 
 
-@pytest.mark.parametrize(("mode", "selected", "stated"), [
-    ("generate", "original", "new"), ("creative", None, "conflict"),
-])
+@pytest.mark.parametrize("mode", ["generate", "creative"])
 def test_conflicting_sources_wait_for_choice_across_chat_turns(
-    client, teacher, chat_context, sdk_model, mode, selected, stated,
+    client, teacher, chat_context, sdk_model, mode,
 ):
     """Hold the quota until the user resolves competing delivery instructions."""
     _, _, session_id, _ = chat_context
     url = f"/api/chat/sessions/{session_id}/messages"
     quota = {"type": "compute", "count": 2, "difficulty": "中"}
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "source_mode": stated, "types": [quota], "scope": "导数",
+        "source_mode": "conflict", "types": [quota], "scope": "导数",
     }})
-    request = {"mode": mode, "message": "出两道中难导数计算题，全部全新命题"}
-    if selected:
-        request["source_mode"] = selected
-    else:
-        request["message"] += "，同时必须逐字照抄原题"
+    request = {"mode": mode, "message": "出两道中难导数计算题，全部全新命题，同时必须逐字照抄原题"}
     first = client.post(url, headers=teacher, json=request)
     assert first.status_code == 200, first.text
     body = first.json()
@@ -66,12 +209,9 @@ def test_conflicting_sources_wait_for_choice_across_chat_turns(
     assert repeated.json()["reply"] == body["reply"]
 
     resolve = {"mode": mode, "message": "取教材原题"}
-    if selected:
-        resolve.update(source_mode="original", message="按所选方式")
-    else:
-        sdk_model.on_tool(
-            "request_questions", lambda _: {"requirements": {"source_mode": "original"}},
-        )
+    sdk_model.on_tool(
+        "request_questions", lambda _: {"requirements": {"source_mode": "original"}},
+    )
     confirmed = client.post(url, headers=teacher, json=resolve)
     assert confirmed.status_code == 200, confirmed.text
     result = confirmed.json()
@@ -162,7 +302,7 @@ def test_data_tools_query_then_preview_without_mutating_paper(
     assert preview.json()["confirm"]["id"] and preview.json()["done"] is False
     db.refresh(paper)
     assert paper.name == "导数测验"
-    assert [set(call.tools) for call in sdk_model.calls] == [DATA_TOOLS, DATA_TOOLS]
+    assert [set(call.tools) for call in sdk_model.calls] == [DATA_TOOLS] * 3
 
 
 def test_qa_uses_published_original_when_simplified_has_no_match(sdk_model, monkeypatch):

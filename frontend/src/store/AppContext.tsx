@@ -2,7 +2,6 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ReactNode } from 'react'
 import * as api from '../api/backend'
 import * as banksApi from '../api/banks'
-import { documentSourceIssue } from '../api/documentSourceAvailability'
 import { getSessionGeneration } from '../api/session'
 import type {
   AssembleRecord,
@@ -10,7 +9,6 @@ import type {
   ChatMessage,
   ChatMode,
   Difficulty,
-  GenerationSourceMode,
   ExamWindow,
   FavoriteGroup,
   KbDocument,
@@ -59,6 +57,8 @@ function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
   return detail.messages.map((message, index) => ({
     id: message.id || `m-his-${index}`,
     role: message.role,
+    mode: message.mode,
+    data_receipt: message.data_receipt,
     text: message.text,
     attachments: message.attachments,
     original_shortage: message.original_shortage,
@@ -116,9 +116,6 @@ async function waitForChatTurn(
 }
 
 interface ChatDraft {
-  sourceMode?: GenerationSourceMode
-  sourceVersion?: number
-  sourceClarificationId?: string
   text: string
   textVersion: number
   attachments: DraftAttachment[]
@@ -272,9 +269,6 @@ interface AppState {
   spaces: StudySpace[]
   selectedKbId: string
   selectedDocId: string
-  chatSourceMode: GenerationSourceMode | null
-  setChatSourceMode: (source: GenerationSourceMode | null) => void
-  chatSourceIssue: string | undefined
   sourceDocumentsStatus: 'loading' | 'error' | null
   retrySourceDocuments: () => void
   selectKb: (id: string) => void
@@ -401,12 +395,13 @@ interface AppState {
   /** 最近一次意图识别建议的模式（仅提示，不自动切换） */
   modeSuggested: ChatMode | null
   modeSuggestionId: string | null
-  pendingSourceClarification: api.PendingSourceClarification | null
-  sourceChoiceReady: boolean
   /** 数据管理高危操作待确认载荷 */
   pendingConfirm: ChatConfirm | null
   confirmBusy: boolean
+  confirmError: api.ChatTurnError | null
+  confirmReceiptUnconfirmed: boolean
   confirmOperation: (accepted: boolean) => Promise<void>
+  recoverConfirmation: () => Promise<void>
   chatAttachments: DraftAttachment[]
   addChatAttachments: (files: File[]) => void
   removeChatAttachment: (id: string) => void
@@ -503,7 +498,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const draftKey = activeSessionId
     ? sessionDraftKey(activeSessionId)
     : documentDraftKey(selectedKbId, selectedDocId)
-  const { text: inputDraft, attachments: chatAttachments, sourceMode: chatSourceMode = null } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
+  const { text: inputDraft, attachments: chatAttachments } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
   const failedChatTurns = activeSessionId ? chatFailures.get(activeSessionId) : undefined
   const chatStatusUnconfirmed = activeSessionId !== null && unconfirmedChatTurns.has(activeSessionId)
   const updateDraft = useCallback((key: string, update: (draft: ChatDraft) => ChatDraft) => {
@@ -512,7 +507,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const next = update(previous)
     if (next === previous) return
     const drafts = new Map(current)
-    if (next.text || next.attachments.length || next.sourceMode) drafts.set(key, next)
+    if (next.text || next.attachments.length) drafts.set(key, next)
     else drafts.delete(key)
     draftStore.current = drafts
     setChatDrafts(drafts)
@@ -531,13 +526,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [sessionMode, setSessionMode] = useState<ChatMode>('generate')
   const [modeSuggested, setModeSuggested] = useState<ChatMode | null>(null)
   const [modeSuggestionId, setModeSuggestionId] = useState<string | null>(null)
-  const [pendingSourceClarification, setPendingSourceClarification] =
-    useState<api.PendingSourceClarification | null>(null)
-  const sourceChoiceReady = Boolean(pendingSourceClarification && chatSourceMode
-    && pendingSourceClarification.choices.includes(chatSourceMode)
-    && chatDrafts.get(draftKey)?.sourceClarificationId === pendingSourceClarification.id)
   const [pendingConfirm, setPendingConfirmState] = useState<ChatConfirm | null>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const [confirmError, setConfirmError] = useState<api.ChatTurnError | null>(null)
+  const [confirmReceiptUnconfirmed, setConfirmReceiptUnconfirmed] = useState(false)
   const [openPaperId, setOpenPaperId] = useState<string | null>(null)
   const [urgeUnread, setUrgeUnread] = useState(0)
   const [urgeItems, setUrgeItems] = useState<api.ApiUrge[]>([])
@@ -573,6 +565,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const setPendingConfirm = useCallback((confirm: ChatConfirm | null) => {
     pendingConfirmRef.current = confirm
     setPendingConfirmState(confirm)
+    setConfirmError(null)
+    setConfirmReceiptUnconfirmed(false)
   }, [])
   const setSessionConfirm = useCallback((sessionId: string, confirm: ChatConfirm | null) => {
     if (confirm) sessionConfirms.current.set(sessionId, confirm)
@@ -636,12 +630,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!sessionIsCurrent()) return
     showSharedToast(text, variant)
   }, [sessionIsCurrent, showSharedToast])
-
-  const setChatSourceMode = useCallback((source: GenerationSourceMode | null) => {
-    const sourceVersion = ++draftTextVersion.current
-    updateDraft(getDraftKey(), draft => ({ ...draft, sourceMode: source ?? undefined, sourceVersion,
-      sourceClarificationId: pendingSourceClarification?.id }))
-  }, [getDraftKey, pendingSourceClarification, updateDraft])
 
   const setInputDraft = useCallback((text: string) => {
     if (!sessionIsCurrent()) return
@@ -739,7 +727,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSessionMode('generate')
     setModeSuggested(null)
     setModeSuggestionId(null)
-    setPendingSourceClarification(null)
     setPendingConfirm(null)
     setActiveSessionId(null)
   }, [previewRef, previewVersionRef, publishPreview, rememberRevision, setPendingConfirm, stopChatStatusCheck])
@@ -1083,12 +1070,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [loadSourceDocuments, processingDocuments, selectedKbId, sessionIsCurrent, sourceDocumentsStatus])
 
-  const currentDocument = docs.find(doc => doc.id === selectedDocId && doc.kbId === selectedKbId)
-  const chatSourceIssue = !selectedDocId || !chatSourceMode ? undefined
-    : sourceDocumentsStatus === 'loading' ? '正在检查文档来源…'
-    : sourceDocumentsStatus === 'error' ? '加载文档来源失败，请重试加载'
-    : documentSourceIssue(currentDocument, chatSourceMode)
-
   const retrySourceDocuments = useCallback(() => {
     if (sessionIsCurrent()) void loadSourceDocuments(selectedKbRef.current)
   }, [loadSourceDocuments, sessionIsCurrent])
@@ -1164,7 +1145,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSessionMode(detail.mode)
     setModeSuggested(suggested)
     setModeSuggestionId(detail.mode_suggestion_id ?? null)
-    setPendingSourceClarification(detail.pending_source_clarification ?? null)
   }, [])
 
   const applyChatQuestions = useCallback((res: api.ChatMessageResult, previewVersion: number) => {
@@ -1202,7 +1182,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         && isChatMode(res.suggested_template) ? res.suggested_template : null,
       )
       setModeSuggestionId(res.mode_suggestion_id ?? null)
-      setPendingSourceClarification(res.pending_source_clarification ?? null)
       const storedShortageId = res.slot_state.original_shortage_message_id
       setPendingOriginalShortageMessageId(!isGenerationMode(res.mode) ? null
         : res.original_shortage && res.assistant_message_id ? res.assistant_message_id
@@ -1210,6 +1189,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const reply: ChatMessage = {
         id: res.assistant_message_id ?? `m-${++messageIdRef.current}`,
         role: 'assistant',
+        mode: res.mode,
         text: res.reply,
         original_shortage: res.original_shortage,
         chapter_delivery: res.chapter_delivery,
@@ -1228,7 +1208,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const sentIds = new Set(snapshot.attachments.map(attachment => attachment.id))
         updateDraft(sessionDraftKey(turn.sessionId), draft => ({
           ...draft,
-          sourceMode: draft.sourceVersion === snapshot.sourceVersion ? undefined : draft.sourceMode,
           text: draft.textVersion === snapshot.textVersion ? '' : draft.text,
           attachments: draft.attachments.filter(attachment => !sentIds.has(attachment.id)),
         }))
@@ -1413,10 +1392,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   ) => {
     const revision = revisionRef.current
     const sessionAtSend = chatSessionRef.current
-    const sourceClarificationId = !opts && !text.trim() && !attachments.length && sourceChoiceReady
-      ? pendingSourceClarification?.id : undefined
     const originalShortageConfirmation = opts?.originalShortageConfirmation
-    if ((!text.trim() && !attachments.length && !opts?.retryOf && !sourceClarificationId
+    if ((!text.trim() && !attachments.length && !opts?.retryOf
       && !originalShortageConfirmation)
       || sessionLoadingRef.current
       || pendingChatPause.current || questionDeletionFlight.current
@@ -1446,15 +1423,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (opts?.switchOnly && (!sessionAtSend || sessionAtSend.bankId !== selectedKbId
       || sessionAtSend.docId !== selectedDocId || chatStatusRequest.current)) return
     const sendMode = opts?.mode ?? mode
-    const useDraftSource = !revision && isGenerationMode(sendMode) && !opts?.retryOf
-      && !opts?.switchOnly && opts?.consumeDraft !== false
-    const sourceMode = useDraftSource ? chatSourceMode : null
     if (originalShortageConfirmation && (!sessionAtSend
       || originalShortageConfirmation.message_id !== pendingOriginalShortageMessageId)) return
-    if (useDraftSource && chatSourceIssue) {
-      showToast(chatSourceIssue, 'error')
-      return
-    }
     if (modelSettings && !modelSettings.deepseek_key_configured) {
       apiConfigPromptedRef.current = true
       setApiConfigOpen(true)
@@ -1464,7 +1434,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const sourceDraftKey = getDraftKey()
     const draft = draftStore.current.get(sourceDraftKey) ?? EMPTY_CHAT_DRAFT
     const snapshot = !opts?.switchOnly && !opts?.retryOf && opts?.consumeDraft !== false
-      ? { sourceMode: sourceMode ?? undefined, sourceVersion: draft.sourceVersion, text, textVersion: draft.text === text ? draft.textVersion : -1, attachments: [...attachments] }
+      ? { text, textVersion: draft.text === text ? draft.textVersion : -1, attachments: [...attachments] }
       : undefined
     const files = attachments.map(attachment => attachment.file)
     const version = chatVersionRef.current
@@ -1483,7 +1453,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let poll: number | undefined
     let turn: ActiveChatTurn | undefined
     let finish: (() => void) | undefined
-    const optimisticMessageId = !opts?.retryOf && !files.length && !sourceClarificationId && !originalShortageConfirmation
+    const optimisticMessageId = !opts?.retryOf && !files.length && !originalShortageConfirmation
       ? `m-${++messageIdRef.current}` : undefined
     if (optimisticMessageId) {
       setMessages(previous => [...previous, { id: optimisticMessageId, role: 'user', text }])
@@ -1535,8 +1505,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
           sessionId, revision ? text.trim() : text, questionContext,
           AbortSignal.any([controller.signal, AbortSignal.timeout(CHAT_SEND_TIMEOUT)]),
           files, sendMode, opts?.switchOnly ?? false, requestId,
-          { retryOf: opts?.retryOf, revisionVersion: revision?.version, sourceMode: sourceMode ?? undefined,
-            sourceClarificationId, originalShortageConfirmation, modeSuggestionId: opts?.modeSuggestionId },
+          { retryOf: opts?.retryOf, revisionVersion: revision?.version,
+            originalShortageConfirmation, modeSuggestionId: opts?.modeSuggestionId },
         )
         saved = result.user_message
         failure = result.error?.message
@@ -1565,7 +1535,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           throw error
         }
         if (error instanceof api.ApiError && ([401, 403, 404].includes(error.status)
-          || error.code === 'CHAT_SOURCE_CLARIFICATION_STALE' || error.code === 'CHAT_MODE_SUGGESTION_STALE'
+          || error.code === 'CHAT_MODE_SUGGESTION_STALE'
           || error.code === 'CHAT_ORIGINAL_SHORTAGE_STALE' || error.code === 'CHAT_ORIGINAL_SHORTAGE_REQUIRED')) throw error
         const ambiguous = isAmbiguousChatSend(error)
         const readStatus = (cancelIfMissing = false) => readChatTurnStatus(sending, AbortSignal.any([
@@ -1620,7 +1590,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch (error: unknown) {
       if (!isVisible()) return
       if (sessionAtSend && error instanceof api.ApiError
-        && (error.code === 'CHAT_SOURCE_CLARIFICATION_STALE' || error.code === 'CHAT_MODE_SUGGESTION_STALE'
+        && (error.code === 'CHAT_MODE_SUGGESTION_STALE'
           || error.code === 'CHAT_ORIGINAL_SHORTAGE_STALE' || error.code === 'CHAT_ORIGINAL_SHORTAGE_REQUIRED')) {
         try {
           const detail = await api.getChatSession(sessionAtSend.id, controller.signal)
@@ -1656,9 +1626,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (isCurrent()) void loadSessions()
     }
   }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatOutcome, getDraftKey, loadSessions,
-    chatSourceIssue, chatSourceMode, mode, modelSettings, moveDraft, pendingOriginalShortageMessageId,
-    pendingSourceClarification, recoverCompletedChatTurn, recoverRevisionTurn, restoreChatHistory, restoreChatMode, revisionTurnStorage,
-    selectedDocId, selectedKbId, sourceChoiceReady,
+    mode, modelSettings, moveDraft, pendingOriginalShortageMessageId,
+    recoverCompletedChatTurn, recoverRevisionTurn, restoreChatHistory, restoreChatMode, revisionTurnStorage,
+    selectedDocId, selectedKbId,
     sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
 
   const sendChat = useCallback((
@@ -1679,7 +1649,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     })
   }, [messages, pendingOriginalShortageMessageId, runChat, sessionMode])
 
-  const confirmOperation = useCallback(async (accepted: boolean) => {
+  const resolveConfirmation = useCallback(async (accepted?: boolean) => {
     const target = pendingConfirmRef.current
     const sessionId = chatSessionRef.current?.id
     if (!sessionIsCurrent() || sessionLoadingRef.current || pendingChatPause.current || questionDeletionFlight.current
@@ -1693,13 +1663,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
       && chatSessionRef.current?.id === sessionId
     let consumed = false
     setConfirmBusy(true)
+    setConfirmError(null)
     try {
-      const res = await api.confirmChat(sessionId, target.id, accepted, controller.signal)
+      const res = accepted === undefined
+        ? await api.readChatConfirmation(sessionId, target.id, controller.signal)
+        : await api.confirmChat(sessionId, target.id, accepted, controller.signal)
       if (!sessionIsCurrent() || sessionConfirms.current.get(sessionId)?.id !== target.id) return
+      if (target.task_id && res.task_id !== target.task_id) {
+        throw new api.ApiError('操作回执与原任务不匹配，请重新读取状态', 'INVALID_CONFIRM_RESPONSE')
+      }
+      if (!res.done && res.status !== 'expired') {
+        if (isActive()) {
+          setConfirmReceiptUnconfirmed(false)
+          setConfirmError({ code: 'CONFIRM_PENDING', message: res.reply })
+        }
+        return
+      }
       setSessionConfirm(sessionId, null)
       if (!isActive()) return
       consumed = true
-      setMessages((prev) => [...prev, { id: `m-${++messageIdRef.current}`, role: 'assistant', text: res.reply }])
+      const receipt = res.confirm_id && res.session_id && res.targets && res.accepted !== undefined
+        ? { confirm_id: res.confirm_id, session_id: res.session_id, task_id: res.task_id ?? null,
+          targets: res.targets, reply: res.reply, done: res.done, accepted: res.accepted,
+          operation: res.operation ?? target.operation, explanation: res.explanation ?? target.explanation,
+          status: res.status, expires_at: res.expires_at }
+        : undefined
+      const message: ChatMessage = {
+        id: res.confirm_id ? `receipt-${res.confirm_id}` : `m-${++messageIdRef.current}`,
+        role: 'assistant', mode: 'data', text: res.reply, data_receipt: receipt,
+      }
+      setMessages(previous => previous.some(item => item.id === message.id) ? previous : [...previous, message])
       const applied = res.accepted ?? accepted
       if (applied && target.entity === 'favorites' && target.action === 'delete') {
         await loadFavorites(isActive)
@@ -1716,6 +1709,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const message = consumed
           ? '操作已完成，但最新列表加载失败，请刷新页面查看；请勿重复执行该操作'
           : error instanceof Error ? error.message : '确认失败，请重试'
+        if (!consumed && pendingConfirmRef.current?.id === target.id) {
+          setConfirmError({ code: error instanceof api.ApiError ? error.code : 'CONFIRM_FAILED', message })
+          setConfirmReceiptUnconfirmed(!(error instanceof api.ApiError) || error.status === 0 || error.status >= 500)
+        }
         showToast(message, 'error')
       }
     } finally {
@@ -1726,6 +1723,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [loadFavorites, loadRecords, sessionIsCurrent, setSessionConfirm, showToast])
+
+  const confirmOperation = useCallback((accepted: boolean) => resolveConfirmation(accepted), [resolveConfirmation])
+  const recoverConfirmation = useCallback(() => resolveConfirmation(), [resolveConfirmation])
 
   const settleChatPause = useCallback(async (turn: ActiveChatTurn) => {
     if (!sessionIsCurrent() || chatPauseController.current) return
@@ -2784,9 +2784,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     spaces,
     selectedKbId,
     selectedDocId,
-    chatSourceMode,
-    setChatSourceMode,
-    chatSourceIssue,
     sourceDocumentsStatus,
     retrySourceDocuments,
     selectKb,
@@ -2876,11 +2873,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     sessionMode,
     modeSuggested,
     modeSuggestionId,
-    pendingSourceClarification,
-    sourceChoiceReady,
     pendingConfirm,
     confirmBusy,
+    confirmError,
+    confirmReceiptUnconfirmed,
     confirmOperation,
+    recoverConfirmation,
     chatAttachments,
     addChatAttachments,
     removeChatAttachment,

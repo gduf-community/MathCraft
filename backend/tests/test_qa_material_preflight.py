@@ -12,6 +12,7 @@ from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import SessionLocal
+from app.errors import AppError
 from app.models import ChatSession, Document, User
 from app.models.bank import BankMember
 
@@ -162,8 +163,11 @@ def test_sdk_material_revalidates_access_after_preflight(
         return {"query": _REWRITE, "source": "simplified"}
 
     sdk_model.on_tool("search_material", revoke_access)
-    with pytest.raises(llm.LLMError):
+    with pytest.raises(AppError) as caught:
         run_scoped_qa(material_context)
+    assert (caught.value.code, caught.value.status_code) == (
+        ("BANK_NOT_FOUND", 404) if resource == "membership" else ("DOCUMENT_NOT_READY", 400)
+    )
     search.assert_called_once()
     assert len(sdk_model.calls) == 1
 

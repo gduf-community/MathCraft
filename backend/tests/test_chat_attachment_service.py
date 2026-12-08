@@ -43,7 +43,7 @@ def test_mixed_attachments_extract_in_order_and_preserve_originals():
         assert [entry.extracted_blocks_json for entry in prepared] == [
             [{"text": markdown.decode()}],
             [{"text": "正文与公式"}, {"text": "表格单元格"}],
-            [{"text": "Page two", "page": 2}],
+            [{"text": "Page two", "page": 2, "pdf_page_count": 2}],
             [],
         ]
         rows = attachments.promote_attachments(prepared, "session_a", "message_a")

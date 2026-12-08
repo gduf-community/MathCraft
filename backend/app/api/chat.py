@@ -27,14 +27,14 @@ from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.models.question import Question as SavedQuestion
 from app.schemas.api import (
-    ChatAttachmentResponse, ChatConfirmBody, ChatConfirmResponse, ChatHistoryMessageResponse, ChatMessageBody,
+    ChatApprovalReceipt, ChatAttachmentResponse, ChatConfirmBody, ChatConfirmResponse,
+    ChatHistoryMessageResponse, ChatMessageBody,
     ChatMessageMetadata, ChatMessageResponse, ChatMode, ChatOperationPreview, ChatQuestionRevision,
     ChatQuestionRevisionCreateBody, ChatQuestionRevisionSessionResponse,
     ChatQuestionRevisionVersionBody, ChatRequestError, ChatRequestResponse, ChatRetryableRequest,
     ChatSavedQuestion, ChatSessionCreateBody, ChatSessionDetailResponse, ChatSessionListResponse,
 )
 from app.schemas.auth import ErrorResponse
-from app.schemas.chapter_generation import ChapterPlan
 from app.schemas.question import GenerateParams, OptionItem, Question
 from app.services import auth, cache, chat_attachments, chat_question_revision
 from app.services import generation, question_turn, rag_settings
@@ -49,7 +49,7 @@ from app.services.run_events import (
     bind_run_id, mark_run_error, record_question_delivery, trace_run,
 )
 from app.services.rag import chat_flow, question_revision
-from app.services.rag.chat_attachment_context import AttachmentContext, resolve_attachment_context
+from app.services.rag.chat_attachment_context import resolve_attachment_context
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag import data_approvals
 from app.services.rag.conversation_context import ConversationContextManager
@@ -103,7 +103,8 @@ class _AttachmentTurnInput(BaseModel):
     include_history: bool = True
     mode_suggestion_id: UUID | None = None
     preserve_session_state: bool = False
-    chapter_plan: ChapterPlan | None = None
+    # Read-only compatibility for already frozen requests; never dispatched to an executor.
+    chapter_plan: dict[str, object] | None = None
 
 
 def _normalize_stored_mode(mode: str | None) -> str:
@@ -452,6 +453,8 @@ def _history_message(
         "id": message.id, "role": message.role, "text": message.content,
         "batch_id": message.batch_id, "created_at": message.created_at,
         "attachments": attachments,
+        "mode": "data" if message.mode == "data" else None,
+        "data_receipt": message.data_receipt_json,
         "chapter_delivery": json.loads(message.chapter_delivery_json)
         if message.chapter_delivery_json else None,
         "original_shortage": json.loads(message.original_shortage_json).get("shortage")
@@ -1033,12 +1036,15 @@ def _freeze_attachment_input(
 def _saved_attachment_input(
     db: Session, session_id: str, message_id: str, body: ChatMessageMetadata,
     request_id: UUID | None,
-) -> ChatMessageMetadata:
+) -> tuple[ChatMessageMetadata, tuple[str, ...]]:
     try:
-        images = chat_attachments.load_message_images(db, session_id, message_id)
+        images = chat_attachments.load_named_message_images(db, session_id, message_id)
     except FileNotFoundError as exc:
         raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始附件文件不存在", 404) from exc
-    return body.model_copy(update={"images": images or body.images, "request_id": request_id})
+    restored = body.model_copy(update={
+        "images": [url for _, url in images] or body.images, "request_id": request_id,
+    })
+    return restored, tuple(filename for filename, _ in images)
 
 
 def _send_message(
@@ -1058,6 +1064,7 @@ def _send_message(
                 api_key = _message_api_key(db, s, user_id)
             message_id = None
             saved_input = None
+            image_filenames: tuple[str, ...] = ()
             is_retry = body.retry_of is not None
             request_id = body.request_id
             legacy_images = (
@@ -1078,11 +1085,12 @@ def _send_message(
                 message_id = request.user_message_id
                 saved_input = _AttachmentTurnInput.model_validate_json(request.input_json)
             if message_id is not None and saved_input is not None:
-                body = _saved_attachment_input(
+                body, image_filenames = _saved_attachment_input(
                     db, session_id, message_id, saved_input.body, request_id,
                 )
             return _run_message(
                 db, user, s, body, api_key, run_id, run=run,
+                image_filenames=image_filenames,
                 interrupted_stage=interrupted_stage, user_message_id=message_id,
                 reuse_attachments=bool(saved_input and not originals
                                        and body.original_shortage_confirmation is None),
@@ -1105,7 +1113,7 @@ def _send_message(
 def _resume_message(
     db: Session, session_id: str, user_id: str, auth_version: int, run_id: str,
     body: ChatMessageMetadata, suggestion: _ModeSuggestion,
-) -> ChatMessageMetadata:
+) -> tuple[ChatMessageMetadata, tuple[str, ...]]:
     session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复原消息")
     resumed = suggestion.body.model_copy(update={"mode": body.mode})
     if body.request_id is not None:
@@ -1124,6 +1132,7 @@ def _run_message(
     *, run: GenerationRun, interrupted_stage: str = "", user_message_id: str | None = None,
     reuse_attachments: bool = False, use_selected_mode_if_blank: bool = False,
     retry_input: _AttachmentTurnInput | None = None,
+    image_filenames: tuple[str, ...] = (),
 ) -> ChatMessageResponse:
     session_id, user_id, bank_id, document_id = s.id, user.id, s.bank_id, s.document_id
     doc = db.get(Document, document_id)
@@ -1144,7 +1153,6 @@ def _run_message(
     if s.question_revision_json is not None:
         return _run_question_revision(db, user, s, body, state, api_key, run_id)
 
-    has_mode = base_mode in MODES
     requested_mode = body.mode if "mode" in body.model_fields_set else state.mode
     suggestion = _current_mode_suggestion(db, s, stored_slots) if body.switch_only else None
     legacy_message = (
@@ -1170,7 +1178,6 @@ def _run_message(
             raise AppError("CHAT_SOURCE_CLARIFICATION_STALE", "取材追问已更新，请重新查看会话", 409)
     mode_changed = product_mode(requested_mode) != product_mode(state.mode)
     state.mode = requested_mode
-    guard_skip = mode_changed and has_mode and not state.continuing_mode_suggestion
     if mode_changed:
         state.slots = {}
 
@@ -1188,7 +1195,7 @@ def _run_message(
     db.rollback()
     switch_prefix = ""
     if suggestion is not None:
-        body = _resume_message(
+        body, image_filenames = _resume_message(
             db, session_id, user_id, state.auth_version, run_id,
             body.model_copy(update={"mode": requested_mode}), suggestion,
         )
@@ -1243,13 +1250,12 @@ def _run_message(
     repeats_source = product_mode(state.mode) == "generate" and chat_flow.repeats_source_prompt(
         state.slots, body.message, body.source_mode,
     )
-    resumes_chapter_plan = retry_input is not None and retry_input.chapter_plan is not None
     detected = (
         run_checked(
             check_canceled, detect_intent, body.message, state.mode,
             api_key=api_key, cancel_check=check_canceled, history=history, doc_name=doc_name,
         )
-        if not (shortage_choice or confirms_parent or source_selection or resumes_chapter_plan
+        if not (shortage_choice or confirms_parent or source_selection
                 or state.continuing_mode_suggestion or repeats_source)
         and (body.message.strip() or not (use_selected_mode_if_blank or reuse_attachments))
         else {"intent": state.mode, "confidence": "high"}
@@ -1257,7 +1263,7 @@ def _run_message(
     history = state.conversation_context.prepare(api_key, body.message)
     suggested = product_mode(detected["intent"])
     cross_mode = suggested in MODES and suggested != product_mode(state.mode)
-    if not guard_skip and cross_mode and detected["confidence"] == "high":
+    if cross_mode and detected["confidence"] == "high":
         state.mode_suggestion = _ModeSuggestion.model_validate({
             "id": uuid4(), "mode": suggested, "message_id": user_message_id or new_id("msg"),
             "body": body.model_copy(update={"images": [], "request_id": None, "retry_of": None}),
@@ -1270,7 +1276,7 @@ def _run_message(
         )
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, user_message_id=user_message_id)
-    if not guard_skip and cross_mode and detected.get("need_confirm"):
+    if cross_mode and detected.get("need_confirm"):
         result = base_result(
             reply=(f"你的需求不太确定，可能属于「{mode_label(suggested)}」"
                    f"（{detected.get('reason', '')}）。如果是，请点上方分段控制器切换到"
@@ -1283,22 +1289,26 @@ def _run_message(
 
     if (product_mode(state.mode) == "generate"
             and chat_flow.screenshot_reference(body.message) == "exclude"):
-        body = body.model_copy(update={"images": []})
+        for field in ("image_note", "image_exercise", "screenshot_scope"):
+            state.slots.pop(field, None)
+        current_reference = chat_flow.screenshot_reference(
+            body.message, current_images=bool(body.images),
+        )
+        if current_reference == "exclude":
+            body = body.model_copy(update={"images": []})
+            image_filenames = ()
     hyde_text = None
     include_history = retry_input.include_history if retry_input else not reuse_attachments
-    attachment_context = AttachmentContext()
-    if state.mode != "data":
-        attachment_context = resolve_attachment_context(
-            session_id, user_id, user_message_id, body.message, api_key, check_canceled,
-            include_history=include_history,
-            slot_state=state.slots if include_history and state.mode in ("generate", "creative")
-            else None,
-        )
+    attachment_context = resolve_attachment_context(
+        session_id, user_id, user_message_id, body.message, api_key, check_canceled,
+        include_history=include_history,
+        slot_state=state.slots if include_history and state.mode in ("generate", "creative")
+        else None,
+    )
     if not (source_selection or confirms_parent or state.continuing_mode_suggestion
             or repeats_source or attachment_context.fresh_text or user_message_id) and (
         detected.get("intent") == "smalltalk" or (
-            not attachment_context.text and not state.slots.get("chapter_requirements")
-            and detected.get("intent") == "unknown"
+            not attachment_context.text and detected.get("intent") == "unknown"
             and detected.get("confidence") in ("low", "mid")
         )
     ):
@@ -1308,8 +1318,21 @@ def _run_message(
         )
         return _commit_turn(
             db, session_id, user_id, bank_id, document_id, run_id, body, state,
-            base_result(reply=switch_prefix + reply, done=True), run=run,
+            base_result(reply=switch_prefix + reply, done=detected.get("intent") != "unknown"), run=run,
         )
+
+    if product_mode(state.mode) == "generate":
+        legacy = question_turn.legacy_question_turn(
+            state.slots, retry_input.chapter_plan if retry_input else None,
+        )
+        if legacy is not None:
+            return _commit_turn(
+                db, session_id, user_id, bank_id, document_id, run_id, body, state,
+                base_result(reply=legacy.reply, slot_state=legacy.slots, done=False,
+                            delivery_status=legacy.delivery_status,
+                            delivery_reason=legacy.delivery_reason),
+                user_message_id=user_message_id,
+            )
 
     last_progress = 0
 
@@ -1330,48 +1353,19 @@ def _run_message(
         # 会话的每轮消息有 run_id，台账只在真正决定出题时受理。
         _begin_generation(session_id, user_id, run_id, run, params)
 
-    def freeze_chapter_plan(plan: ChapterPlan) -> None:
-        nonlocal user_message_id
-        if body.request_id is None:
-            return
-        with SessionLocal() as writer:
-            session = _lock_turn(
-                writer, session_id, user_id, state.auth_version, run_id, "正在保存出题计划",
-            )
-            receipt = writer.get(ChatRequest, (session_id, str(body.request_id)))
-            if receipt is None or receipt.run_id != run_id:
-                raise ChatCanceled
-            frozen = (
-                _AttachmentTurnInput.model_validate_json(receipt.input_json)
-                if receipt.input_json else _freeze_attachment_input(body, session)
-            )
-            message_id = receipt.user_message_id or user_message_id
-            if message_id is None:
-                message_id = new_id("msg")
-                writer.add(ChatMessage(
-                    id=message_id, session_id=session_id, role="user", content=body.message,
-                ))
-                writer.flush()
-                session.last_message_at = utcnow()
-            receipt.user_message_id = message_id
-            frozen.chapter_plan = plan
-            receipt.input_json = frozen.model_dump_json()
-            writer.commit()
-            user_message_id = message_id
-
     ctx = ChatContext(
         db=db, user=user, session=s, doc_name=doc_name, message=body.message,
         history=history, slot_state=state.slots, existing_stems=body.existing_stems,
         existing_questions=body.existing_questions,
         api_key=api_key, hyde_text=hyde_text, images=body.images,
+        image_filenames=image_filenames,
         progress_cb=progress, cancel_check=lambda: _is_canceled(session_id, run_id),
         on_generate=begin_generation,
         attachment_context=attachment_context,
         source_mode=body.source_mode, source_selection=source_selection,
         screenshot_message_id=user_message_id,
+        task_id=run_id, check_access=check_context_access,
         shortage_choice=shortage_choice, qa_source=qa_source, has_original=has_original,
-        chapter_plan=retry_input.chapter_plan if retry_input else None,
-        freeze_chapter_plan=freeze_chapter_plan,
     )
     if product_mode(state.mode) == "generate":
         prepared = question_turn.prepare_question_turn(
@@ -1382,7 +1376,7 @@ def _run_message(
         result = base_result(
             reply=prepared.reply, slot_state=prepared.slots, done=prepared.done,
             original_shortage=prepared.shortage, approved_originals=prepared.approved_originals,
-            chapter_delivery=prepared.chapter_delivery,
+            delivery_status=prepared.delivery_status, delivery_reason=prepared.delivery_reason,
         )
         params, questions, groups = prepared.params, prepared.questions, prepared.groups
         failure_code = prepared.failure_code
@@ -1459,8 +1453,28 @@ def _commit_turn(
     s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
     if s.bank_id != bank_id or s.document_id != document_id:
         raise ChatCanceled
+    failed = failure_code is not None and failure_code != RunErrorCode.NEED_CONFIRM
+    if "delivery_status" not in result:
+        result["delivery_status"] = (
+            "failed" if failed else "complete" if result.get("done") else "waiting_input"
+        )
+    if "delivery_reason" not in result:
+        result["delivery_reason"] = (
+            failure_code.value if failure_code is not None else
+            "completed" if result.get("done") else
+            "approval_required" if result.get("confirm") else
+            "mode_confirmation_required" if result.get("kind") in ("mode_mismatch", "mode_confirm")
+            else "clarification_required"
+        )
+    if failed:
+        result["done"] = False
     if state.conversation_context is not None and failure_code is None:
         state.conversation_context.publish(s)
+    if state.mode == "data" and failure_code is None:
+        from app.services.rag import data_results
+
+        data_results.publish_results(db, session_id, user_id, run_id,
+                                     db.info.pop("publish_data_results", None))
     if result.get("confirm"):
         result["confirm"] = data_approvals.publish_preview(
             db, result["confirm"]["id"], session_id, user_id,
@@ -1518,6 +1532,7 @@ def _commit_turn(
         parent_message_id = message_id
         db.add(ChatMessage(
             id=message_id, session_id=session_id, role="user", content=content,
+            mode="data" if state.mode == "data" else None,
             context_included=not body.switch_only,
         ))
         if (failed_text_generation or body.source_clarification_id or state.mode_suggestion
@@ -1544,6 +1559,7 @@ def _commit_turn(
             result["slot_state"].pop("original_shortage_message_id", None)
         db.add(ChatMessage(id=assistant_message_id, session_id=session_id, role="assistant",
                            content=result["reply"], batch_id=batch_id,
+                           mode="data" if state.mode == "data" else None,
                            context_reply_to_id=parent_message_id,
                            context_included=not body.switch_only,
                            original_shortage_json=shortage_json,
@@ -1563,13 +1579,14 @@ def _commit_turn(
         s.pending_images_json = "[]"
         s.pending_user_message_id = None
     s.last_message_at = utcnow()
-    s.run_status = "failed" if retryable_failure else "done"
-    s.run_progress, s.run_stage = (0, "请求未完成，请重试") if retryable_failure else (100, "")
+    s.run_status = "failed" if failed else "done"
+    s.run_progress, s.run_stage = (0, "请求未完成，请重试") if failed else (100, "")
     stored_slots = _read_slots(s)
     suggestion = _current_mode_suggestion(db, s, stored_slots)
     response = ChatMessageResponse.model_validate({
         "reply": result["reply"], "slot_state": _public_slots(stored_slots),
         "questions": result["questions"], "done": result["done"] and not failed_shortage,
+        "delivery_status": result["delivery_status"], "delivery_reason": result["delivery_reason"],
         "batch_id": batch_id,
         "kind": result.get("kind", "reply"), "mode": _normalize_stored_mode(s.mode),
         "mode_changed": not preserve_session_state and result.get("mode_changed", False),
@@ -1585,12 +1602,12 @@ def _commit_turn(
     })
     if saved_message_id is not None:
         response.user_message = _stored_user_message(db, session_id, saved_message_id)
-    if retryable_failure and failure_code is not None:
+    if failed and failure_code is not None:
         response.error = ChatRequestError(code=failure_code.value, message=response.reply)
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
         assert request is not None and request.run_id == run_id and request.status == "running"
-        request.status = "failed" if retryable_failure else "done"
+        request.status = "failed" if failed else "done"
         request.batch_id = batch_id
         request.user_message_id = saved_message_id
         if failed_shortage and request.input_json is None:
@@ -1686,6 +1703,19 @@ def discard_question_revision(
 ) -> ChatQuestionRevision:
     """放弃未保存的草稿，并重新读取当前原题。"""
     return _finish_question_revision(db, session_id, user, body.version, save=False)
+
+
+@router.get("/sessions/{session_id}/confirm/{confirm_id}", response_model=ChatApprovalReceipt)
+def read_operation_receipt(
+    session_id: str, confirm_id: str,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> ChatApprovalReceipt:
+    """只读恢复原审批状态及任务回执，不重放写操作。"""
+    session = _get_session(session_id, user, db)
+    resolve_bank_access(db, user, session.bank_id)
+    return ChatApprovalReceipt.model_validate(
+        data_approvals.read_receipt(db, user, session_id, confirm_id),
+    )
 
 
 @router.post("/sessions/{session_id}/confirm", response_model=ChatConfirmResponse)

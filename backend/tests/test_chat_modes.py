@@ -1,4 +1,4 @@
-"""四模式 HTTP 回归：图片边界、待续图片、历史会话授权和确认绑定。"""
+"""三模式及历史创新别名 HTTP 回归：图片续接、会话授权和确认绑定。"""
 import base64
 import importlib
 import json
@@ -94,7 +94,7 @@ def test_image_limits():
                          [("generate", "chat_flow", "handle_chat"),
                           ("creative", "chat_flow", "handle_creative"),
                           ("qa", "qa", "answer_question"),
-                          ("data", "data_agent", "execute_data_plan")])
+                          ("data", "data_workflow", "run_data_turn")])
 def test_each_mode_dispatches_to_its_own_service(
     client, teacher, chat_context, monkeypatch, mode, module, target,
 ):
@@ -331,20 +331,57 @@ def test_legacy_pending_text_uses_the_verified_original_suggestion(
     assert client.get(base, headers=teacher).json()["pending_mode_switch"] is None
 
 
-def test_source_choice_can_continue_without_text_or_replaying_the_conflict(
+@pytest.mark.parametrize("mode", ["generate", "creative"])
+def test_normal_source_override_cannot_replace_text_requirements(
+    client, teacher, chat_context, sdk_model, monkeypatch, mode,
+):
+    """旧客户端的普通来源字段被忽略，正文抽取的来源、范围和配额仍完整保留。"""
+    _, _, session_id, _ = chat_context
+    quota = {"type": "compute", "count": 2, "difficulty": "中"}
+    message = "第二章，两道中等导数计算题，换背景"
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": mode, "confidence": "high",
+    })
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [quota], "scope": "第二章导数", "source_mode": "variant_context",
+    }})
+    sdk_model.on_tool("question_strategy_step", lambda _: {"decision": {
+        "action": "clarify", "question": "请提供用于换背景的母题。",
+    }})
+    base = f"/api/chat/sessions/{session_id}"
+    response = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": str(uuid4()), "message": message, "mode": mode,
+        "source_mode": "original",
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["pending_source_clarification"] is None
+    assert result["slot_state"]["source_mode"] == "variant_context"
+    assert result["slot_state"]["scope"] == "第二章导数"
+    assert result["slot_state"]["types"] == [quota]
+    assert not result["done"] and result["batch_id"] is None and result["questions"] == []
+    assert result["reply"] == "请提供用于换背景的母题。"
+    history = client.get(base, headers=teacher)
+    assert history.status_code == 200, history.text
+    assert [item["text"] for item in history.json()["messages"] if item["role"] == "user"] == [
+        message,
+    ]
+
+
+def test_legacy_source_card_can_continue_without_replaying_requirement_extraction(
     client, teacher, chat_context, sdk_model, monkeypatch,
 ):
     _, _, session_id, _ = chat_context
     base = f"/api/chat/sessions/{session_id}"
-    message = "两道中等导数计算题，换背景"
+    message = "两道中等导数计算题，只取教材原题且全部换背景"
     quota = {"type": "compute", "count": 2, "difficulty": "中"}
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": "generate", "confidence": "high",
     })
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "types": [quota], "scope": "导数", "source_mode": "variant_context",
+        "types": [quota], "scope": "导数", "source_mode": "conflict",
     }})
-    original = {"mode": "generate", "message": message, "source_mode": "original"}
+    original = {"mode": "generate", "message": message}
     first = client.post(f"{base}/messages", headers=teacher, json=original)
     assert first.status_code == 200, first.text
     clarification = first.json()["pending_source_clarification"]
@@ -361,7 +398,10 @@ def test_source_choice_can_continue_without_text_or_replaying_the_conflict(
               "source_mode": "original"}
     selected = client.post(f"{base}/messages", headers=teacher, json=choose)
     assert selected.status_code == 200, selected.text
-    assert len(sdk_model.calls) == before
+    continuation = sdk_model.calls[before:]
+    assert continuation
+    assert all("request_questions" not in call.tools for call in continuation)
+    assert any("question_strategy_step" in call.tools for call in continuation)
     assert selected.json()["pending_source_clarification"] is None
     assert selected.json()["slot_state"]["types"] == [quota]
     assert selected.json()["user_message"]["text"] == "取教材原题"
@@ -372,10 +412,10 @@ def test_source_choice_can_continue_without_text_or_replaying_the_conflict(
     assert stale.status_code == 409, stale.text
 
 
-def test_exact_parent_consent_bypasses_intent_and_sdk_planning(
+def test_exact_parent_consent_skips_extraction_but_keeps_generation_strategy(
     client, teacher, chat_context, db, sdk_model, monkeypatch,
 ):
-    from app.services.rag import chat_flow, sdk_tools
+    from app.services.rag import chat_flow, question_gen
 
     _, _, session_id, _ = chat_context
     url = f"/api/chat/sessions/{session_id}/messages"
@@ -390,11 +430,10 @@ def test_exact_parent_consent_bypasses_intent_and_sdk_planning(
         directives.append(kwargs["directive"])
         captured.append(params)
         if not params.allow_knowledge_only:
-            raise chat_flow.ParentRequired("导数", original_unavailable=False)
+            raise question_gen.ParentRequired("导数", original_unavailable=False)
         return []
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    monkeypatch.setattr(chat.question_turn.question_gen, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     first = client.post(url, headers=teacher, json={"message": "换背景出两道中等导数计算题"})
     assert first.status_code == 200, first.text
     assert first.json()["slot_state"]["parent_confirmation_pending"]
@@ -403,11 +442,12 @@ def test_exact_parent_consent_bypasses_intent_and_sdk_planning(
     db.commit()
     intent = Mock(side_effect=AssertionError("确认不需要意图分类"))
     monkeypatch.setattr(chat, "detect_intent", intent)
-    planner = Mock(return_value="普通文字，没有工具结果")
-    monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", planner)
+    before = len(sdk_model.calls)
     confirmed = client.post(url, headers=teacher, json={"message": "同意只按知识点创新。"})
     assert confirmed.status_code == 200, confirmed.text
-    planner.assert_not_called()
+    continuation = sdk_model.calls[before:]
+    assert any("question_strategy_step" in call.tools for call in continuation)
+    assert all("request_questions" not in call.tools for call in continuation)
     intent.assert_not_called()
     assert len(captured) >= 2 and all(params.allow_knowledge_only for params in captured[1:])
     assert captured[1].source_mode == "new" and captured[1].scope == "导数"

@@ -3,6 +3,7 @@
 from collections import Counter
 
 from conftest import create_bank
+from sdk_model_support import question_strategy_state
 
 
 def test_one_chat_message_persists_each_creative_quota(client, teacher, sdk_model) -> None:
@@ -34,6 +35,16 @@ def test_one_chat_message_persists_each_creative_quota(client, teacher, sdk_mode
     assert response.status_code == 200, response.text
     delivery = response.json()
     assert delivery["done"] and delivery["batch_id"], delivery["reply"]
+    strategy_calls = [call for call in sdk_model.calls if "question_strategy_step" in call.tools]
+    assert strategy_calls
+    initial = question_strategy_state(strategy_calls[0])
+    assert initial["approved"] == [] and initial["missing"] == initial["requested"] == 3
+    assert Counter((group["type"], group["difficulty"], group["missing"])
+                   for group in initial["groups"]) == {
+        ("single", "中", 2): 1, ("compute", "高", 1): 1,
+    }
+    assert initial["task"]["allowed_sources"] == ["new"]
+    assert initial["task"]["scope"] == "导数"
 
     stored = client.get("/api/questions", headers=teacher, params={"batch_id": delivery["batch_id"]})
     assert stored.status_code == 200, stored.text
