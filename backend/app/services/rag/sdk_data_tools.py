@@ -43,7 +43,10 @@ class DataQuery(BaseModel):
     entity: Entity
     selection: Selection
     aggregate: Literal["none", "count", "avg:score", "max:score", "min:score",
-                       "avg:difficulty_score", "max:difficulty_score", "min:difficulty_score"]
+                       "avg:difficulty_score", "max:difficulty_score", "min:difficulty_score"] = "none"
+    include_details: bool | None = Field(
+        default=None, description="聚合默认只返回统计，普通查询默认列明细。用户明确要兼看明细时传 true。",
+    )
 
 
 Operation = Literal["remove_favorite", "remove_record", "delete_paper", "rename_paper"]

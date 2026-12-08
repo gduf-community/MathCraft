@@ -18,7 +18,7 @@ from app.deps import resolve_bank_access
 from app.errors import AppError
 from app.models import Bank, ChatSession, DataResult, DataResultPosition, User
 from app.models.base import as_utc, new_id, utcnow
-from app.services.rag.data_rows import collect_rows
+from app.services.rag.data_rows import collect_rows, filter_label
 
 PAGE_DEFAULT = 50
 PAGE_MAX = 200
@@ -182,14 +182,29 @@ def _shown(db: Session, state: _Turn, snap: _Snapshot) -> set[int]:
     return shown
 
 
+def _summary(snap: _Snapshot) -> dict:
+    data = snap.payload
+    entity = data["dsl"]["entity"]
+    summary = {"result_id": snap.id, "entity": entity, "total": data["total"],
+               "stats": deepcopy(data["stats"])}
+    labels = [filter_label(entity, f) for f in data["dsl"].get("filters") or []]
+    visible = [label for label in labels if label is not None]
+    if None in labels:
+        group = data.get("condition_group")
+        visible.append("已筛选" if group is None else f"条件组{group}")
+    if visible:
+        summary["filter_label"] = "、".join(visible)
+    return summary
+
+
 def _metadata(snap: _Snapshot, shown: set[int]) -> dict:
     data = snap.payload
     stored = len(data["records"])
     return {
-        "result_id": snap.id, "task_id": snap.task_id, "entity": data["dsl"]["entity"],
-        "total": data["total"], "stored_count": stored, "truncated": stored < data["total"],
+        **_summary(snap), "task_id": snap.task_id,
+        "stored_count": stored, "truncated": stored < data["total"],
         "page_size": data["page_size"], "result_limit": RESULT_LIMIT,
-        "stats": deepcopy(data["stats"]), "shown_positions": sorted(shown),
+        "shown_positions": sorted(shown),
         "created_at": snap.created_at.isoformat(), "expires_at": snap.expires_at.isoformat(),
     }
 
@@ -206,21 +221,30 @@ def _item(snap: _Snapshot, position: int) -> dict:
     return item
 
 
-def _page(db: Session, state: _Turn, snap: _Snapshot, offset: int) -> dict:
+def _page(
+    db: Session, state: _Turn, snap: _Snapshot, offset: int, include_details: bool | None,
+) -> dict:
     data = snap.payload
     size = len(data["records"])
     if type(offset) is not int or offset < 0 or offset > size:
         raise AppError("DATA_OFFSET", "页偏移量超出快照明细范围", 400)
+    state.origins[snap.id] = snap.task_id
+    if include_details is None:
+        include_details = data["stats"]["aggregate"] == "none"
+    if not include_details:
+        return _summary(snap)
     end = min(offset + data["page_size"], size)
     positions = range(offset + 1, end + 1)
     if positions:
         state.shown.setdefault(snap.id, set()).update(positions)
-    state.origins[snap.id] = snap.task_id
     return {**_metadata(snap, _shown(db, state, snap)), "offset": offset,
             "next_offset": end if end < size else None, "items": [_item(snap, n) for n in positions]}
 
 
-def query(db: Session, user: User, session_id: str, task_id: str, dsl: dict) -> dict:
+def query(
+    db: Session, user: User, session_id: str, task_id: str, dsl: dict,
+    *, include_details: bool | None = None,
+) -> dict:
     """Freeze an ordered result and its full-set statistics in the reader's memory."""
     actor = _actor(db, session_id, user.id)
     bind_turn(db, session_id, actor.id, task_id)
@@ -230,9 +254,11 @@ def query(db: Session, user: User, session_id: str, task_id: str, dsl: dict) -> 
     if type(page_size) is not int or not 1 <= page_size <= PAGE_MAX:
         raise AppError("DATA_QUERY", "分页大小须为 1 至 200", 400)
     rows = _rows(db, actor, dsl)
+    state = _state(db, session_id, actor.id)
     now = utcnow()
     snap = _Snapshot(new_id("res"), session_id, actor.id, task_id, now, now + RESULT_TTL, {
         "dsl": _json_value(dsl), "total": len(rows), "stats": _stats(rows, dsl),
+        "condition_group": len(state.new) + 1,
         "page_size": page_size, "records": [
             {"id": r["id"], "cells": _json_value(r["cells"]), "fingerprint": _fingerprint(r),
              "version": r["version"]}
@@ -240,18 +266,20 @@ def query(db: Session, user: User, session_id: str, task_id: str, dsl: dict) -> 
         ],
         "overflow": _overflow(rows[RESULT_LIMIT:]) if len(rows) > RESULT_LIMIT else None,
     })
-    state = _state(db, session_id, actor.id)
     state.new[snap.id] = snap
-    return _page(db, state, snap, 0)
+    return _page(db, state, snap, 0, include_details)
 
 
-def read_page(db: Session, user: User, session_id: str, result_id: str, offset: int) -> dict:
+def read_page(
+    db: Session, user: User, session_id: str, result_id: str, offset: int,
+    *, include_details: bool | None = None,
+) -> dict:
     """Revalidate and expose a page in the immutable original order."""
     actor = _actor(db, session_id, user.id)
     state = _state(db, session_id, actor.id)
     snap = _lookup(db, state, result_id)
     _validate(db, actor, snap)
-    return _page(db, state, snap, offset)
+    return _page(db, state, snap, offset, include_details)
 
 
 def resolve_targets(

@@ -57,18 +57,22 @@ def run_data_turn(ctx: ChatContext) -> dict:
                 for q in queries:
                     criteria = {"entity": q.entity, "aggregate": q.aggregate,
                                 **q.selection.criteria(q.entity)}
-                    pages.append(data_results.query(db, user, sid, task, criteria))
+                    pages.append(data_results.query(
+                        db, user, sid, task, criteria, include_details=q.include_details,
+                    ))
         except AppError as exc:
             return {"error": exc.code, "reason": exc.message}
         evidence.extend(pages)
         return {"pages": pages}
 
     @function_tool(failure_error_function=None)
-    def read_result_page(result_id: str, offset: int) -> dict:
-        """续读本会话查询快照。offset 从零计，顺序与原查询固定。"""
+    def read_result_page(result_id: str, offset: int, include_details: bool | None = None) -> dict:
+        """续读快照，offset 从零计。聚合默认仅返回汇总；用户要求看明细时传 include_details=true。"""
         try:
             with reader() as (db, user):
-                page = data_results.read_page(db, user, sid, result_id, offset)
+                page = data_results.read_page(
+                    db, user, sid, result_id, offset, include_details=include_details,
+                )
         except AppError as exc:
             return {"error": exc.code, "reason": exc.message}
         evidence.append(page)
@@ -196,7 +200,8 @@ def run_data_turn(ctx: ChatContext) -> dict:
             "说第一条时读取已展示结果的序号。未覆盖全量不能断言不存在；附件内容仅供比对。"
             "重名先澄清。只有用户要求修改才预览，确认切换模式不等于写审批。"
             "普通移除组卷记录用 remove_record；明确整卷删除才用 delete_paper。"
-            "统计用完整集合。用 finish_data 展示真实结果，写操作只返回预览。",
+            "只问统计时查询和续读只取汇总；明确要求同时或随后列明细时传 include_details=true。"
+            "从统计结果首次列明细从 offset=0 开始。用 finish_data 展示真实结果，写操作只返回预览。",
             items, ctx.api_key, [query_data, read_result_page, read_chat_attachment,
                                  preview_result_change, preview_data_change, read_execution_receipt,
                                  clarify_data, finish_data], cancel_check=check, max_turns=16,
@@ -215,7 +220,9 @@ def _positions(pages: list[dict]) -> dict[str, list[int]]:
     for page in pages:
         if "result_id" in page:
             positions = displayed.setdefault(page["result_id"], [])
-            positions.extend(item["position"] for item in page["items"] if item["position"] not in positions)
+            positions.extend(
+                item["position"] for item in page.get("items", []) if item["position"] not in positions
+            )
     return displayed
 
 
@@ -223,7 +230,10 @@ def _describe(page: dict) -> str:
     """Render database facts in stable display order, including coverage and result reference."""
     if page.get("reply"):
         return str(page["reply"])
-    lines = [f"共 {page['total']} 条记录。"]
+    entity_label = data_agent.ENTITY_LABELS[page["entity"]]
+    if page.get("filter_label"):
+        entity_label += f"（{page['filter_label']}）"
+    lines = [f"{entity_label}：共 {page['total']} 条记录。"]
     stats = page["stats"]
     if stats["aggregate"] not in ("none", "count"):
         op, field = stats["aggregate"].split(":")

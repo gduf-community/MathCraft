@@ -33,10 +33,10 @@ def denied(code, fn, *args):
     assert exc.value.code == code
 
 
-def papers(db, user, sid, limit=1):
+def papers(db, user, sid, limit=1, aggregate="none"):
     return results.query(db, user, sid, "original", {
-        "entity": "papers", "order_by": "name", "aggregate": "count", "limit": limit,
-    })
+        "entity": "papers", "order_by": "name", "aggregate": aggregate, "limit": limit,
+    }, include_details=True)
 
 
 def test_only_reply_evidence_is_published_atomically(scope):
@@ -101,6 +101,41 @@ def test_explicit_display_cannot_claim_unread_positions(scope):
         assert results.take_drafts(db) is None
 
 
+def test_private_group_uses_query_order_within_each_task(db, scope):
+    user, sid = scope
+    filtered = {"entity": "papers", "aggregate": "count",
+                "filters": [{"field": "name", "op": "like", "value": "P"}]}
+    papers(db, user, sid)
+    second = results.query(db, user, sid, "original", filtered)
+    assert second["filter_label"] == "条件组2"
+    rid = second["result_id"]
+    results.publish_results(db, sid, user.id, "original", results.take_drafts(db, {rid: []}))
+    db.commit()
+
+    assert results.read_page(db, user, sid, rid, 0) == second
+    first = results.query(db, user, sid, "follow-up", filtered)
+    assert first["filter_label"] == "条件组1"
+
+
+def test_old_filtered_snapshot_without_group_number_keeps_a_private_label(db, scope):
+    user, sid = scope
+    page = results.query(db, user, sid, "original", {
+        "entity": "papers", "aggregate": "count",
+        "filters": [{"field": "name", "op": "like", "value": "P"}],
+    })
+    rid = page["result_id"]
+    results.publish_results(db, sid, user.id, "original", results.take_drafts(db, {rid: []}))
+    row = db.get(DataResult, rid)
+    row.payload = {k: v for k, v in row.payload.items() if k != "condition_group"}
+    db.commit()
+    old = results.read_page(db, user, sid, rid, 0)
+    assert old["filter_label"] == "已筛选"
+    assert old["result_id"] == rid
+    assert "items" not in old
+    entry, = results.recent_results(db, user, sid)
+    assert (entry["filter_label"], entry["result_id"]) == ("已筛选", rid)
+
+
 def test_original_order_refresh_expiry_and_authorization(db, scope):
     user, sid = scope
     rid = papers(db, user, sid)["result_id"]
@@ -141,10 +176,10 @@ def test_deleted_or_reassigned_record_cannot_be_published(db, scope):
 def test_full_statistics_truncation_and_empty_result(db, scope, monkeypatch):
     user, sid = scope
     monkeypatch.setattr(results, "RESULT_LIMIT", 2)
-    page = papers(db, user, sid)
+    page = papers(db, user, sid, aggregate="count")
     assert (page["stored_count"], page["total"], page["truncated"]) == (2, 4, True)
     assert page["stats"] == {"aggregate": "count", "count": 4, "value": 4}
-    last = results.read_page(db, user, sid, page["result_id"], page["next_offset"])
+    last = results.read_page(db, user, sid, page["result_id"], page["next_offset"], include_details=True)
     assert last["items"][0]["position"] == 2 and last["next_offset"] is None
     empty = results.query(db, user, sid, "original", {"entity": "papers", "filters": [
         {"field": "name", "op": "eq", "value": "no match"},
@@ -179,7 +214,8 @@ def test_favorite_version_and_full_precision_decimal_payload(db, scope, monkeypa
         {"id": "attempt", "version": "v1", "raw": {"score": score}, "cells": {"得分": score}},
         {"id": "pending", "version": "v2", "raw": {"score": None}, "cells": {"得分": "—"}},
     ])
-    page = results.query(db, user, sid, "original", {"entity": "attempts", "aggregate": "avg:score"})
+    page = results.query(db, user, sid, "original", {"entity": "attempts", "aggregate": "avg:score"},
+                         include_details=True)
     assert json.loads(json.dumps(page))["stats"] == {
         "count": 1, "value": str(score), "aggregate": "avg:score",
     }

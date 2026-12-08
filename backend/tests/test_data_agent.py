@@ -354,8 +354,11 @@ def test_sdk_filters_attempt_details_and_count_by_numeric_score(client, teacher,
                              json={"mode": "data", "message": "查询得分等于 80 的作答"})
         assert result.status_code == 200, result.text
         reply = result.json()["reply"]
-        assert reply.splitlines()[0] == "共 1 条记录。"
-        assert "试卷：所辖 80 分试卷" in reply and "得分：80" in reply
+        assert reply.splitlines()[0] == "学生做题记录（得分=80）：共 1 条记录。"
+        if aggregate == "none":
+            assert "试卷：所辖 80 分试卷" in reply and "得分：80" in reply
+        else:
+            assert "试卷：" not in reply and "得分：" not in reply
         assert all(name not in reply for name in ("外空间同分试卷", "空分试卷", "其他分数试卷"))
 
     for score, match in [("80", True), ("080.0", True), (80.5, False), ("NaN", False)]:

@@ -4,9 +4,12 @@ import ast
 import json
 from uuid import uuid4
 
-from app.models import Paper
+import pytest
+
+from app.models import DataResult, DataResultPosition, Paper, User
 from app.models.base import new_id
 from test_chat_attachments_api import _markup, _png, _send
+from test_data_agent import _aggregate_dataset
 from test_generation_runs import resources as resources
 
 
@@ -87,7 +90,7 @@ def test_attachment_query_pagination_and_later_rename(
         content = call.input[-1]["content"]
         assert "rename-sheet-marker" in content[0]["text"]
         assert any(item["type"] == "input_image" for item in content)
-        return {"queries": [{"entity": "papers", "aggregate": "count",
+        return {"queries": [{"entity": "papers",
                              "selection": {"order_by": "name", "limit": 1}}]}
 
     def next_page(call):
@@ -141,3 +144,202 @@ def test_attachment_query_pagination_and_later_rename(
     })
     assert final.status_code == 200, final.text
     assert approved.json()["reply"] in final.json()["reply"] and final.json()["confirm"] is None
+
+
+@pytest.mark.parametrize("terminal", ["finish_data", "clarify_data"])
+def test_average_only_then_request_details(
+    client, teacher, db, resources, monkeypatch, sdk_model, terminal,
+):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    _aggregate_dataset(db, db.get(User, resources["owner"]), "attempts", 2)
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    result_id = ""
+
+    def finish_summary(call):
+        nonlocal result_id
+        page, = _feedback(call)["pages"]
+        result_id = page["result_id"]
+        assert page == {"result_id": result_id, "entity": "attempts", "total": 2,
+                        "stats": {"aggregate": "avg:score", "count": 2, "value": 50}}
+        return {"question": "还需要其他统计吗？"} if terminal == "clarify_data" else {"result_ids": []}
+
+    def request_details(call):
+        assert _feedback(call) == {"result_id": result_id, "entity": "attempts", "total": 2,
+                                   "stats": {"aggregate": "avg:score", "count": 2, "value": 50}}
+        return {"result_id": result_id, "offset": 0, "include_details": True}
+
+    def finish_details(call):
+        page = _feedback(call)
+        assert page["result_id"] == result_id and page["next_offset"] == 1
+        row, = page["items"]
+        assert row["position"] == 1 and row["cells"]["得分"] == 0
+        return {"result_ids": [result_id]}
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [{"entity": "attempts", "aggregate": "avg:score",
+                                               "selection": {"limit": 1}}]}),
+        (terminal, finish_summary),
+        ("read_result_page", lambda _: {"result_id": result_id, "offset": 0}),
+        ("read_result_page", request_details),
+        ("finish_data", finish_details),
+    ])
+    first = client.post(base + "/messages", headers=teacher, json={
+        "mode": "data", "message": "只告诉我平均分，不要列明细。",
+    })
+    assert first.status_code == 200, first.text
+    reply = first.json()["reply"]
+    assert first.json()["done"] == (terminal == "finish_data")
+    assert "得分平均：50" in reply and result_id in reply
+    assert "学生做题记录：共 2 条记录。" in reply
+    assert all(marker not in reply for marker in ("小明", "得分：", "att_", "ID："))
+    history = client.get(base, headers=teacher).json()["messages"]
+    assert history[-1]["text"] == reply
+    assert db.get(DataResult, result_id).last_shown_positions == []
+    assert db.query(DataResultPosition).filter_by(result_id=result_id).count() == 0
+
+    followup = client.post(base + "/messages", headers=teacher, json={
+        "mode": "data", "message": "现在列出明细，先看第一条。",
+    })
+    assert followup.status_code == 200, followup.text
+    assert "得分：0" in followup.json()["reply"] and "得分：100" not in followup.json()["reply"]
+    db.expire_all()
+    assert db.get(DataResult, result_id).last_shown_positions == [1]
+    assert db.query(DataResultPosition).filter_by(result_id=result_id).one().position == 1
+
+
+def test_average_with_details_in_same_reply(client, teacher, db, resources, monkeypatch, sdk_model):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    _aggregate_dataset(db, db.get(User, resources["owner"]), "attempts", 2)
+
+    def finish(call):
+        page, = _feedback(call)["pages"]
+        assert page["stats"]["value"] == 50
+        assert [row["cells"]["得分"] for row in page["items"]] == [0, 100]
+        return {"result_ids": [page["result_id"]]}
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [{"entity": "attempts", "selection": {},
+                                               "aggregate": "avg:score", "include_details": True}]}),
+        ("finish_data", finish),
+    ])
+    result = client.post(f"/api/chat/sessions/{resources['session_id']}/messages", headers=teacher,
+                         json={"mode": "data", "message": "告诉我平均分，并列出明细。"})
+    assert result.status_code == 200, result.text
+    reply = result.json()["reply"]
+    assert all(marker in reply for marker in ("得分平均：50", "得分：0", "得分：100", "小明"))
+    assert db.query(DataResult).one().last_shown_positions == [1, 2]
+
+
+def test_count_favorites_and_papers_keeps_labels_in_history(
+    client, teacher, db, resources, monkeypatch, sdk_model,
+):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    owner = db.get(User, resources["owner"])
+    _aggregate_dataset(db, owner, "favorites", 1)
+    _aggregate_dataset(db, owner, "papers", 2)
+    result_ids = {}
+
+    def finish(call):
+        pages = _feedback(call)["pages"]
+        assert [(p["entity"], p["total"]) for p in pages] == [("favorites", 1), ("papers", 2)]
+        for page in pages:
+            assert set(page) == {"entity", "result_id", "total", "stats"}
+            result_ids[page["entity"]] = page["result_id"]
+        return {"result_ids": []}
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [
+            {"entity": entity, "aggregate": "count", "selection": {}}
+            for entity in ("favorites", "papers")
+        ]}),
+        ("finish_data", finish),
+    ])
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    response = client.post(base + "/messages", headers=teacher, json={
+        "mode": "data", "message": "我的收藏和试卷各有多少？",
+    })
+    assert response.status_code == 200, response.text
+    expected = (
+        f"题目收藏：共 1 条记录。\n查询结果：{result_ids['favorites']}\n\n"
+        f"我的试卷：共 2 条记录。\n查询结果：{result_ids['papers']}"
+    )
+    assert response.json()["reply"] == expected
+    history = client.get(base, headers=teacher)
+    assert history.status_code == 200
+    assert history.json()["messages"][-1]["text"] == expected
+
+
+@pytest.mark.parametrize("entity", ["papers", "attempts"])
+def test_same_entity_filter_labels_survive_reread_and_history(
+    client, teacher, db, resources, monkeypatch, sdk_model, entity,
+):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    owner = db.get(User, resources["owner"])
+    _aggregate_dataset(db, owner, entity, 2)
+    if entity == "papers":
+        paper = db.query(Paper).filter_by(owner_id=owner.id).first()
+        paper.status = "published"
+        db.commit()
+        conditions = [[{"field": "status", "op": "eq", "value": status}]
+                      for status in ("draft", "published")]
+        labels = ["草稿", "已发布"]
+        totals = [1, 1]
+        title = "我的试卷"
+    else:
+        student = db.query(User).filter_by(account="student").one()
+        conditions = [
+            [{"field": "student", "op": "eq", "value": name},
+             {"field": "score", "op": "ge", "value": 80}]
+            for name in (student.display_name, student.id)
+        ]
+        labels = ["得分≥80、条件组1", "得分≥80、条件组2"]
+        totals = [1, 0]
+        title = "学生做题记录"
+    result_ids = []
+
+    def finish_first(call):
+        for page, label, total in zip(_feedback(call)["pages"], labels, totals, strict=True):
+            rid = page["result_id"]
+            assert page == {"entity": entity, "result_id": rid, "filter_label": label,
+                            "total": total, "stats": {"aggregate": "count", "count": total,
+                                                      "value": total}}
+            result_ids.append(rid)
+        return {"result_ids": []}
+
+    def reread(call):
+        catalog = json.loads(call.input[-1]["content"])["prior_results"]
+        assert [(r["result_id"], r["filter_label"]) for r in catalog] == list(zip(result_ids, labels))
+        return {"result_id": result_ids[1], "offset": 0}
+
+    def finish_reread(call):
+        assert _feedback(call)["filter_label"] == labels[1]
+        assert "items" not in _feedback(call)
+        return {"result_ids": [result_ids[1]]}
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [
+            {"entity": entity, "aggregate": "count", "selection": {"filters": filters}}
+            for filters in conditions
+        ]}),
+        ("finish_data", finish_first), ("read_result_page", reread), ("finish_data", finish_reread),
+    ])
+    base = f"/api/chat/sessions/{resources['session_id']}"
+    replies = []
+    for message in ("分别统计两个条件的记录数量。", "再告诉我第二组的数量。"):
+        response = client.post(base + "/messages", headers=teacher, json={"mode": "data", "message": message})
+        assert response.status_code == 200, response.text
+        replies.append(response.json()["reply"])
+    groups = [f"{title}（{label}）：共 {n} 条记录。\n查询结果：{rid}"
+              for label, n, rid in zip(labels, totals, result_ids, strict=True)]
+    assert replies == ["\n\n".join(groups), groups[1]]
+    history = client.get(base, headers=teacher).json()["messages"]
+    assert [m["text"] for m in history if m["role"] == "assistant"] == replies
+    assert db.query(DataResultPosition).count() == 0

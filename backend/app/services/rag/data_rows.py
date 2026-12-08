@@ -10,7 +10,7 @@ from app.errors import AppError
 from app.models import Favorite, FavoriteGroup, Paper, PaperAttempt, Question, SpaceMember
 from app.models import StudySpace, User
 from app.models.base import as_utc
-from app.schemas.question import normalize_difficulty
+from app.schemas.question import Difficulty, normalize_difficulty
 
 
 def target_version(row: Favorite | Paper) -> str:
@@ -23,6 +23,40 @@ def target_version(row: Favorite | Paper) -> str:
 
 TYPE_LABELS = {"single": "单选", "multiple": "多选", "judge": "判断",
                "blank": "填空", "compute": "计算", "proof": "证明", "essay": "简答"}
+
+_STATUS_LABELS = {
+    "papers": {"draft": "草稿", "published": "已发布"},
+    "attempts": {"answering": "作答中", "grading": "批改中", "submitted": "已交卷"},
+}
+_COMPARISONS = {"eq": "=", "lt": "<", "le": "≤", "gt": ">", "ge": "≥"}
+
+
+def filter_label(entity: str, condition: dict) -> str | None:
+    """Describe only domain enums and numeric comparisons; other filters need an opaque group."""
+    field, value = condition["field"], condition["value"]
+    op = condition.get("op") or "eq"
+    numeric_field = {"attempts": "score", "favorites": "difficulty_score",
+                     "questions": "difficulty_score"}.get(entity)
+    if field == numeric_field and op in _COMPARISONS:
+        number = _attempt_score(value)
+        if number is not None:
+            label = "得分" if field == "score" else "难度分"
+            text = str(number)
+            if "." in text and "E" not in text:
+                text = text.rstrip("0").rstrip(".")
+            return f"{label}{_COMPARISONS[op]}{text}"
+    if not isinstance(value, str) or op not in ("eq", "like"):
+        return None
+    if field == "status":
+        label = _STATUS_LABELS.get(entity, {}).get(value.lower())
+    elif field == "type" and entity in ("questions", "favorites"):
+        label = TYPE_LABELS.get(value.lower())
+    elif field == "difficulty" and entity in ("questions", "favorites"):
+        level = normalize_difficulty(value)
+        label = f"{level}难度" if level in {d.value for d in Difficulty} else None
+    else:
+        return None
+    return f"包含{label}" if label and op == "like" else label
 
 
 def _stem_summary(stem: str, limit: int = 40) -> str:
