@@ -63,6 +63,11 @@ def main() -> int:
         "错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。\n\n",
         "聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，",
         "历史 `creative` 会话可在同一出题模式续聊。",
+        "消息响应、请求状态的 `result` 和会话详情可返回只读 `question_plan`，"
+        "包含 `total_count`、`reason` 和 `allocations`；分组含 `target_chapter`、`type`、"
+        "`difficulty`、`count`。内部要求、候选母题和审核进度不通过 `slot_state` 暴露。"
+        "相同请求 ID 重放已保存的原轮次摘要，规划规则见"
+        "[出题需求规划与配额设计](design/出题需求规划与配额设计.md)。",
         "确认原题缺额时提交 `original_shortage_confirmation`，包含当前卡片的 `message_id` 和 `choice`。"
         "旧页面仅发送确认文字时返回 `409 CHAT_ORIGINAL_SHORTAGE_REQUIRED`，提示刷新后重新确认。"
         "过期卡片返回 `409 CHAT_ORIGINAL_SHORTAGE_STALE`，相同 `request_id` 重放返回已接受的回执。",

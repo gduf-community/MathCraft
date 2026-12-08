@@ -112,10 +112,14 @@ DEFAULT_SCORES: dict[QuestionType, int] = {
 class ParentRequired(Exception):
     """Innovation has no usable parent in the authorized material."""
 
-    def __init__(self, scope: str, *, original_unavailable: bool):
+    def __init__(
+        self, scope: str, *, original_unavailable: bool,
+        approved_questions: list[Question] | None = None, message: str | None = None,
+    ) -> None:
+        self.approved_questions = list(approved_questions or [])
         reason = "教材原文尚不可用" if original_unavailable else "没有可核验的完整教材母题"
         super().__init__(
-            f"「{scope or '所选文档'}」{reason}。"
+            message or f"「{scope or '所选文档'}」{reason}。"
             "请补充母题附件、调整范围，或回复「同意只按知识点创新」。"
         )
 
@@ -615,6 +619,7 @@ def _gen_batch(
                 q.score = DEFAULT_SCORES.get(tc.type, 5)
                 q.difficulty = difficulty
                 q.docName = doc_name
+                q.target_chapter = params.target_chapter
                 q.classification = "innovative"
                 q.provenance = None
                 q.answer = ""
@@ -1006,6 +1011,7 @@ def _original_questions(
             id=identity, type=kind, score=DEFAULT_SCORES[kind],
             stem=exercise.stem, options=exercise.options, docName=doc_name,
             knowledgePoint=scope, classification="original", provenance=provenance,
+            target_chapter=params.target_chapter,
         )
         questions.source_ids.add(identity)
         if (normalize_stem(candidate.stem) in excluded_stems
@@ -1034,6 +1040,67 @@ def _original_questions(
                     candidates=[candidate_snapshot(selected)], source_provenance=selected.provenance,
                 ))
     return questions
+
+
+def chapter_evidence_matches(
+    question: Question, params: GenerateParams,
+    original_blocks: ChapterOriginalBlocksFn | None,
+    *, parent: SourceExercise | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> bool:
+    """Verify the full original or parent against exercises in cropped chapter material."""
+    if params.target_chapter is None:
+        return True
+    if question.target_chapter != params.target_chapter or original_blocks is None:
+        return False
+    if question.provenance is None:
+        return (question.classification == "innovative" and parent is None
+                and params.allow_knowledge_only)
+    if not is_pinned_original(question.provenance, params):
+        return False
+    _, exercises = _read_exercises(
+        params, params.scope, None, cancel_check,
+        chapter_original_blocks_fn=original_blocks,
+    )
+    for exercise in exercises:
+        if exercise.item.reason or exercise.item.provenance != question.provenance:
+            continue
+        if parent is not None:
+            if (parent.kind == exercise.kind
+                    and source_text(parent.stem) == source_text(exercise.stem)
+                    and parent.options == exercise.options
+                    and parent.item.provenance == exercise.item.provenance):
+                return True
+        elif question.classification == "original" and matches_original(question, exercise):
+            return True
+    return False
+
+
+def verified_chapter_attachment(
+    params: GenerateParams, context: str, original_blocks: ChapterOriginalBlocksFn | None,
+    cancel_check: Callable[[], None] | None = None,
+) -> str:
+    """Map attachment exercises to verified chapter exercises before using their material."""
+    if not context or params.target_chapter is None:
+        return context
+    has_source, exercises = _read_exercises(
+        params, params.scope, None, cancel_check,
+        chapter_original_blocks_fn=original_blocks,
+    )
+    mapped = []
+    for attached in attachment_exercises(context):
+        for exercise in exercises:
+            if (exercise.item.reason is None
+                    and source_text(attached.stem) == source_text(exercise.stem)
+                    and attached.options == exercise.options):
+                mapped.append(exercise.prompt_text())
+                break
+    if not mapped:
+        raise ParentRequired(
+            params.scope, original_unavailable=not has_source,
+            message="附件内容无法核验为目标章节的材料，请提供该章母题或调整附件范围。",
+        )
+    return "\n\n".join(dict.fromkeys(mapped))
 
 
 def generate_questions(
@@ -1090,8 +1157,12 @@ def generate_questions(
     chapter_new = params.target_chapter is not None and params.source_mode == "new"
     if params.source_mode == "new" and not directive:
         directive = CREATIVE_SYSTEM_EXTRA
-    if knowledge_only or params.variants_only or params.target_chapter is not None:
+    if knowledge_only or (params.variants_only and params.target_chapter is None):
         attachment_context = ""
+    elif params.target_chapter is not None:
+        attachment_context = verified_chapter_attachment(
+            params, attachment_context, chapter_original_blocks_fn, cancel_check,
+        )
     parents = None
     if chapter_new or (not knowledge_only and (params.source_mode == "new" or params.requires_variant)):
         has_source, exercises = _read_exercises(
@@ -1101,10 +1172,13 @@ def generate_questions(
         parents = [item for item in exercises if item.item.reason is None]
         if chapter_new:
             parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
+            if not parents and not knowledge_only:
+                raise ParentRequired(scope, original_unavailable=not has_source)
         elif params.variants_only:
             parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
         else:
-            parents = [*attachment_exercises(attachment_context), *parents]
+            if params.target_chapter is None:
+                parents = [*attachment_exercises(attachment_context), *parents]
             kinds = {parent.kind for parent in parents}
             missing_parent = (not parents if params.source_mode == "new" else
                               any(group.type not in kinds for group in params.types))

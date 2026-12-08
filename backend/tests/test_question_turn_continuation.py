@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
+from app.db import SessionLocal
 from app.models.bank import DocumentChunk
 from app.models.chat import ChatSession
 from app.models.question import Question as SavedQuestion
@@ -22,7 +23,16 @@ def _send(client, headers, session_id, message):
         "request_id": str(uuid4()), "message": message,
     })
     assert response.status_code == 200, response.text
-    return response.json()
+    result = response.json()
+    assert "pending_question_batch" not in result["slot_state"]
+    assert "question_progress" not in result["slot_state"]
+    return result
+
+
+def _saved_slots(session_id):
+    with SessionLocal() as db:
+        session = db.get(ChatSession, session_id)
+        return json.loads(session.slot_state_json)
 
 
 def _strategy(sdk_model, *, clarify):
@@ -99,13 +109,13 @@ def test_strategy_clarification_resumes_approved_partial_or_rechecks_changed_req
     monkeypatch.setattr(question_review, "review_questions", review)
     body = _send(client, teacher, session_id, "出两道中难导数填空题，全新命题")
     assert body["delivery_status"] == "waiting_input" and body["questions"] == []
-    saved = body["slot_state"]
+    saved = _saved_slots(session_id)
     assert saved.get("pending_question_batch", {}).get("signature")
     turn = 1
     _strategy(sdk_model, clarify=False)
     result = _send(client, teacher, session_id, "范围改成积分" if changed else "继续补足")
     assert result["done"] and len(result["questions"]) == 2
-    assert "pending_question_batch" not in result["slot_state"]
+    assert "pending_question_batch" not in _saved_slots(session_id)
     assert generated == [("导数", 2), ("积分" if changed else "导数", 2 if changed else 1)]
     if changed:
         assert ("积分", ["pending-0-0"]) in reviewed
@@ -152,7 +162,7 @@ def test_continuation_persists_only_current_sources(
     model_for(first_mode, 1)
     first = _send(client, teacher, session_id, f"出两道中等导数计算题，只要{labels[first_mode]}")
     assert first["delivery_status"] == "waiting_input" and first["batch_id"] is None
-    saved, = first["slot_state"]["pending_question_batch"]["candidates"]
+    saved, = _saved_slots(session_id)["pending_question_batch"]["candidates"]
     assert saved["question"]["source_mode"] == first_mode
     assert saved["question"]["provenance"]["source_version"] == "v1"
 
@@ -252,7 +262,8 @@ def test_continuation_uses_current_variant_parent(
         assert response.status_code == 200, response.text
         first = response.json()
     assert first["delivery_status"] == "waiting_input"
-    saved, = first["slot_state"]["pending_question_batch"]["candidates"]
+    first_state = _saved_slots(session_id)
+    saved, = first_state["pending_question_batch"]["candidates"]
     assert saved["parent"]["stem"] == old_parent and saved["question"]["stem"] == old_variant
     assert (old_variant, old_parent) in judged
     judged.clear()
@@ -285,7 +296,8 @@ def test_continuation_uses_current_variant_parent(
     planner, = (call for call in sdk_model.calls if "request_questions" in call.tools)
     content = planner.input[-1]["content"]
     current = json.loads(content)["current_requirements"]
-    assert current["types"] == first["slot_state"]["types"]
+    assert current == first_state["question_requirements"]
+    assert json.loads(content)["current_quotas"] == first["slot_state"]["types"]
     assert "pending_question_batch" not in current
     assert old_variant not in content and saved["question"]["id"] not in content
     if change == "exclude-attachment":
@@ -295,7 +307,9 @@ def test_continuation_uses_current_variant_parent(
         assert (old_variant, old_parent) not in judged
     if change == "unpublish-book":
         assert final["delivery_reason"] == "parent_material_required"
-        assert "pending_question_batch" not in final["slot_state"]
+        blocked = _saved_slots(session_id)
+        assert "pending_question_batch" not in blocked
+        assert blocked["parent_confirmation_pending"] is True
         assert not final["batch_id"] and not db.scalars(select(SavedQuestion)).all()
         return
     assert final["delivery_status"] == "complete", final["reply"]

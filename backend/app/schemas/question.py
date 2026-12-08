@@ -116,6 +116,115 @@ class ChapterReference(BaseModel):
 
     id: str
     title: str
+
+
+class RequirementConstraint(BaseModel):
+    """An explicit instruction whose identity survives later edits."""
+
+    id: str = ""
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class DifficultyWeight(BaseModel):
+    """A relative difficulty proportion, rounded by largest remainder."""
+
+    difficulty: Difficulty
+    weight: int = Field(gt=0, le=10000, strict=True)
+
+
+class RequirementQuota(BaseModel):
+    """An explicit exact count or minimum, scoped to matching questions."""
+
+    target_chapter: ChapterReference | None = None
+    type: QuestionType | None = None
+    difficulty: Difficulty | None = None
+    count: int | None = Field(default=None, ge=0, le=100, strict=True)
+    minimum: int | None = Field(default=None, ge=0, le=100, strict=True)
+
+
+class ChapterSourceRequirement(BaseModel):
+    """Source permissions and original limits for one verified chapter."""
+
+    target_chapter: ChapterReference
+    allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    maximum_original_percent: int | None = Field(default=None, ge=0, le=100, strict=True)
+    maximum_original_count: int | None = Field(default=None, ge=0, strict=True)
+
+
+class QuestionRequirements(BaseModel):
+    """Canonical user hard requirements, never populated from automatic quotas."""
+
+    scope: str = ""
+    all_chapters: bool = False
+    chapters: list[ChapterReference] = Field(default_factory=list)
+    total_count: int | None = Field(default=None, ge=1, le=10000, strict=True)
+    minimum_per_chapter: int | None = Field(default=None, ge=1, le=100, strict=True)
+    quotas: list[RequirementQuota] = Field(default_factory=list)
+    allowed_types: list[QuestionType] | None = Field(default=None, min_length=1)
+    difficulties: list[Difficulty] | None = Field(default=None, min_length=1)
+    difficulty_weights: list[DifficultyWeight] = Field(default_factory=list)
+    allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    maximum_original_percent: int | None = Field(default=None, ge=0, le=100, strict=True)
+    maximum_original_count: int | None = Field(default=None, ge=0, strict=True)
+    chapter_sources: list[ChapterSourceRequirement] = Field(default_factory=list)
+    constraints: list[RequirementConstraint] = Field(default_factory=list)
+    detailed_analysis: bool = False
+
+
+class QuestionRequirementsPatch(BaseModel):
+    """Nullable edit fields survive strict SDK schemas without erasing omitted requirements."""
+
+    scope: str | None = None
+    all_chapters: bool | None = None
+    chapters: list[ChapterReference] | None = None
+    total_count: int | None = Field(default=None, ge=1, le=10000, strict=True)
+    minimum_per_chapter: int | None = Field(default=None, ge=1, le=100, strict=True)
+    quotas: list[RequirementQuota] | None = None
+    allowed_types: list[QuestionType] | None = None
+    difficulties: list[Difficulty] | None = None
+    difficulty_weights: list[DifficultyWeight] | None = None
+    allowed_sources: list[SourceMode] | None = None
+    maximum_original_percent: int | None = Field(default=None, ge=0, le=100, strict=True)
+    maximum_original_count: int | None = Field(default=None, ge=0, strict=True)
+    chapter_sources: list[ChapterSourceRequirement] | None = None
+    constraints: list[RequirementConstraint] | None = None
+    detailed_analysis: bool | None = None
+
+
+class QuestionRequirementUpdate(BaseModel):
+    """Change only explicitly supplied fields; remove text constraints by stable ID."""
+
+    action: Literal["set", "append", "replace", "remove"] = "set"
+    requirements: QuestionRequirementsPatch = Field(default_factory=QuestionRequirementsPatch)
+    constraint_ids: list[str] = Field(default_factory=list)
+
+
+class QuestionAllocation(BaseModel):
+    """A finite execution quota, distinct from the user's hard requirements."""
+
+    target_chapter: ChapterReference | None = None
+    type: QuestionType
+    difficulty: Difficulty
+    count: int = Field(ge=1, le=100, strict=True)
+
+
+class QuestionPlan(BaseModel):
+    """A server-validated finite plan bound to published material versions."""
+
+    requirements: QuestionRequirements
+    allocations: list[QuestionAllocation] = Field(min_length=1, max_length=10000)
+    reason: str = Field(min_length=1, max_length=4000)
+    original_version: str | None = None
+    simplified_version: str | None = None
+    catalog: list[ChapterReference] = Field(default_factory=list)
+    catalog_complete: bool = False
+
+    @property
+    def total_count(self) -> int:
+        """Return the actual finite quota total."""
+        return sum(item.count for item in self.allocations)
+
+
 QuestionClassification = Literal["original", "variant", "innovative"]
 OriginalShortageChoice = Literal["original_only", "fill_with_variants"]
 
@@ -160,6 +269,7 @@ class OriginalAvailability(BaseModel):
     available: int
     reasons: dict[str, int]
     items: list[OriginalPartialItem]
+    target_chapter: ChapterReference | None = None
 
 
 class OriginalShortage(BaseModel):
@@ -246,7 +356,7 @@ class TypeCount(BaseModel):
 
 
 class RequestedType(BaseModel):
-    """A stated question type whose missing quota remains a follow-up."""
+    """A legacy stated type whose omitted quota can be supplied by the finite plan."""
 
     type: QuestionType
     count: int | None = Field(default=None, ge=1, le=100)
@@ -278,6 +388,17 @@ class QuestionRequest(BaseModel):
     )
     detailed_analysis: bool | None = None
     constraints: list[str] | None = None
+    requirement_updates: list[QuestionRequirementUpdate] | None = None
+    question_plan: QuestionPlan | None = None
+    clarification: str | None = None
+    clarification_reason: Literal[
+        "conflicting_requirements", "material_missing", "scope_unresolved"
+    ] | None = None
+    clarification_requirement_refs: list[str] | None = Field(
+        default=None, max_length=8,
+        description="矛盾澄清引用的至少两项现存硬要求：规范字段名或文字约束稳定 id。",
+    )
+    task_action: Literal["continue", "new"] | None = None
 
 
 class GenerateParams(BaseModel):
@@ -306,6 +427,7 @@ class GenerateParams(BaseModel):
     refill_reasons: tuple[str, ...] = Field(default=(), exclude=True)
     detailed_analysis: bool = False
     target_chapter: ChapterReference | None = None
+    question_plan: QuestionPlan | None = None
 
     @property
     def requires_variant(self) -> bool:

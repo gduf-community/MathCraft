@@ -127,12 +127,17 @@ def test_generation_first_request_receives_current_documents_and_image(
     client, teacher, resources, monkeypatch, sdk_model,
 ):
     _intent(monkeypatch, "generate")
-    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    clarification = "请明确本轮资料涉及的出题知识范围。"
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "clarification": clarification,
+    }})
     files = [_markup("条件.md", b"scope-token-19"), _markup("补充.md", b"quota-token-31"),
              ("files", ("题图.png", _png(), "image/png"))]
     response = _send(client, teacher, _session_url(resources), str(uuid4()), files,
                      message="", mode="generate")
     assert response.status_code == 200, response.text
+    assert not response.json().get("error")
+    assert clarification in response.json()["reply"]
     first = next(call for call in sdk_model.calls if "request_questions" in call.tools)
     content = first.input[-1]["content"]
     prompt = next(part["text"] for part in content if part["type"] == "input_text")
@@ -164,15 +169,20 @@ def test_labeled_images_and_partial_pdf_reach_first_model_and_retry(
         page.insert_image(page.rect, stream=red)
         document = pdf.tobytes()
     attempts = []
+    feedback = []
 
     def respond(_request, body):
+        feedback.extend(message["content"] for message in body["messages"]
+                        if message["role"] == "tool")
         names = [tool["function"]["name"] for tool in body["tools"]]
         tool = "request_questions" if mode == "generate" else "answer_from_material"
         assert tool in names
         attempts.append(body["messages"][-1]["content"])
         if len(attempts) == 1:
             return httpx.Response(503, json={"error": {"message": "temporary fixture outage"}})
-        args = {"requirements": {}} if mode == "generate" else {
+        args = {"requirements": {
+            "clarification": "请明确本轮图片和 PDF 涉及的出题知识范围。",
+        }} if mode == "generate" else {
             "related": True, "answer": "已按本轮图片和第一页回答。", "coverage": "",
         }
         return _completion(body["model"], tool=(tool, args))
@@ -188,7 +198,12 @@ def test_labeled_images_and_partial_pdf_reach_first_model_and_retry(
     retry = client.post(f"{base}/messages", headers=teacher, json={
         "request_id": str(uuid4()), "retry_of": request_id,
     })
+    assert not any("validation_errors" in output for output in feedback), feedback
     assert retry.status_code == 200 and not retry.json().get("error"), retry.text
+    if mode == "generate":
+        assert retry.json().get("question_plan") is None
+        assert "请明确本轮图片和 PDF 涉及的出题知识范围" in retry.json()["reply"]
+        assert retry.json()["questions"] == [] and not retry.json()["done"]
     assert retry.json()["user_message"] == first.json()["user_message"]
     initial, resumed = attempts
     assert initial == resumed

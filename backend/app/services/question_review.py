@@ -42,7 +42,7 @@ from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EX
 from app.services.rag.question_gen import (
     ChapterOriginalBlocksFn,
     _read_exercises,
-    QuestionWithParent, is_pinned_original, is_source_variant,
+    QuestionWithParent, chapter_evidence_matches, is_pinned_original, is_source_variant,
 )
 from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, verify_symbolic
@@ -904,10 +904,15 @@ def _repair(
     if fixed.type != question.type:
         _record_review_failure("protected_fields_changed")
         return None
-    return fixed.model_copy(update={
+    fixed = fixed.model_copy(update={
         "id": question.id, "difficulty": target, "score": question.score,
         "docName": question.docName, "starred": question.starred,
+        "target_chapter": question.target_chapter, "provenance": question.provenance,
+        "classification": question.classification, "source_mode": question.source_mode,
+        "knowledgePoint": question.knowledgePoint,
     })
+    return (QuestionWithParent.from_parent(fixed, question.parent)
+            if isinstance(question, QuestionWithParent) else fixed)
 
 
 def _normalize_math(text: str) -> str:
@@ -1677,6 +1682,12 @@ def _review_candidate(
     """候选及其唯一一次修订共用验收链。"""
     candidate = question.model_copy(deep=True)
     scope = params.scope
+    if not chapter_evidence_matches(
+        question, params, chapter_original_blocks_fn,
+        parent=question.parent if isinstance(question, QuestionWithParent) else None,
+        cancel_check=cancel_check,
+    ):
+        return _CandidateResult(reason="无法核对章节出处")
     original = question.classification == "original" or (
         question.classification is None and params.source_mode == "original"
     )
@@ -1687,6 +1698,8 @@ def _review_candidate(
         return _CandidateResult(reason="原题选项缺失")
 
     def accepted(result: Question, *, repaired: bool) -> _CandidateResult:
+        result.target_chapter = question.target_chapter
+        result.source_mode = question.source_mode
         if original:
             if is_source_edit(
                 question.type, question.stem, question.options,
@@ -1703,6 +1716,8 @@ def _review_candidate(
             )
             if reason:
                 return _CandidateResult(reason=reason, repaired=repaired)
+        if isinstance(question, QuestionWithParent):
+            result = QuestionWithParent.from_parent(result, question.parent)
         return _CandidateResult(result, repaired=repaired)
 
     try:

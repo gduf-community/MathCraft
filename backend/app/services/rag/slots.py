@@ -1,8 +1,4 @@
-"""对话出题的槽位状态机：抽取 → 合并 → 缺啥问啥。
-
-抽取交给模型（JSON 输出），只做结构化信息提取；缺槽时先让模型生成自然追问，
-失败再回退固定模板。缺槽一律追问，不用默认值补齐。
-"""
+"""Legacy extraction adapter and explicit requirement updates for finite planning."""
 from collections.abc import Callable
 import logging
 import math
@@ -148,7 +144,7 @@ def _norm_count(raw: object) -> int | None:
 
 
 def _norm_types(raw) -> list[dict] | None:
-    """把抽取结果归一化为 [{type, count, difficulty}]，非法项丢弃。兼容顶层 type/count 旧写法。"""
+    """Normalize type slots while rejecting explicit invalid counts instead of erasing them."""
     items = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
     out: list[dict] = []
     for item in items:
@@ -162,6 +158,8 @@ def _norm_types(raw) -> list[dict] | None:
         except ValueError:
             continue
         count = _norm_count(c_raw)
+        if c_raw is not None and count is None:
+            raise ValueError("明确题型数量必须是 1–100 的整数")
         out.append({"type": t, "count": count, "difficulty": _norm_difficulty(d_raw)})
     return out or None
 
@@ -263,7 +261,10 @@ def _merge_type_quotas(existing: list[dict], incoming: list[dict], action: objec
 
 
 def merge_slots(state: dict, extracted: dict) -> dict:
-    """合并新抽取的槽位；types 逐条合并，数量缺失时保持 None 交给追问。"""
+    """合并明确要求与历史槽位；缺省数量保留为空，交由有限计划安排。"""
+    from app.services.question_planning import merge_requirements, prepare_planning_state
+
+    state = prepare_planning_state(state, new_task=extracted.get("task_action") == "new")
     extracted = _coerce_extracted(extracted)
     new = normalize_difficulty_slots(state)
     types = _norm_types(extracted.get("types"))
@@ -322,7 +323,49 @@ def merge_slots(state: dict, extracted: dict) -> dict:
     total = _norm_count(extracted.get("count"))
     if total is not None:
         new["total_count"] = total
-    _apply_total_count(new)
+    requirement_input = dict(extracted)
+    if types:
+        requirement_input["types"] = types
+    if raw_diff and not new.get("mixed_difficulty"):
+        requirement_input["difficulty"] = new.get("difficulty")
+    if new.get("mixed_difficulty") and (
+        levels := _levels_in(str(new.get("difficulty_note") or ""))
+    ):
+        requirement_input["_legacy_difficulties"] = levels
+    requirements = merge_requirements(state, requirement_input)
+    new["question_requirements"] = requirements.model_dump(mode="json")
+    if extracted.get("_legacy_requirements_migrated"):
+        new.pop("chapter_requirements", None)
+        new.pop("chapter_difficulty", None)
+        new.pop("legacy_chapter_plan", None)
+    new["scope"] = requirements.scope
+    new["constraints"] = [item.text for item in requirements.constraints]
+    new["detailed_analysis"] = requirements.detailed_analysis
+    if requirements.allowed_sources is not None:
+        new["allowed_sources"] = requirements.allowed_sources
+        if len(requirements.allowed_sources) == 1:
+            new["source_mode"] = requirements.allowed_sources[0]
+        else:
+            new.pop("source_mode", None)
+    else:
+        new.pop("allowed_sources", None)
+        new.pop("source_mode", None)
+    for limit in ("maximum_original_percent", "maximum_original_count"):
+        value = getattr(requirements, limit)
+        if value is None:
+            new.pop(limit, None)
+        else:
+            new[limit] = value
+    if extracted.get("question_plan") is not None:
+        new["question_plan"] = extracted["question_plan"]
+    elif requirements != merge_requirements(state, {}):
+        new.pop("question_plan", None)
+    if extracted.get("_planning_context") is not None:
+        new["_planning_context"] = extracted["_planning_context"]
+    if extracted.get("clarification"):
+        new["planning_clarification"] = extracted["clarification"]
+    else:
+        new.pop("planning_clarification", None)
     return new
 
 
@@ -364,6 +407,15 @@ def _difficulty_complete(state: dict) -> bool:
 
 
 def missing_keys(state: dict) -> list[str]:
+    if state.get("question_plan"):
+        return []
+    # Count, question types and difficulty are planning choices unless stated explicitly.
+    if state.get("question_requirements") is not None:
+        requirements = state["question_requirements"]
+        return [] if (
+            str(state.get("scope") or "").strip()
+            or requirements.get("all_chapters") or requirements.get("chapters")
+        ) else ["scope"]
     missing: list[str] = []
     for key in SLOT_ORDER:
         if key == "types":
@@ -479,11 +531,19 @@ def build_natural_followup(
 def build_params(
     state: dict, bank_id: str, document_id: str,
 ) -> tuple[GenerateParams, str]:
-    """从完整槽位构造 GenerateParams 与 scope。数量必须由用户给出。
+    """从已校验计划或明确完整的历史槽位构造 GenerateParams 与 scope。
 
     题型级难度优先：types 条目自带难度时写入 TypeCount.difficulty，
     整体难度缺省时取第一个题型难度，再缺省回退中档。
     """
+    from app.services.question_planning import finalize_plan, params_from_plan
+
+    if state.get("question_plan") is not None:
+        return params_from_plan(state, bank_id, document_id)
+    if state.get("question_requirements") is not None:
+        plan = finalize_plan(state)
+        return params_from_plan({**state, "question_plan": plan.model_dump(mode="json")},
+                                bank_id, document_id)
     state = normalize_difficulty_slots(state)
     missing = missing_keys(state)
     if missing:

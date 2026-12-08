@@ -16,10 +16,12 @@ backend/
 │   ├── models/          # 数据库模型
 │   │   └── ops_run.py   # 最小运行摘要、UTC 时间和状态分类
 │   ├── schemas/         # 请求与响应契约
-│   │   ├── chapter_generation.py # 按章要求与冻结计划
+│   │   ├── question.py   # 用户要求、出题方案与题目契约
 │   │   └── ops.py      # V2 查询参数与响应模型
 │   └── services/        # 认证、文档、RAG 与教学业务
-│       ├── chapter_generation.py # 按章规划、分组执行与交付
+│       ├── question_planning.py # 用户硬约束、有限方案与配额校验
+│       ├── question_delivery.py # 统一策略、逐章缺额与来源验收
+│       ├── question_turn.py # 候选审核、检查点与续接
 │       ├── ops_queries.py # 复用正式 ops_runs 映射，缺少模型时报告不可用
 │       ├── export_docx.py # Word 排版及数学公式转换
 │       ├── run_events.py # 出题阶段事件与线程上下文传递
@@ -36,7 +38,7 @@ backend/
 │           ├── sdk_validation_tools.py # Agents SDK 数学验算工具
 │           ├── material_retrieval.py # 预检与 SDK 共用的授权检索服务
 │           ├── chapter_material.py # 固定教材版本的章界、正文和检索范围
-│           ├── slots.py # 出题条件抽取与追问
+│           ├── slots.py # 历史槽位兼容与要求合并
 │           ├── data_approvals.py # SQL 确认快照、期限与回执
 │           └── question_gen.py # SDK 命题、草稿解析与题目校验
 ├── alembic/             # 数据库迁移

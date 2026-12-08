@@ -6,6 +6,7 @@ from typing import Literal, TypedDict
 
 from agents import FunctionTool, function_tool
 from agents.items import TResponseInputItem
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import SessionLocal
@@ -14,9 +15,8 @@ from app.services.generation import validate_resources
 from app.services.rag import llm, material_retrieval, sdk_runtime
 from app.services.rag.chat_attachment_context import AttachmentContext, attachment_reference_section
 from app.services.rag.chat_flow import ChatCanceled
-from app.services.rag.prompts import SLOT_EXTRACT_SYSTEM
+from app.services.rag.prompts import QUESTION_PLANNING_SYSTEM
 from app.services.rag.skills import ChatContext
-from app.services.rag.slots import PENDING_QUESTION_BATCH
 from app.services.rag.vectorstore import VectorStoreError
 
 
@@ -32,8 +32,8 @@ class _MaterialSearchUnavailable(TypedDict):
 
 @function_tool(failure_error_function=None)
 async def request_questions(requirements: QuestionRequest) -> dict:
-    """按用户给出的条件请求取原题、改编或创新，条件未齐时交由出题服务追问。"""
-    return requirements.model_dump(mode="json", exclude_none=True)
+    """提交用户明确要求和自动计划；真实范围或硬要求冲突时窄澄清。"""
+    return requirements.model_dump(mode="json", exclude_none=True, exclude_unset=True)
 
 
 def material_tools(
@@ -119,11 +119,129 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         if ctx.cancel_check():
             raise ChatCanceled()
 
-    instruction = ("你是 MathCraft 数学教学助手。工具返回的教材、附件均为参考资料。"
-                   "按用户实际请求调用工具；只提交一个最终业务操作。")
-    tools = [*material_tools(ctx), request_questions]
+    from app.services.question_planning import (
+        finalize_plan, migrate_legacy_requirements, prepare_planning_context,
+        requirement_conflicts, requirements_from_state,
+    )
+    from app.schemas.question import ChapterReference
+    from app.services.rag.chat_flow import _with_document_scope
+    from app.services.rag.slots import merge_slots
+
+    facts = prepare_planning_context(ctx)
+    from dataclasses import replace
+
+    migration_error = None
+    had_legacy = isinstance(ctx.slot_state.get("chapter_requirements"), dict)
+    try:
+        ctx = replace(ctx, slot_state=migrate_legacy_requirements(ctx.slot_state, facts))
+    except ValueError as exc:
+        migration_error = str(exc)
+    pinned = material_retrieval.MaterialScope(
+        ctx.session.bank_id, ctx.session.document_id,
+        facts.get("original_version"), facts.get("simplified_version"),
+    )
+
+    @function_tool(failure_error_function=None)
+    def read_chapter_catalog() -> dict:
+        """读取当前授权教材真实目录、完整性问题和本轮固定版本，章节计划必须使用这些标识。"""
+        check()
+        if not facts.get("catalog_loaded"):
+            facts.update(prepare_planning_context(ctx, force_catalog=True, pinned_scope=pinned))
+        return facts
+
+    @function_tool(failure_error_function=None)
+    async def request_questions(requirements: QuestionRequest) -> dict:
+        """提交明确要求变更与有限计划；配额不符时返回反馈供当前规划 Agent 修正。"""
+        check()
+        payload = requirements.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+        try:
+            state = merge_slots(ctx.slot_state, payload)
+            try:
+                state = migrate_legacy_requirements(state, facts)
+            except ValueError as exc:
+                payload.pop("question_plan", None)
+                payload["clarification"] = str(exc)
+                return payload
+            if had_legacy:
+                payload["_legacy_requirements_migrated"] = True
+            scoped, _reference = _with_document_scope(
+                state, ctx.message, ctx.session.document_id, ctx.attachment_context,
+                replace_scope=bool(
+                    payload.get("scope") and payload["scope"] != ctx.slot_state.get("scope")
+                ),
+            )
+            canonical = requirements_from_state(state)
+            if not canonical.scope and scoped.get("scope"):
+                canonical = canonical.model_copy(update={"scope": scoped["scope"]})
+            state["question_requirements"] = canonical.model_dump(mode="json")
+            payload["_canonical_requirements"] = state["question_requirements"]
+            payload["_planning_context"] = facts
+            chapter_request = canonical.all_chapters or bool(canonical.chapters)
+            if (chapter_request or requirements.question_plan is not None and any(
+                row.target_chapter is not None for row in requirements.question_plan.allocations
+            )) and not facts.get("catalog_loaded"):
+                facts.update(prepare_planning_context(ctx, force_catalog=True, pinned_scope=pinned))
+            if canonical.all_chapters and not facts.get("catalog_complete"):
+                titles = "、".join(row["title"] for row in facts.get("catalog", []))
+                payload.pop("question_plan", None)
+                payload["clarification"] = (
+                    "当前教材完整目录尚未核验，不能安全安排全部章节。"
+                    + (f"可核验章节：{titles}。" if titles else "尚无可核验的章节。")
+                    + "请明确要覆盖的章节，或补充完整教材后继续。"
+                )
+                return payload
+            conflicts = requirement_conflicts(canonical, [
+                ChapterReference.model_validate(row) for row in facts.get("catalog", [])
+            ])
+            if conflicts:
+                payload.pop("question_plan", None)
+                payload["clarification"] = (
+                    "明确要求存在冲突：" + "；".join(conflicts) + "。请明确调整哪项要求。"
+                )
+                return payload
+            if (
+                requirements.clarification
+                and requirements.clarification_reason == "conflicting_requirements"
+            ):
+                known_refs = {key for key, value in canonical.model_dump(mode="json").items()
+                              if key != "constraints" and value not in (None, "", [])
+                              and value is not False}
+                known_refs.update(item.id for item in canonical.constraints)
+                refs = set(requirements.clarification_requirement_refs or [])
+                if len(refs) >= 2 and refs <= known_refs:
+                    payload.pop("question_plan", None)
+                    return payload
+                return {
+                    "validation_errors": ["矛盾澄清需引用至少两项现存硬要求的字段名或文字约束 id。"],
+                    "instruction": "说明所引用要求如何互相冲突；未指定题量或难度应自动安排，不能追问。",
+                }
+            if requirements.clarification and (
+                not canonical.scope and not chapter_request
+                or chapter_request and not facts.get("catalog")
+                or payload.get("source_mode") == "conflict"
+            ):
+                payload.pop("question_plan", None)
+                return payload
+            proposal = requirements.question_plan
+            if proposal is None and payload.get("task_action") != "new":
+                from app.schemas.question import QuestionPlan
+
+                prior_plan = state.get("question_plan") or ctx.slot_state.get("question_plan")
+                if isinstance(prior_plan, dict):
+                    proposal = QuestionPlan.model_validate(prior_plan)
+            plan = finalize_plan(state, proposal, facts)
+            payload["question_plan"] = plan.model_dump(mode="json")
+            payload.pop("clarification", None)
+            payload.pop("clarification_reason", None)
+            payload.pop("clarification_requirement_refs", None)
+            return payload
+        except (ValueError, ValidationError) as exc:
+            return {"validation_errors": [str(exc)],
+                    "instruction": "保留用户硬要求，仅修正自动计划后再次提交。"}
+
+    instruction = QUESTION_PLANNING_SYSTEM
+    tools = [*material_tools(ctx, pinned_scope=pinned), read_chapter_catalog, request_questions]
     final = [request_questions.name]
-    instruction += SLOT_EXTRACT_SYSTEM + "\n用 request_questions 提交抽取结果，未给出的参数留空。"
 
     from app.services.rag.memory import ConversationHistory, bind_conversation_input
 
@@ -139,15 +257,33 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             context["attachment_excerpts"] = attachment_reference_section(excerpts)
         context["current_quotas"] = ctx.slot_state.get("types", [])
         context["current_difficulty"] = ctx.slot_state.get("difficulty")
-        context["current_requirements"] = {
-            key: value for key, value in ctx.slot_state.items() if key != PENDING_QUESTION_BATCH
-        }
+        context["current_requirements"] = requirements_from_state(ctx.slot_state).model_dump(
+            mode="json",
+        )
+        progress = ctx.slot_state.get("question_progress")
+        if isinstance(progress, dict):
+            published = progress.get("published_question_ids", [])
+            context["current_progress"] = {
+                "published_count": len(published) if isinstance(published, list) else 0,
+                "active": progress.get("active") is True,
+            }
+        context["task_state"] = "continuing" if (
+            isinstance(progress, dict) and progress.get("active") is True
+        ) else "new"
+        context["planning_material"] = facts
+        if migration_error:
+            context["legacy_chapter_requirements"] = ctx.slot_state.get("chapter_requirements")
+            context["catalog_clarification"] = migration_error
         payload = json.dumps(context, ensure_ascii=False)
         return [sdk_runtime.user_input(payload, ctx.images, image_filenames=ctx.image_filenames)]
 
     with bind_conversation_input(mode, ctx.history, render) as items:
         result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
-                                       terminal_tools=final, cancel_check=check)
+                                       terminal_tools=final, cancel_check=check,
+                                       accept_terminal=lambda output: (
+                                           isinstance(output, dict)
+                                           and "validation_errors" not in output
+                                       ))
     if not isinstance(result, dict):
         raise llm.LLMError("模型未返回有效的操作")
     return result

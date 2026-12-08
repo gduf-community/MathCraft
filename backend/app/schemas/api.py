@@ -41,6 +41,24 @@ class GenerationReviewGroup(BaseModel):
     missing: int
     rejections: dict[str, int]
     generation_events: dict[str, int]
+    target_chapter: ChapterReference | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class QuestionPlanAllocationSummary(BaseModel):
+    """Read-only quota without material excerpts or internal review evidence."""
+
+    target_chapter: ChapterReference | None = None
+    type: QuestionType
+    difficulty: Difficulty
+    count: int = Field(ge=1)
+
+
+class QuestionPlanSummary(BaseModel):
+    """The validated plan displayed with a turn and restored with its session."""
+
+    total_count: int = Field(ge=1)
+    reason: str
+    allocations: list[QuestionPlanAllocationSummary]
 
 
 class QuestionUpdateBody(BaseModel):
@@ -181,6 +199,7 @@ class ChatSessionDetailResponse(BaseModel):
     document_id: str
     mode: ChatMode
     messages: list[ChatHistoryMessageResponse]
+    question_plan: QuestionPlanSummary | None = Field(default=None, exclude_if=lambda v: v is None)
     revision: "ChatQuestionRevision | None" = Field(default=None, exclude_if=lambda value: value is None)
     retryable_requests: list[ChatRetryableRequest] = Field(default_factory=list)
     pending_confirmation: "ChatOperationPreview | None" = None
@@ -412,6 +431,7 @@ class ChatMessageResponse(BaseModel):
     delivery_reason: str | None = None
     batch_id: str | None
     slot_state: dict[str, object]
+    question_plan: QuestionPlanSummary | None = Field(default=None, exclude_if=lambda v: v is None)
     original_shortage: OriginalShortage | None = None
     chapter_delivery: ChapterDelivery | None = Field(default=None, exclude_if=lambda v: v is None)
     assistant_message_id: str | None = None

@@ -283,7 +283,10 @@ def test_overlapping_turn_is_rejected_after_ownership_check(
 def test_non_generation_messages_never_create_runs(client, teacher, resources, monkeypatch, kind):
     extra = {}
     if kind == "missing":
-        monkeypatch.setattr(slots, "chat_json", lambda *a, **k: {})
+        extra = {"message": "请出题"}
+        monkeypatch.setattr(slots, "chat_json", lambda *a, **k: {
+            "clarification": "请明确出题的知识范围。",
+        })
     elif kind == "switch":
         extra = dict(mode="creative", switch_only=True)
     elif kind in {"qa", "data"}:
@@ -302,6 +305,10 @@ def test_non_generation_messages_never_create_runs(client, teacher, resources, m
         })
     response = post_chat(client, teacher, resources, **extra)
     assert response.status_code == 200, response.text
+    if kind == "missing":
+        result = response.json()
+        assert "请明确出题的知识范围" in result["reply"]
+        assert not result["done"] and result["questions"] == [] and not result.get("error")
     if kind == "mismatch":
         result = response.json()
         assert result["kind"] == "mode_mismatch"

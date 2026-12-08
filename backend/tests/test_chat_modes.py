@@ -56,7 +56,8 @@ def test_image_only_message_reaches_multimodal_extractor(
     client, teacher, chat_context, monkeypatch, mode,
 ):
     _, _, session_id, _ = chat_context
-    extract = Mock(return_value={})
+    clarification = "请明确图片涉及的知识范围。"
+    extract = Mock(side_effect=[{}, {"clarification": clarification}])
     monkeypatch.setattr(slots, "chat_json", extract)
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": mode, "confidence": "high",
@@ -66,6 +67,9 @@ def test_image_only_message_reaches_multimodal_extractor(
     assert response.status_code == 200, response.text
     assert response.json()["mode"] == mode
     assert response.json()["questions"] == []
+    assert not response.json()["done"] and not response.json().get("error")
+    assert clarification in response.json()["reply"]
+    assert extract.call_count == 2
     content = extract.call_args.args[0][-1]["content"]
     assert {"type": "image_url", "image_url": {"url": PNG}} in content
 
@@ -145,15 +149,19 @@ def test_new_normal_message_discards_old_pending_delete(
         {"intent": "data", "confidence": "high"},
     ])
     monkeypatch.setattr(chat, "detect_intent", detect)
-    monkeypatch.setattr(slots, "chat_json", Mock(return_value={}))
+    monkeypatch.setattr(slots, "chat_json", Mock(return_value={
+        "clarification": "请明确出题的知识范围。",
+    }))
     data_service = Mock(return_value={"reply": "不应执行旧删除", "questions": [], "done": True})
     monkeypatch.setattr(data_agent, "execute_data_plan", data_service)
     endpoint = f"/api/chat/sessions/{session_id}/messages"
     first = client.post(endpoint, headers=teacher,
                         json={"message": "删除我的试卷", "images": [PNG]})
     assert first.json()["kind"] == "mode_mismatch"
-    second = client.post(endpoint, headers=teacher, json={"message": "先出导数题"})
+    second = client.post(endpoint, headers=teacher, json={"message": "先出题"})
     assert second.status_code == 200, second.text
+    assert "请明确出题的知识范围" in second.json()["reply"]
+    assert not second.json().get("error")
     third = client.post(endpoint, headers=teacher,
                         json={"message": "切到数据管理", "mode": "data", "switch_only": True})
     assert third.status_code == 200, third.text
@@ -360,7 +368,7 @@ def test_normal_source_override_cannot_replace_text_requirements(
     assert result["slot_state"]["scope"] == "第二章导数"
     assert result["slot_state"]["types"] == [quota]
     assert not result["done"] and result["batch_id"] is None and result["questions"] == []
-    assert result["reply"] == "请提供用于换背景的母题。"
+    assert "请提供用于换背景的母题。" in result["reply"]
     history = client.get(base, headers=teacher)
     assert history.status_code == 200, history.text
     assert [item["text"] for item in history.json()["messages"] if item["role"] == "user"] == [

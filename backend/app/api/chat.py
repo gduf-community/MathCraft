@@ -33,6 +33,7 @@ from app.schemas.api import (
     ChatQuestionRevisionCreateBody, ChatQuestionRevisionSessionResponse,
     ChatQuestionRevisionVersionBody, ChatRequestError, ChatRequestResponse, ChatRetryableRequest,
     ChatSavedQuestion, ChatSessionCreateBody, ChatSessionDetailResponse, ChatSessionListResponse,
+    QuestionPlanAllocationSummary, QuestionPlanSummary,
 )
 from app.schemas.auth import ErrorResponse
 from app.schemas.question import GenerateParams, OptionItem, Question
@@ -69,7 +70,7 @@ _SHORTAGE_CHOICE_TEXT = {
     "fill_with_variants": "同意用变式题补齐缺额",
 }
 _MODE_SUGGESTION = "pending_mode_suggestion"
-WELCOME = "你好，我是出题助手。告诉我知识点范围、题型与数量、题目来源和难度，我来为你出题。"
+WELCOME = "你好，我是出题助手。告诉我出题范围和取材要求，也可指定题型、数量与难度；其余由我结合材料安排。"
 
 
 @dataclass
@@ -677,7 +678,27 @@ def _mode_suggestion(slots: dict) -> _ModeSuggestion | None:
 
 def _public_slots(slots: dict) -> dict:
     return {key: value for key, value in slots.items()
-            if key not in (_MODE_SUGGESTION, "source_conflict_message")}
+            if key not in (
+                _MODE_SUGGESTION, "source_conflict_message", "pending_question_batch",
+                "question_requirements", "question_plan", "question_progress", "_planning_context",
+                "legacy_chapter_plan",
+            )}
+
+
+def _public_question_plan(slots: dict) -> QuestionPlanSummary | None:
+    """Project persisted quotas without exposing material or candidate evidence."""
+    raw = slots.get("question_plan")
+    if not isinstance(raw, dict) or not isinstance(raw.get("allocations"), list):
+        return None
+    try:
+        allocations = [QuestionPlanAllocationSummary.model_validate(item)
+                       for item in raw["allocations"]]
+        return QuestionPlanSummary(
+            total_count=sum(item.count for item in allocations),
+            reason=raw.get("reason", ""), allocations=allocations,
+        )
+    except ValidationError:
+        return None
 
 
 def _current_mode_suggestion(
@@ -762,6 +783,7 @@ def get_session(
     return {
         "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
         "mode": mode,
+        "question_plan": _public_question_plan(slots),
         "original_shortage": shortage if product_mode(mode) == "generate" and isinstance(shortage, dict) else None,
         "pending_original_shortage_message_id": slots.get("original_shortage_message_id")
         if product_mode(mode) == "generate" and shortage else None,
@@ -1322,17 +1344,9 @@ def _run_message(
         )
 
     if product_mode(state.mode) == "generate":
-        legacy = question_turn.legacy_question_turn(
+        state.slots = question_turn.migrate_legacy_question_state(
             state.slots, retry_input.chapter_plan if retry_input else None,
         )
-        if legacy is not None:
-            return _commit_turn(
-                db, session_id, user_id, bank_id, document_id, run_id, body, state,
-                base_result(reply=legacy.reply, slot_state=legacy.slots, done=False,
-                            delivery_status=legacy.delivery_status,
-                            delivery_reason=legacy.delivery_reason),
-                user_message_id=user_message_id,
-            )
 
     last_progress = 0
 
@@ -1377,6 +1391,7 @@ def _run_message(
             reply=prepared.reply, slot_state=prepared.slots, done=prepared.done,
             original_shortage=prepared.shortage, approved_originals=prepared.approved_originals,
             delivery_status=prepared.delivery_status, delivery_reason=prepared.delivery_reason,
+            chapter_delivery=prepared.chapter_delivery,
         )
         params, questions, groups = prepared.params, prepared.questions, prepared.groups
         failure_code = prepared.failure_code
@@ -1499,6 +1514,9 @@ def _commit_turn(
             chapter_delivery=chapter_delivery,
         ).id
         result["questions"] = [question.model_dump() for question in (questions or [])]
+        if params.question_plan is not None:
+            result["slot_state"]["question_plan"] = params.question_plan.model_dump(mode="json")
+            question_turn.record_published_questions(result["slot_state"], questions or [])
     shortage_confirmation = body.original_shortage_confirmation
     failed_shortage = (
         shortage_confirmation is not None and shortage_confirmation.choice == "fill_with_variants"
@@ -1585,6 +1603,7 @@ def _commit_turn(
     suggestion = _current_mode_suggestion(db, s, stored_slots)
     response = ChatMessageResponse.model_validate({
         "reply": result["reply"], "slot_state": _public_slots(stored_slots),
+        "question_plan": _public_question_plan(stored_slots),
         "questions": result["questions"], "done": result["done"] and not failed_shortage,
         "delivery_status": result["delivery_status"], "delivery_reason": result["delivery_reason"],
         "batch_id": batch_id,

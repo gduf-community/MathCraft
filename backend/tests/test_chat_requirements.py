@@ -1,10 +1,13 @@
-"""快速出题需求回归：严格数量、逐轮补齐及参数构造的完整性检查。"""
+"""对话出题需求回归：有限计划、显式约束与安全准备边界。"""
 from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
 
-from app.schemas.question import Difficulty, Question, QuestionRequest, QuestionType, TypeCount
+from app.schemas.question import (
+    Difficulty, Question, QuestionAllocation, QuestionPlan, QuestionRequest,
+    QuestionRequirements, QuestionType, TypeCount,
+)
 from app.services.rag import chat_flow, question_gen, slots
 from app.services.rag.chat_attachment_context import (
     SCOPE_ATTACHMENT_REFERENCES, AttachmentContext, _Read,
@@ -29,12 +32,28 @@ def mocked_services(monkeypatch):
     return extract, generate
 
 
+@pytest.fixture
+def proposed_plan():
+    """提供规划 Agent 的显式输出；每个用例自行确定题量与难度。"""
+    def make(*allocations: tuple[str, int, str]) -> dict:
+        return QuestionPlan(
+            requirements=QuestionRequirements(),
+            allocations=[QuestionAllocation(type=kind, count=count, difficulty=level)
+                         for kind, count, level in allocations],
+            reason="按导数教学目标安排练习，保留用户明确配额。",
+        ).model_dump(mode="json")
+
+    return make
+
+
 def _chat(state):
     return chat_flow.handle_chat("bank-test", "doc-test", "导数教材", "继续", [], state)
 
 
 def _assert_followup(result, generate):
     assert result["done"] is False
+    assert not result.get("generation_ready", False)
+    assert "generation_params" not in result
     assert result["questions"] == []
     assert result["reply"]
     generate.assert_not_called()
@@ -48,7 +67,7 @@ def test_unified_task_preserves_range_and_source_constraints_across_turns():
         "maximum_original_percent": 30, "detailed_analysis": True,
         "constraints": ["原题最多30%，其余改编或新题"],
     })
-    assert slots.missing_keys(state) == ["count"]
+    assert slots.missing_keys(state) == []
     state = slots.merge_slots(state, {"types": [{"type": "proof", "count": 6}]})
     params, scope = slots.build_params(state, "bank", "doc")
     assert scope == "第三章 导数"
@@ -56,7 +75,8 @@ def test_unified_task_preserves_range_and_source_constraints_across_turns():
     assert params.maximum_original_percent == 30
     assert params.detailed_analysis
     assert params.constraints == ["原题最多30%，其余改编或新题"]
-    assert params.types == [TypeCount(type=QuestionType.proof, count=6)]
+    assert params.types == [TypeCount(type=QuestionType.proof, count=6, difficulty=Difficulty.high)]
+    assert state["question_requirements"]["quotas"][0]["count"] == 6
 
 
 @pytest.mark.parametrize("maximum", [0, 2])
@@ -187,13 +207,26 @@ def test_complete_requirements_prepare_task_without_generating(complete_state, m
 
 
 @pytest.mark.parametrize("question_type", list(QuestionType))
-def test_each_type_requires_explicit_count(question_type, complete_state, mocked_services):
+def test_each_type_waits_for_ai_plan_then_uses_its_count(
+    question_type, complete_state, mocked_services, proposed_plan,
+):
     extract, generate = mocked_services
     extract.return_value = {**complete_state,
                             "types": [{"type": question_type.value, "count": None}]}
     result = _chat({})
     _assert_followup(result, generate)
-    assert "count" in slots.missing_keys(result["slot_state"])
+    assert slots.missing_keys(result["slot_state"]) == []
+    assert "question_plan" not in result["slot_state"]
+    extract.return_value = {"question_plan": proposed_plan((question_type.value, 7, "中"))}
+    ready = _chat(result["slot_state"])
+    assert ready["generation_ready"] and not ready["done"]
+    assert ready["generation_params"].types == [
+        TypeCount(type=question_type, count=7, difficulty=Difficulty.mid),
+    ]
+    requirements = ready["slot_state"]["question_requirements"]
+    assert requirements["total_count"] is None
+    assert requirements["quotas"][0]["count"] is None
+    generate.assert_not_called()
 
 
 def test_counts_complete_across_turns_preserving_confirmed_values(complete_state, mocked_services):
@@ -208,8 +241,9 @@ def test_counts_complete_across_turns_preserving_confirmed_values(complete_state
     for _ in range(3):
         result = _chat(state)
         _assert_followup(result, generate)
-        assert "判断" in result["reply"]
-        assert "选择" not in result["reply"]
+        assert slots.missing_keys(result["slot_state"]) == []
+        quotas = result["slot_state"]["question_requirements"]["quotas"]
+        assert {row["type"]: row["count"] for row in quotas} == {"single": 3, "judge": None}
         state = result["slot_state"]
     result = _chat(state)
     assert result["generation_ready"] and not result["done"]
@@ -219,21 +253,105 @@ def test_counts_complete_across_turns_preserving_confirmed_values(complete_state
     }
 
 
+def test_ai_plan_cannot_replace_confirmed_quota_or_difficulty(
+    complete_state, mocked_services, proposed_plan,
+):
+    extract, generate = mocked_services
+    for allocation in [("single", 4, "中"), ("single", 3, "高"), ("judge", 3, "中")]:
+        extract.return_value = {"question_plan": proposed_plan(allocation)}
+        _assert_followup(_chat(complete_state), generate)
+    assert complete_state["types"] == [{"type": "single", "count": 3}]
+    assert complete_state["difficulty"] == "中"
+
+
+def test_partial_type_quota_needs_plan_even_when_another_quota_is_complete(
+    complete_state, mocked_services, proposed_plan,
+):
+    extract, generate = mocked_services
+    extract.return_value = {**complete_state, "types": [
+        {"type": "single", "count": 3}, {"type": "judge", "count": None},
+    ]}
+    first = _chat({})
+    _assert_followup(first, generate)
+    extract.return_value = {"question_plan": proposed_plan(("single", 3, "中"), ("judge", 4, "中"))}
+    result = _chat(first["slot_state"])
+    assert result["generation_ready"]
+    assert [(row.type.value, row.count) for row in result["generation_params"].types] == [
+        ("single", 3), ("judge", 4),
+    ]
+    assert {row["type"]: row["count"]
+            for row in result["slot_state"]["question_requirements"]["quotas"]} == {
+        "single": 3, "judge": None,
+    }
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize("count,level", [(2, "低"), (8, "高")])
+def test_unspecified_type_count_and_difficulty_come_only_from_the_ai_plan(
+    count, level, mocked_services, proposed_plan,
+):
+    extract, generate = mocked_services
+    extract.return_value = {"scope": "导数", "source_mode": "new"}
+    first = _chat({})
+    _assert_followup(first, generate)
+    assert slots.missing_keys(first["slot_state"]) == []
+    plan = proposed_plan(("compute", count, level))
+    extract.return_value = {"question_plan": plan}
+    result = _chat(first["slot_state"])
+    assert result["generation_ready"]
+    assert result["generation_params"].types == [
+        TypeCount(type=QuestionType.compute, count=count, difficulty=Difficulty(level)),
+    ]
+    assert str(count) in result["reply"] and plan["reason"] in result["reply"]
+    requirements = result["slot_state"]["question_requirements"]
+    assert requirements["total_count"] is None
+    assert requirements["allowed_types"] is None
+    assert requirements["difficulties"] is None
+    assert requirements["quotas"] == []
+    generate.assert_not_called()
+
+
+def test_explicit_total_above_one_allocation_limit_uses_multiple_plan_groups(
+    mocked_services, proposed_plan,
+):
+    extract, generate = mocked_services
+    extract.return_value = {
+        "scope": "导数", "source_mode": "new", "count": 101,
+        "question_plan": proposed_plan(("compute", 50, "中"), ("proof", 51, "高")),
+    }
+    result = _chat({})
+    assert result["generation_ready"]
+    assert sum(row.count for row in result["generation_params"].types) == 101
+    assert result["slot_state"]["question_requirements"]["total_count"] == 101
+    generate.assert_not_called()
+
+
 INVALID_COUNTS = [0, -1, True, False, 1.5, float("nan"), float("inf"), -float("inf"), 101]
+INVALID_TOTAL_COUNTS = [*INVALID_COUNTS[:-1], 10001]
 
 
 @pytest.mark.parametrize("count", INVALID_COUNTS)
-def test_invalid_extracted_count_never_generates(count, complete_state, mocked_services):
+@pytest.mark.parametrize("with_plan", [False, True])
+def test_invalid_extracted_count_never_generates(
+    count, with_plan, complete_state, mocked_services, proposed_plan,
+):
     extract, generate = mocked_services
     extract.return_value = {**complete_state, "types": [{"type": "single", "count": count}]}
+    if with_plan:
+        extract.return_value["question_plan"] = proposed_plan(("single", 7, "中"))
     _assert_followup(_chat({}), generate)
 
 
-@pytest.mark.parametrize("count", INVALID_COUNTS)
-def test_invalid_total_count_never_generates(count, complete_state, mocked_services):
+@pytest.mark.parametrize("count", INVALID_TOTAL_COUNTS)
+@pytest.mark.parametrize("with_plan", [False, True])
+def test_invalid_total_count_never_generates(
+    count, with_plan, complete_state, mocked_services, proposed_plan,
+):
     extract, generate = mocked_services
     extract.return_value = {**complete_state, "types": [{"type": "single", "count": None}],
                             "count": count}
+    if with_plan:
+        extract.return_value["question_plan"] = proposed_plan(("single", 7, "中"))
     _assert_followup(_chat({}), generate)
 
 
@@ -272,11 +390,15 @@ def test_valid_boundaries_prepare_task(count, complete_state, mocked_services):
     extract.return_value = {**complete_state, "types": [{"type": "single", "count": count}]}
     result = _chat({})
     assert result["generation_ready"] and not result["done"]
-    assert result["generation_params"].types == [TypeCount(type=QuestionType.single, count=count)]
+    assert result["generation_params"].types == [
+        TypeCount(type=QuestionType.single, count=count, difficulty=Difficulty.mid),
+    ]
     generate.assert_not_called()
 
 
-def test_null_extraction_preserves_count_without_mutating_input(complete_state, mocked_services):
+def test_null_extraction_preserves_count_without_mutating_input(
+    complete_state, mocked_services, proposed_plan,
+):
     extract, generate = mocked_services
     complete_state.pop("difficulty")
     before = deepcopy(complete_state)
@@ -284,21 +406,42 @@ def test_null_extraction_preserves_count_without_mutating_input(complete_state, 
     result = _chat(complete_state)
     _assert_followup(result, generate)
     assert result["slot_state"]["types"][0]["count"] == 3
+    assert result["slot_state"]["question_requirements"]["quotas"][0]["count"] == 3
+    extract.return_value = {"question_plan": proposed_plan(("single", 3, "高"))}
+    ready = _chat(result["slot_state"])
+    assert ready["generation_ready"]
+    assert ready["generation_params"].types == [
+        TypeCount(type=QuestionType.single, count=3, difficulty=Difficulty.high),
+    ]
+    assert ready["slot_state"]["question_requirements"]["difficulties"] is None
     assert complete_state == before
 
 
-def test_total_count_applies_only_to_single_type(complete_state):
+def test_total_count_is_preserved_for_ai_allocation(complete_state, proposed_plan):
     state = slots.merge_slots({}, {"count": 4})
-    assert slots.missing_keys(state) == ["types", "difficulty", "scope"]
+    before = deepcopy(state)
+    assert slots.missing_keys(state) == ["scope"]
     merged = slots.merge_slots(state, {**complete_state,
                                      "types": [{"type": "single", "count": None}]})
-    assert merged["types"][0]["count"] == 4
+    assert merged["question_requirements"]["total_count"] == 4
+    assert merged["question_requirements"]["quotas"][0]["count"] is None
     assert slots.missing_keys(merged) == []
-    assert state == {"total_count": 4}
+    assert state == before
     multiple = slots.merge_slots({}, {**complete_state, "count": 4,
                                       "types": [{"type": "single", "count": None},
                                                 {"type": "judge", "count": None}]})
-    assert slots.missing_keys(multiple) == ["count"]
+    assert slots.missing_keys(multiple) == []
+    assert multiple["question_requirements"]["total_count"] == 4
+    result = chat_flow.handle_chat(
+        "bank", "doc", "教材", "继续", [], multiple,
+        extracted_slots={"question_plan": proposed_plan(("single", 1, "中"), ("judge", 3, "中"))},
+    )
+    assert result["generation_ready"]
+    assert {row.type.value: row.count for row in result["generation_params"].types} == {
+        "single": 1, "judge": 3,
+    }
+    assert all(row["count"] is None
+               for row in result["slot_state"]["question_requirements"]["quotas"])
 
 
 def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_services):
@@ -322,17 +465,25 @@ def test_followup_remains_callable_without_state():
     assert "多少" in slots.build_followup(["count"])
 
 
-def test_multi_level_difficulty_phrase_becomes_mixed_without_followup(complete_state, mocked_services):
+def test_multi_level_difficulty_phrase_uses_explicit_mixed_plan(
+    complete_state, mocked_services, proposed_plan,
+):
     """用户一次给出多个难度档（含同义词）时按混合难度出题，不再追问难度。"""
     extract, generate = mocked_services
     extract.return_value = {**complete_state,
-                            "difficulty": "简单，中等，高难", "mixed_difficulty": True}
+                            "difficulty": "简单，中等，高难", "mixed_difficulty": True,
+                            "question_plan": proposed_plan(
+                                ("single", 1, "低"), ("single", 1, "中"), ("single", 1, "高"),
+                            )}
     result = _chat({})
     assert result["generation_ready"] and not result["done"]
     generate.assert_not_called()
     assert result["slot_state"]["difficulty_note"] == "简单，中等，高难"
     assert result["slot_state"]["difficulty"] == "中"
     assert result["slot_state"]["mixed_difficulty"] is True
+    assert [(row.difficulty, row.count) for row in result["generation_params"].types] == [
+        (Difficulty.low, 1), (Difficulty.mid, 1), (Difficulty.high, 1),
+    ]
 
 
 @pytest.mark.parametrize("phrase,expected", [
@@ -343,14 +494,20 @@ def test_single_difficulty_synonyms_normalize(phrase, expected):
     assert slots._norm_difficulty(phrase) == expected
 
 
-def test_mixed_phrase_falls_back_to_first_level_without_mid(complete_state, mocked_services):
+def test_mixed_phrase_plan_preserves_allowed_levels_without_adding_mid(
+    complete_state, mocked_services, proposed_plan,
+):
     extract, generate = mocked_services
     extract.return_value = {**complete_state,
-                            "difficulty": "简单和高难", "mixed_difficulty": True}
+                            "difficulty": "简单和高难", "mixed_difficulty": True,
+                            "question_plan": proposed_plan(("single", 1, "低"), ("single", 2, "高"))}
     result = _chat({})
     assert result["generation_ready"] and not result["done"]
     assert result["slot_state"]["difficulty_note"] == "简单和高难"
     assert result["slot_state"]["mixed_difficulty"]
+    assert [(row.difficulty, row.count) for row in result["generation_params"].types] == [
+        (Difficulty.low, 1), (Difficulty.high, 2),
+    ]
     generate.assert_not_called()
 
 
@@ -382,12 +539,16 @@ def test_build_params_carries_per_type_difficulty(complete_state):
     assert params.difficulty == Difficulty.low
 
 
-def test_build_params_global_difficulty_overrides_missing_type_level(complete_state):
-    """整体难度存在、题型未单独说明时，题型难度留空由整体档兜底。"""
+def test_preparation_materializes_global_difficulty_for_each_type(complete_state):
+    """执行参数各配额携带明确难度，保留用户全局难度约束。"""
     complete_state["types"] = [{"type": "single", "count": 3, "difficulty": None}]
-    params, _ = slots.build_params(complete_state, "bank-test", "doc-test")
+    result = chat_flow.handle_chat(
+        "bank-test", "doc-test", "教材", "继续", [], complete_state, extracted_slots={},
+    )
+    params = result["generation_params"]
     assert params.difficulty == Difficulty.mid
-    assert params.types[0].difficulty is None
+    assert params.types[0].difficulty == Difficulty.mid
+    assert result["slot_state"]["question_requirements"]["difficulties"] == ["中"]
 
 
 def test_merge_slots_updates_type_difficulty_across_turns():
@@ -506,3 +667,32 @@ def test_knowledge_only_consent_replaces_original_source_constraint(mode):
     effective = result["generation_params"]
     assert effective.source_mode == "new" and effective.allow_knowledge_only
     assert effective.allowed_sources == ["new"]
+
+
+@pytest.mark.parametrize("handler", [chat_flow.handle_chat, chat_flow.handle_creative])
+@pytest.mark.parametrize("with_plan", [False, True])
+def test_cancellation_prevents_preparing_or_generating_a_planned_task(
+    handler, with_plan, complete_state, mocked_services, proposed_plan,
+):
+    _, generate = mocked_services
+    original = deepcopy(complete_state)
+    on_generate = Mock()
+    extracted = {"question_plan": proposed_plan(("single", 3, "中"))} if with_plan else {}
+    with pytest.raises(chat_flow.ChatCanceled):
+        handler(
+            "bank", "doc", "教材", "继续", [], complete_state, extracted_slots=extracted,
+            cancel_check=lambda: True, on_generate=on_generate,
+        )
+    assert complete_state == original
+    on_generate.assert_not_called()
+    generate.assert_not_called()
+
+
+def test_cancellation_propagates_while_scope_is_still_missing(mocked_services):
+    _, generate = mocked_services
+    with pytest.raises(chat_flow.ChatCanceled):
+        chat_flow.handle_chat(
+            "bank", "doc", "教材", "出题", [], {}, extracted_slots={"source_mode": "new"},
+            cancel_check=lambda: True,
+        )
+    generate.assert_not_called()

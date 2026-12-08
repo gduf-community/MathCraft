@@ -9,6 +9,7 @@ import type {
   ChatReply,
   OriginalShortageChoice,
   Question,
+  QuestionPlan,
 } from '../types'
 import type { ApiQuestion } from './backend'
 import { ApiError, assertCurrentSession, getSessionGeneration, request, sessionFetch } from './session'
@@ -54,6 +55,7 @@ export interface BackendChatDetail {
   document_id?: string
   mode: ChatMode
   messages: ApiChatMessage[]
+  question_plan?: QuestionPlan | null
   pending_original_shortage_message_id?: string | null
   pending_confirmation?: ChatConfirm | null
   pending_mode_switch?: ChatMode | null

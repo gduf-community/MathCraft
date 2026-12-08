@@ -9,6 +9,20 @@ export type Difficulty = '低' | '中' | '高'
 export type QuestionClassification = 'original' | 'variant' | 'innovative'
 export type OriginalShortageChoice = 'original_only' | 'fill_with_variants'
 
+export interface QuestionPlanAllocation {
+  target_chapter: TargetChapter | null
+  type: QuestionType
+  difficulty: Difficulty
+  count: number
+}
+
+/** 服务端校验后的只读方案；取材证据和候选池不对外返回。 */
+export interface QuestionPlan {
+  total_count: number
+  reason: string
+  allocations: QuestionPlanAllocation[]
+}
+
 export interface QuestionProvenance {
   source_role: 'original' | 'simplified'
   document_id: string
@@ -24,6 +38,7 @@ export interface OriginalShortage {
   scope: string
   choices: OriginalShortageChoice[]
   groups: {
+    target_chapter?: TargetChapter | null
     type: QuestionType
     difficulty: Difficulty
     requested: number
@@ -313,6 +328,7 @@ export interface ChatReply {
   done: boolean
   batch_id: string | null
   slot_state: Record<string, unknown>
+  question_plan?: QuestionPlan | null
   original_shortage?: OriginalShortage | null
   chapter_delivery?: ChapterDelivery | null
   kind: 'reply' | 'mode_mismatch' | 'mode_confirm'

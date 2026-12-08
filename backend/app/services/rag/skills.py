@@ -172,6 +172,15 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
         return execute(replace(ctx, extracted_slots={}))
     if declines_all_attachments(ctx.message):
         ctx = replace(ctx, attachment_context=AttachmentContext())
+    from app.services.question_planning import prepare_planning_state, requirements_from_state
+
+    planning_state = prepare_planning_state(ctx.slot_state)
+    if mode == "creative":
+        requirements = requirements_from_state(planning_state)
+        if requirements.allowed_sources is None and not requirements.chapter_sources:
+            requirements = requirements.model_copy(update={"allowed_sources": ["new"]})
+            planning_state["question_requirements"] = requirements.model_dump(mode="json")
+    ctx = replace(ctx, slot_state=planning_state)
     plan = plan_turn(ctx, mode)
     execute = run_creative if mode == "creative" else run_generate
     return execute(replace(ctx, extracted_slots=plan))

@@ -1,29 +1,109 @@
 """Review and refill candidate questions for a single conversation turn."""
 
 import json
+from collections import Counter
+from copy import deepcopy
 from hashlib import sha256
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from agents import function_tool
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from app.models.ops_run import RunErrorCode
-from app.schemas.api import DeliveryStatus, GenerationReviewGroup
-from app.schemas.question import GenerateParams, OriginalShortage, Question
-from app.services import generation, question_review
+from app.models.question import GenerationBatch, Question as SavedQuestion
+from app.schemas.api import (
+    ChapterDelivery, ChapterDeliveryItem, DeliveryStatus, GenerationReviewGroup,
+)
+from app.schemas.question import (
+    ChapterReference, ChapterSourceRequirement, GenerateParams, OriginalShortage, Question,
+    QuestionRequirements,
+)
+from app.services import generation, question_planning, question_review
 from app.services.generation import GenerationEvents
 from app.services.generation_lifecycle import error_code
 from app.services.question_dedup import QuestionDeduper
 from app.services.question_delivery import Progress, matches_reviewed_original, review_with_refill
-from app.services.rag import chat_flow, material_retrieval, question_gen, retrieval, sdk_tools
+from app.services.rag import (
+    chapter_material, chat_flow, material_retrieval, question_gen, retrieval, sdk_tools,
+)
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import LLMError, friendly_error
-from app.services.rag.original_source import SourceExercise
+from app.services.rag.original_source import SourceExercise, original_candidate_id
 from app.services.rag.question_gen import TYPE_LABELS, FailureCB, QuestionWithParent
 from app.services.rag.skills import ChatContext
 from app.services.rag.slots import PENDING_QUESTION_BATCH
+
+QUESTION_PROGRESS = "question_progress"
+
+
+@dataclass(frozen=True)
+class _ChapterEvidence:
+    """One pinned, cropped chapter snapshot shared by restoration, generation and review."""
+
+    materials: dict[str, chapter_material.ChapterMaterial]
+
+    @classmethod
+    def load(cls, params: GenerateParams, check: Callable[[], None]) -> "_ChapterEvidence":
+        plan = params.question_plan
+        chapters = ([item.target_chapter for item in plan.allocations] if plan else [])
+        if params.target_chapter is not None:
+            chapters.append(params.target_chapter)
+        if not any(chapters):
+            return cls({})
+        if plan is not None and (
+            plan.original_version != params.original_version
+            or plan.simplified_version != params.simplified_version
+        ):
+            raise ValueError("章节计划与执行材料版本不一致")
+        pinned = material_retrieval.MaterialScope(
+            params.kb_id, params.doc_id, params.original_version, params.simplified_version,
+        )
+        catalog, materials = chapter_material.load_snapshot(pinned, check)
+        if plan is not None and plan.requirements.all_chapters and not catalog.whole_book_supported:
+            raise ValueError(catalog.reason or "无法核验整书章节范围")
+        evidence = cls(materials)
+        for chapter in chapters:
+            if chapter is not None:
+                evidence.for_params(params.model_copy(update={"target_chapter": chapter}))
+        return evidence
+
+    def for_params(self, params: GenerateParams) -> chapter_material.ChapterMaterial:
+        chapter = params.target_chapter
+        material = self.materials.get(chapter.id) if chapter is not None else None
+        if (material is None or chapter is None or material.chapter.title != chapter.title
+                or material.document_id != params.doc_id
+                or material.original_version != params.original_version
+                or material.simplified_version != params.simplified_version
+                or not material.original_blocks):
+            raise ValueError("目标章节未知、材料为空或版本不匹配")
+        return material
+
+    def originals(self, params: GenerateParams) -> tuple[list[dict], bool]:
+        return list(self.for_params(params).original_blocks), False
+
+    def retrieve(
+        self, params: GenerateParams, query: str, check: Callable[[], None],
+        selected_ids: set[str],
+    ) -> list[dict]:
+        material = self.for_params(params)
+        source = "simplified" if material.simplified_blocks and not selected_ids else "original"
+        blocks = material.simplified_blocks if source == "simplified" else material.original_blocks
+        if selected_ids:
+            blocks = [block for block in blocks if block["chunk_id"] in selected_ids]
+        kwargs = material.retrieval_kwargs(source)
+        allowed = {block["chunk_id"] for block in blocks if block["chapter_indexable"]}
+        kwargs["chunk_ids"] = tuple(key for key in kwargs["chunk_ids"] if key in allowed)
+        check()
+        ranked = retrieval.hybrid_retrieve(
+            params.kb_id, query, **kwargs, cancel_check=check,
+        )["reranked"] if kwargs["chunk_ids"] else []
+        by_id = {block["chunk_id"]: block for block in blocks if block["chapter_indexable"]}
+        hits = [by_id[hit["chunk_id"]] for hit in ranked if hit.get("chunk_id") in by_id]
+        cropped = [block for block in blocks if not block["chapter_indexable"]]
+        check()
+        return (cropped + hits + [block for block in blocks if block not in hits + cropped])[:8]
 
 
 class PendingCandidate(BaseModel):
@@ -31,8 +111,12 @@ class PendingCandidate(BaseModel):
 
     question: Question
     parent: SourceExercise | None = None
+    reviewed_original_id: str | None = None
 
-    def restore(self, params: GenerateParams, *, same_attachment_material: bool) -> Question | None:
+    def restore(
+        self, params: GenerateParams, *, same_attachment_material: bool,
+        chapter_original_blocks_fn: question_gen.ChapterOriginalBlocksFn | None = None,
+    ) -> Question | None:
         """Restore a candidate only when its recorded source can still be verified."""
         question = self.question
         if question.source_mode is None:
@@ -51,6 +135,10 @@ class PendingCandidate(BaseModel):
             return None
         if question.classification == "original" and not matches_reviewed_original(question, params):
             return None
+        if not question_gen.chapter_evidence_matches(
+            question, params, chapter_original_blocks_fn, parent=self.parent,
+        ):
+            return None
         return QuestionWithParent.from_parent(question, self.parent) if self.parent else question
 
 
@@ -58,8 +146,114 @@ class PendingQuestionBatch(BaseModel):
     """Session-owned approvals bound to the exact reviewed task conditions."""
 
     signature: str
+    content_signature: str | None = None
     attachment_fingerprint: str | None = None
     candidates: list[PendingCandidate]
+
+
+class QuestionProgress(BaseModel):
+    """Server execution checkpoints, never part of the user requirement plan."""
+
+    task_signature: str = ""
+    content_signature: str = ""
+    attachment_fingerprint: str | None = None
+    active: bool = True
+    bank_id: str = ""
+    published_question_ids: list[str] = Field(default_factory=list)
+    published_questions: list[PendingCandidate] = Field(default_factory=list)
+
+
+def record_published_questions(slots: dict, questions: list[Question]) -> None:
+    """Add publication references to the same transaction that persists the delivered batch."""
+    progress = QuestionProgress.model_validate(slots.get(QUESTION_PROGRESS) or {})
+    known = set(progress.published_question_ids)
+    for question in questions:
+        if question.id in known:
+            continue
+        known.add(question.id)
+        progress.published_question_ids.append(question.id)
+        progress.published_questions.append(PendingCandidate(
+            question=question,
+            parent=question.parent if isinstance(question, QuestionWithParent) else None,
+            reviewed_original_id=(original_candidate_id(
+                progress.bank_id, question.knowledgePoint, question.type,
+                question.stem, question.options, question.provenance,
+            ) if question.classification == "original" and question.provenance else None),
+        ))
+    slots[QUESTION_PROGRESS] = progress.model_dump(mode="json")
+
+
+def load_published_questions(
+    db: Session, user_id: str, params: GenerateParams, progress: QuestionProgress, *,
+    same_attachment_material: bool,
+    chapter_original_blocks_fn: question_gen.ChapterOriginalBlocksFn | None = None,
+) -> list[Question]:
+    """Count only existing, owned publications whose reviewed content is still unchanged."""
+    published = []
+    known = set(progress.published_question_ids)
+    for reference in progress.published_questions:
+        if reference.question.id not in known:
+            continue
+        row = db.get(SavedQuestion, reference.question.id, populate_existing=True)
+        if (row is None or row.created_by != user_id or row.bank_id != params.kb_id
+                or row.document_id != params.doc_id):
+            continue
+        batch = db.get(GenerationBatch, row.batch_id, populate_existing=True)
+        if (batch is None or batch.user_id != user_id or batch.bank_id != params.kb_id
+                or batch.document_id != params.doc_id):
+            continue
+        try:
+            actual_data = {**reference.question.model_dump(), **{
+                "type": row.type, "score": row.score, "difficulty": row.difficulty,
+                "stem": row.stem, "options": json.loads(row.options_json or "[]"),
+                "answer": row.answer, "analysis": row.analysis,
+                "knowledgePoint": row.knowledge_point or "", "source_mode": row.source_mode,
+                "classification": row.classification,
+                "provenance": json.loads(row.provenance_json) if row.provenance_json else None,
+                "target_chapter": (json.loads(row.target_chapter_json)
+                                   if row.target_chapter_json else None),
+            }}
+            actual = Question.model_validate(actual_data)
+        except (ValueError, TypeError):
+            continue
+        if actual != reference.question:
+            continue
+        candidate_params = _candidate_params(actual, params)
+        if candidate_params is None:
+            continue
+        published_id = actual.id
+        if actual.classification == "original" and actual.provenance:
+            source_id = original_candidate_id(
+                params.kb_id, actual.knowledgePoint, actual.type,
+                actual.stem, actual.options, actual.provenance,
+            )
+            if reference.reviewed_original_id not in (None, source_id):
+                continue
+            actual = actual.model_copy(update={"id": source_id})
+        restored = reference.model_copy(update={"question": actual}).restore(
+            candidate_params, same_attachment_material=same_attachment_material,
+            chapter_original_blocks_fn=chapter_original_blocks_fn,
+        )
+        if restored is not None:
+            restored.id = published_id
+            published.append(restored)
+            known.remove(published_id)
+    return published
+
+
+def _attachment_identity(ctx: ChatContext, slots: dict, material: str) -> list[dict]:
+    if not material:
+        return []
+    reads = []
+    if isinstance(ctx.attachment_context, AttachmentContext):
+        reads.extend(read.model_dump(exclude={"preview"}) for read in (
+            *ctx.attachment_context.fresh_reads, *ctx.attachment_context.carried_reads,
+        ))
+    saved = slots.get(SCOPE_ATTACHMENT_REFERENCES)
+    if not reads and isinstance(saved, list):
+        reads.extend(item for item in saved if isinstance(item, dict))
+    unique = {json.dumps(read, sort_keys=True, ensure_ascii=False): read for read in reads}
+    return [unique[key] for key in sorted(unique)]
 
 
 def _task_signature(
@@ -72,8 +266,62 @@ def _task_signature(
         "difficulty_note": slots.get("difficulty_note"),
         "mixed_difficulty": slots.get("mixed_difficulty"), "directive": directive,
         "material": material,
+        "attachment_reads": _attachment_identity(ctx, slots, material),
     }
     return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _content_signature(
+    ctx: ChatContext, params: GenerateParams, slots: dict, directive: str, material: str,
+) -> str:
+    """Ignore quota allocation changes while retaining every content and evidence requirement."""
+    task = params.model_dump(mode="json", exclude={
+        "types", "existing_stems", "existing_questions", "question_plan",
+        "original_shortage_choice",
+    })
+    if params.question_plan is not None:
+        for key in ("difficulty", "source_mode", "allowed_sources"):
+            task.pop(key, None)
+        # Canonical requirements carry directives; the default source is only an allocation detail.
+        directive = ""
+        task["image_note"] = slots.get("image_note")
+        requirements = params.question_plan.requirements.model_dump(mode="json")
+        for key in ("total_count", "minimum_per_chapter"):
+            requirements.pop(key, None)
+        for quota in requirements.get("quotas", []):
+            quota.pop("count", None)
+            quota.pop("minimum", None)
+        task["requirements"] = requirements
+        task["plan_versions"] = [
+            params.question_plan.original_version, params.question_plan.simplified_version,
+        ]
+    else:
+        task["type_difficulties"] = sorted({
+            (item.type.value, (item.difficulty or params.difficulty).value) for item in params.types
+        })
+    payload = {
+        "user": ctx.user.id, "session": ctx.session.id, "task": task,
+        "directive": directive, "difficulty_note": slots.get("difficulty_note"),
+        "mixed_difficulty": slots.get("mixed_difficulty"), "material": material,
+        "attachment_reads": _attachment_identity(ctx, slots, material),
+    }
+    return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _candidate_params(question: Question, params: GenerateParams) -> GenerateParams | None:
+    plan = params.question_plan
+    if plan is None:
+        return params if question.target_chapter == params.target_chapter else None
+    allocation = next((item for item in plan.allocations if (
+        item.target_chapter == question.target_chapter and item.type == question.type
+        and item.difficulty == question.difficulty
+    )), None)
+    if allocation is None:
+        return None
+    return params.model_copy(update={
+        "target_chapter": allocation.target_chapter,
+        "scope": allocation.target_chapter.title if allocation.target_chapter else params.scope,
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +341,8 @@ def approve_candidates(
     cancel_check: Callable[[], None], progress: Progress, review_progress: Progress,
     initial_events: GenerationEvents, preapproved_originals: list[Question] | None = None,
     preapproved_questions: list[Question] | None = None,
+    published_questions: list[Question] | None = None,
+    chapter_evidence: _ChapterEvidence | None = None,
     ctx: ChatContext,
 ) -> QuestionTurnResult:
     """Apply review and refill using the same frozen requirements and duplicate corpus."""
@@ -105,6 +355,16 @@ def approve_candidates(
     pinned = material_retrieval.MaterialScope(
         params.kb_id, params.doc_id, params.original_version, params.simplified_version,
     )
+    evidence = chapter_evidence or _ChapterEvidence.load(params, cancel_check)
+
+    def chapter_originals(round_params: GenerateParams) -> tuple[list[dict], bool]:
+        cancel_check()
+        return evidence.originals(round_params)
+
+    def chapter_retrieve(round_params: GenerateParams, query: str) -> list[dict]:
+        return evidence.retrieve(
+            round_params, query, cancel_check, {block["chunk_id"] for block in selected},
+        )
 
     def remember(hit: dict, _text: str) -> None:
         identifier = hit.get("chunk_id")
@@ -129,14 +389,65 @@ def approve_candidates(
     material_ctx = replace(ctx, attachment_context=attachment_context)
     tools = [*sdk_tools.material_tools(material_ctx, remember, pinned, include_chunk_ids=True),
              select_generation_material]
+    if evidence.materials:
+        def check_material_access() -> None:
+            cancel_check()
+            if ctx.check_access is not None:
+                ctx.check_access()
+
+        @function_tool(failure_error_function=None)
+        def document_sources() -> dict:
+            """读取计划冻结的章节及材料版本。"""
+            check_material_access()
+            return {"original_version": params.original_version,
+                    "simplified_version": params.simplified_version,
+                    "chapters": [item.chapter.id for item in evidence.materials.values()]}
+
+        @function_tool(failure_error_function=None)
+        def search_material(query: str, chapter_id: str) -> list[dict]:
+            """在计划章节的裁剪材料内检索，chapter_id 必须属于当前计划。"""
+            check_material_access()
+            allowed_chapters = ([item.target_chapter for item in params.question_plan.allocations]
+                                if params.question_plan else [params.target_chapter])
+            chapter = next((item for item in allowed_chapters
+                            if item is not None and item.id == chapter_id), None)
+            if chapter is None:
+                raise ValueError("只能检索计划中的目标章节")
+            scoped = params.model_copy(update={"target_chapter": chapter, "scope": chapter.title})
+            blocks = evidence.retrieve(scoped, query, cancel_check, set())
+            for block in blocks:
+                remember(block, block["text"])
+            return blocks
+
+        @function_tool(failure_error_function=None)
+        def read_chat_attachment(chapter_id: str) -> str:
+            """读取经目标章节原文逐题核对后的附件材料，未映射材料不会暴露。"""
+            check_material_access()
+            allowed_chapters = ([item.target_chapter for item in params.question_plan.allocations]
+                                if params.question_plan else [params.target_chapter])
+            chapter = next((item for item in allowed_chapters
+                            if item is not None and item.id == chapter_id), None)
+            if chapter is None:
+                raise ValueError("只能读取计划中的目标章节附件材料")
+            scoped = params.model_copy(update={"target_chapter": chapter, "scope": chapter.title})
+            return question_gen.verified_chapter_attachment(
+                scoped, attachment_context, chapter_originals, cancel_check,
+            )
+
+        tools = [
+            document_sources, search_material, read_chat_attachment, select_generation_material,
+        ]
 
     def review(
         pool: list[Question], review_params: GenerateParams, _stems: list[str],
     ) -> tuple[list[Question], question_review.ReviewStats]:
         cancel_check()
+        if review_params.target_chapter is not None:
+            evidence.for_params(review_params)
         return question_review.review_questions(
             db, user_id, pool, review_params, doc_name, api_key, None,
             progress=review_progress, cancel_check=cancel_check, deduplicate=False,
+            chapter_original_blocks_fn=chapter_originals,
         )
 
     def refill(
@@ -146,6 +457,9 @@ def approve_candidates(
             cancel_check()
             return list(selected)
 
+        if refill_params.target_chapter is not None:
+            evidence.for_params(refill_params)
+
         return question_gen.generate_questions(
             refill_params, doc_name, scope=refill_params.scope, mixed_difficulty=mixed_difficulty,
             difficulty_note=difficulty_note, existing_stems=stems, api_key=api_key,
@@ -153,17 +467,24 @@ def approve_candidates(
             allow_partial=True, on_failure=on_failure,
             retrieve_fn=selected_blocks if selected else None,
             attachment_context=attachment_context,
+            chapter_retrieve_fn=chapter_retrieve,
+            chapter_original_blocks_fn=chapter_originals,
         )
 
-    requested = sum(item.count for item in params.types)
+    requested = (params.question_plan.total_count if params.question_plan is not None
+                 else sum(item.count for item in params.types))
     questions, stats, groups = review_with_refill(
         candidates, params, requested, existing_stems, review, refill,
         progress_cb=progress, cancel_check=cancel_check, initial_events=initial_events,
         deduper=deduper, preapproved_originals=preapproved_originals,
         preapproved_questions=preapproved_questions,
         api_key=api_key, material_tools=tools,
+        published_questions=published_questions,
     )
-    return QuestionTurnResult(questions, stats, groups, requested)
+    return QuestionTurnResult(
+        questions, stats, groups,
+        params.question_plan.total_count if params.question_plan else requested,
+    )
 
 
 @dataclass(slots=True)
@@ -181,27 +502,110 @@ class PreparedQuestionTurn:
     approved_originals: list[Question] = field(default_factory=list)
     delivery_status: DeliveryStatus = "waiting_input"
     delivery_reason: str | None = "requirements_incomplete"
+    chapter_delivery: ChapterDelivery | None = None
 
 
-def legacy_question_turn(
-    slots: dict, frozen_plan: dict[str, object] | None = None,
-) -> PreparedQuestionTurn | None:
-    """Retire pending chapter execution while preserving the user's old requirements."""
-    requirements = slots.get("chapter_requirements")
-    if requirements is None and frozen_plan is None:
+def _chapter_delivery(
+    params: GenerateParams, questions: list[Question], groups: list[GenerationReviewGroup],
+) -> ChapterDelivery | None:
+    plan = params.question_plan
+    if plan is None:
         return None
-    prior = {"requirements": requirements, "difficulty": slots.get("chapter_difficulty")}
+    chapters = {row.target_chapter.id: row.target_chapter for row in plan.allocations
+                if row.target_chapter is not None}
+    if not chapters:
+        return None
+    actual = list({question.id: question for question in questions}.values())
+    items = []
+    order = {chapter.id: index for index, chapter in enumerate(plan.catalog)}
+    for chapter in sorted(chapters.values(), key=lambda chapter: order.get(chapter.id, len(order))):
+        allocations = [row for row in plan.allocations if row.target_chapter == chapter]
+        subset = [question for question in actual if question.target_chapter == chapter]
+        expected = Counter()
+        for row in allocations:
+            expected[row.type, row.difficulty] += row.count
+        counts = Counter((question.type, question.difficulty) for question in subset)
+        missing = list(dict.fromkeys(kind for (kind, tier), count in expected.items()
+                                     if counts[kind, tier] < count))
+        reasons = []
+        if counts != expected:
+            reasons.append("实际章节、题型、难度或数量未达到计划")
+        for group in groups:
+            if group.target_chapter == chapter and group.missing:
+                reasons.extend(group.rejections)
+                reasons.extend(group.generation_events)
+        original = sum(question.classification == "original" for question in subset)
+        source_rules: list[QuestionRequirements | ChapterSourceRequirement] = [plan.requirements, *(
+            rule for rule in plan.requirements.chapter_sources if rule.target_chapter == chapter
+        )]
+        for rule in source_rules:
+            if rule.allowed_sources and any(
+                q.source_mode not in rule.allowed_sources for q in subset
+            ):
+                reasons.append("实际取材不符合章节来源授权")
+            # Global original limits apply across the entire task, not independently per chapter.
+            relevant = actual if rule is plan.requirements else subset
+            originals = sum(q.classification == "original" for q in relevant)
+            if (rule.maximum_original_count is not None
+                    and originals > rule.maximum_original_count):
+                reasons.append("实际原题数量超过上限")
+            if (rule.maximum_original_percent is not None
+                    and originals * 100 > len(relevant) * rule.maximum_original_percent):
+                reasons.append("实际原题占比超过上限")
+        items.append(ChapterDeliveryItem(
+            chapter=chapter, requested=sum(expected.values()), delivered=len(subset),
+            original=original, missing_types=missing, reasons=list(dict.fromkeys(reasons)),
+            complete=not reasons,
+        ))
+    return ChapterDelivery(chapters=items)
+
+
+def _publication_errors(params: GenerateParams, questions: list[Question]) -> list[str]:
+    """Check non-negotiable evidence/source limits even for an authorized partial batch."""
+    plan = params.question_plan
+    if plan is None:
+        return []
+    errors = []
+    source_classes = {"original": "original", "variant_data": "variant",
+                      "variant_context": "variant", "new": "innovative"}
+    for question in questions:
+        if _candidate_params(question, params) is None:
+            errors.append("实际题目不属于计划的章节、题型或难度")
+        if source_classes.get(question.source_mode or "") != question.classification:
+            errors.append("实际题目的来源与分类不一致")
+    scopes: list[
+        tuple[ChapterReference | None, QuestionRequirements | ChapterSourceRequirement]
+    ] = [(None, plan.requirements)]
+    scopes.extend((rule.target_chapter, rule) for rule in plan.requirements.chapter_sources)
+    for chapter, rule in scopes:
+        subset = [q for q in questions if chapter is None or q.target_chapter == chapter]
+        original = sum(q.classification == "original" for q in subset)
+        if rule.allowed_sources and any(q.source_mode not in rule.allowed_sources for q in subset):
+            errors.append("实际题目超出来源授权")
+        if rule.maximum_original_count is not None and original > rule.maximum_original_count:
+            errors.append("实际原题数量超过上限")
+        if (rule.maximum_original_percent is not None
+                and original * 100 > len(subset) * rule.maximum_original_percent):
+            errors.append("实际原题占比超过上限")
+    return list(dict.fromkeys(errors))
+
+
+def migrate_legacy_question_state(
+    slots: dict, frozen_plan: dict[str, object] | None = None,
+) -> dict:
+    """Keep explicit legacy requirements for catalog-backed canonical planning."""
+    state = deepcopy(slots)
     if frozen_plan is not None:
-        prior["frozen_plan"] = frozen_plan
-    return PreparedQuestionTurn(
-        "旧按章任务已停止续跑，历史消息、题目和报告仍可查看。"
-        "请重新发送原出题要求，确认总题量、题型、范围和来源约束；不会自动改写每章配额。"
-        "\n旧要求供核对：" + json.dumps(prior, ensure_ascii=False),
-        {}, False, delivery_reason="legacy_request_resubmission",
-    )
+        state["legacy_chapter_plan"] = deepcopy(frozen_plan)
+        requirements = frozen_plan.get("requirements")
+        if state.get("chapter_requirements") is None and isinstance(requirements, dict):
+            state["chapter_requirements"] = deepcopy(requirements)
+    if state.get("chapter_requirements") is not None and not state.get("question_plan"):
+        state.pop(PENDING_QUESTION_BATCH, None)
+    return state
 
 
-def prepare_question_turn(
+def _prepare_question_turn(
     ctx: ChatContext, mode: str, *, execute: Callable[[ChatContext], dict],
     cancel_check: Callable[[], None], review_progress: Progress,
     keep_slots_on_failure: bool, prior_shortage: dict | None,
@@ -209,9 +613,7 @@ def prepare_question_turn(
     """Resolve the generation, clarification, shortage or failure before committing a turn."""
     generation_params: GenerateParams | None = None
     initial_events = GenerationEvents()
-    legacy = legacy_question_turn(ctx.slot_state)
-    if legacy is not None:
-        return legacy
+    ctx = replace(ctx, slot_state=migrate_legacy_question_state(ctx.slot_state))
 
     def begin(params: GenerateParams) -> None:
         nonlocal generation_params
@@ -239,6 +641,13 @@ def prepare_question_turn(
         generation_params, failure_code=failure_code, shortage=result.get("original_shortage"),
         approved_originals=result.get("approved_originals", []),
     )
+    if (result.get("question_task_action") or result.get("task_action")) == "new":
+        slots = dict(ctx.slot_state)
+        slots.pop(QUESTION_PROGRESS, None)
+        slots.pop(PENDING_QUESTION_BATCH, None)
+        ctx = replace(ctx, slot_state=slots)
+        prepared.slots.pop(QUESTION_PROGRESS, None)
+        prepared.slots.pop(PENDING_QUESTION_BATCH, None)
     if failure_code is not None:
         prepared.delivery_status = (
             "waiting_input" if failure_code == RunErrorCode.NEED_CONFIRM else "failed"
@@ -247,7 +656,8 @@ def prepare_question_turn(
     if not result.get("questions") and (generation_params is None or failure_code is not None):
         return prepared
 
-    candidates = [Question.model_validate(item) for item in result["questions"]]
+    candidates = [item if isinstance(item, Question) else Question.model_validate(item)
+                  for item in result.get("questions", [])]
     params = generation_params or generation.build_params_from_slots(
         prepared.slots, ctx.session.bank_id, ctx.session.document_id,
     ).model_copy(update={"existing_questions": ctx.existing_questions})
@@ -261,10 +671,74 @@ def prepare_question_turn(
     )
     generation_material = result.get("generation_attachment_context", attachment_text)
     signature = _task_signature(ctx, params, prepared.slots, directive, generation_material)
+    content_signature = _content_signature(
+        ctx, params, prepared.slots, directive, generation_material,
+    )
     attachment_fingerprint = None
     if generation_material:
-        material = json.dumps([params.scope, generation_material], ensure_ascii=False)
+        material = json.dumps([
+            params.scope, generation_material,
+            _attachment_identity(ctx, prepared.slots, generation_material),
+        ], ensure_ascii=False, sort_keys=True)
         attachment_fingerprint = sha256(material.encode()).hexdigest()
+    try:
+        evidence = _ChapterEvidence.load(params, cancel_check)
+    except ValueError as exc:
+        prepared.reply = str(exc)
+        prepared.done = False
+        prepared.failure_code = RunErrorCode.GENERATION_ERROR
+        prepared.delivery_status = "waiting_input"
+        prepared.delivery_reason = "chapter_material_unavailable"
+        return prepared
+    try:
+        progress_state = QuestionProgress.model_validate(
+            ctx.slot_state.get(QUESTION_PROGRESS) or {},
+        )
+    except ValidationError:
+        progress_state = QuestionProgress()
+    published_ids = set(progress_state.published_question_ids)
+    candidates = [question for question in candidates if question.id not in published_ids]
+
+    def restored(candidate: PendingCandidate, same_material: bool) -> Question | None:
+        candidate_params = _candidate_params(candidate.question, params)
+        if candidate_params is None:
+            return None
+        return candidate.restore(
+            candidate_params, same_attachment_material=same_material,
+            chapter_original_blocks_fn=evidence.originals,
+        )
+
+    published: list[Question] = []
+    if progress_state.content_signature == content_signature:
+        with Session(ctx.db.get_bind()) as reader:
+            published = load_published_questions(
+                reader, ctx.user.id, params, progress_state,
+                same_attachment_material=(
+                    attachment_fingerprint is not None
+                    and progress_state.attachment_fingerprint == attachment_fingerprint
+                ), chapter_original_blocks_fn=evidence.originals,
+            )
+    else:
+        progress_state.published_questions = []
+
+    def save_checkpoint(questions: list[Question]) -> None:
+        checkpoint = {question.id: question for question in questions
+                      if question.id not in published_ids}
+        prepared.slots[PENDING_QUESTION_BATCH] = PendingQuestionBatch(
+            signature=_task_signature(ctx, params, prepared.slots, directive, generation_material),
+            content_signature=content_signature, attachment_fingerprint=attachment_fingerprint,
+            candidates=[PendingCandidate(
+                question=question,
+                parent=question.parent if isinstance(question, QuestionWithParent) else None,
+            ) for question in checkpoint.values()],
+        ).model_dump(mode="json")
+
+    if params.question_plan is not None or QUESTION_PROGRESS in ctx.slot_state:
+        progress_state.task_signature = signature
+        progress_state.content_signature = content_signature
+        progress_state.attachment_fingerprint = attachment_fingerprint
+        progress_state.bank_id = params.kb_id
+        prepared.slots[QUESTION_PROGRESS] = progress_state.model_dump(mode="json")
     pending = None
     if raw_pending := ctx.slot_state.get(PENDING_QUESTION_BATCH):
         try:
@@ -280,8 +754,8 @@ def prepare_question_turn(
         previous = []
         retained = []
         for candidate in pending.candidates:
-            question = candidate.restore(params, same_attachment_material=same_material)
-            if question is not None:
+            question = restored(candidate, same_material)
+            if question is not None and question.id not in published_ids:
                 previous.append(question)
                 retained.append(candidate)
         if len(retained) != len(pending.candidates):
@@ -290,7 +764,8 @@ def prepare_question_turn(
                 prepared.slots[PENDING_QUESTION_BATCH] = pending.model_dump(mode="json")
             else:
                 prepared.slots.pop(PENDING_QUESTION_BATCH, None)
-        if pending.signature == signature:
+        if (pending.signature == signature
+                or pending.content_signature == content_signature):
             approved = previous
         else:
             candidates = [*previous, *candidates]
@@ -307,6 +782,7 @@ def prepare_question_turn(
                 if prior_shortage is not None else None
             ),
             preapproved_questions=approved,
+            published_questions=published, chapter_evidence=evidence,
             ctx=ctx,
         )
     except chat_flow.ParentRequired as exc:
@@ -316,6 +792,8 @@ def prepare_question_turn(
         prepared.done = False
         prepared.failure_code = RunErrorCode.NEED_CONFIRM
         prepared.delivery_reason = "parent_material_required"
+        if exc.approved_questions or approved:
+            save_checkpoint(exc.approved_questions or approved)
         return prepared
     except (chat_flow.NeedConfirmError, LLMError, ValueError) as exc:
         cancel_check()
@@ -338,6 +816,8 @@ def prepare_question_turn(
                 prior_slots.pop(PENDING_QUESTION_BATCH, None)
                 if PENDING_QUESTION_BATCH in prepared.slots:
                     prior_slots[PENDING_QUESTION_BATCH] = prepared.slots[PENDING_QUESTION_BATCH]
+                if QUESTION_PROGRESS in prepared.slots:
+                    prior_slots[QUESTION_PROGRESS] = prepared.slots[QUESTION_PROGRESS]
                 prepared.slots = prior_slots
             prepared.reply = friendly_error(exc)
         return prepared
@@ -345,6 +825,29 @@ def prepare_question_turn(
     prepared.questions = delivery.questions
     prepared.groups = delivery.groups
     status = delivery.stats.delivery_status
+    published_ids.update(question.id for question in published)
+    prepared.questions = [
+        question for question in delivery.questions if question.id not in published_ids
+    ]
+    prepared.chapter_delivery = _chapter_delivery(
+        params, [*published, *prepared.questions], delivery.groups,
+    )
+    actual = [*published, *prepared.questions]
+    errors = _publication_errors(params, actual)
+    if status == "complete" and params.question_plan is not None:
+        try:
+            errors.extend(question_planning.validate_actual(params.question_plan, actual))
+        except ValueError as exc:
+            errors.append(str(exc))
+    if errors and status in ("complete", "partial"):
+        save_checkpoint(prepared.questions)
+        prepared.questions = []
+        prepared.done = False
+        prepared.delivery_status = "waiting_input"
+        prepared.delivery_reason = "actual_requirements_unmet"
+        prepared.reply = "实际交付未通过最终约束核验：" + "；".join(dict.fromkeys(errors))
+        prepared.chapter_delivery = _chapter_delivery(params, published, delivery.groups)
+        return prepared
     prepared.delivery_status = status
     prepared.delivery_reason = delivery.stats.delivery_reason or {
         "complete": "requirements_satisfied", "partial": "quota_shortfall",
@@ -353,27 +856,70 @@ def prepare_question_turn(
     prepared.done = status in ("complete", "partial")
     if status == "waiting_input":
         prepared.reply = delivery.stats.clarification or "请补充出题要求后继续。"
-        prepared.slots[PENDING_QUESTION_BATCH] = PendingQuestionBatch(
-            signature=signature, attachment_fingerprint=attachment_fingerprint,
-            candidates=[PendingCandidate(
-                question=q, parent=q.parent if isinstance(q, QuestionWithParent) else None,
-            ) for q in delivery.questions],
-        ).model_dump(mode="json")
+        save_checkpoint(delivery.questions)
         prepared.questions = []
+        prepared.chapter_delivery = _chapter_delivery(params, published, delivery.groups)
         return prepared
     if status == "budget_exhausted":
+        save_checkpoint(delivery.questions)
         prepared.reply = "本轮出题预算已用尽，尚未完成要求。请调整要求后重试。"
         prepared.failure_code = RunErrorCode.GENERATION_ERROR
         prepared.questions = []
+        prepared.chapter_delivery = _chapter_delivery(params, published, delivery.groups)
         return prepared
     prepared.reply = chat_flow.build_result_reply(
-        len(delivery.questions), delivery.requested, delivery.stats, scope=params.scope or None,
+        len(actual), delivery.requested, delivery.stats, scope=params.scope or None,
         groups=delivery.groups, type_label=(TYPE_LABELS[params.types[0].type] if len(params.types) == 1
                                           else f"{len(params.types)} 类题型组合"),
     )
+    if published:
+        prepared.reply = (
+            f"本轮新增 {len(prepared.questions)} 道，累计 {len(actual)} 道。\n" + prepared.reply
+        )
     prepared.slots.pop(PENDING_QUESTION_BATCH, None)
     if delivery.questions:
         prepared.slots["types"] = []
         for key in (SCOPE_ATTACHMENT_REFERENCES, "image_exercise", "image_note", "screenshot_scope"):
             prepared.slots.pop(key, None)
+    return prepared
+
+
+def prepare_question_turn(
+    ctx: ChatContext, mode: str, *, execute: Callable[[ChatContext], dict],
+    cancel_check: Callable[[], None], review_progress: Progress,
+    keep_slots_on_failure: bool, prior_shortage: dict | None,
+    continue_task: bool | None = None,
+) -> PreparedQuestionTurn:
+    """Prepare a turn; callers mark explicit new requests with ``continue_task=False``."""
+    raw_progress = ctx.slot_state.get(QUESTION_PROGRESS)
+    closed = isinstance(raw_progress, dict) and raw_progress.get("active") is False
+    if continue_task is False or closed:
+        slots = dict(ctx.slot_state)
+        # Preserve closure for the planner, without retaining any reusable publication evidence.
+        slots[QUESTION_PROGRESS] = {"active": False}
+        slots.pop(PENDING_QUESTION_BATCH, None)
+        ctx = replace(ctx, slot_state=slots)
+    prepared = _prepare_question_turn(
+        ctx, mode, execute=execute, cancel_check=cancel_check, review_progress=review_progress,
+        keep_slots_on_failure=keep_slots_on_failure, prior_shortage=prior_shortage,
+    )
+    if prepared.params is not None and prepared.params.question_plan is not None:
+        plan = prepared.params.question_plan
+        prepared.slots["question_plan"] = plan.model_dump(mode="json")
+        prepared.slots["question_requirements"] = plan.requirements.model_dump(mode="json")
+        if plan.requirements.allowed_sources is not None:
+            prepared.slots["allowed_sources"] = list(plan.requirements.allowed_sources)
+            if len(plan.requirements.allowed_sources) == 1:
+                prepared.slots["source_mode"] = plan.requirements.allowed_sources[0]
+            else:
+                prepared.slots.pop("source_mode", None)
+        summary = f"本轮计划共 {plan.total_count} 道。{plan.reason}"
+        prepared.reply = summary + ("\n\n" + prepared.reply if prepared.reply else "")
+        try:
+            progress = QuestionProgress.model_validate(prepared.slots.get(QUESTION_PROGRESS) or {})
+        except ValidationError:
+            progress = QuestionProgress()
+        progress.active = prepared.delivery_status != "complete"
+        progress.bank_id = prepared.params.kb_id
+        prepared.slots[QUESTION_PROGRESS] = progress.model_dump(mode="json")
     return prepared

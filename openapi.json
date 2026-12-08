@@ -9694,6 +9694,16 @@
             "type": "object",
             "title": "Slot State"
           },
+          "question_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionPlanSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "original_shortage": {
             "anyOf": [
               {
@@ -10435,6 +10445,16 @@
             },
             "type": "array",
             "title": "Messages"
+          },
+          "question_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionPlanSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "revision": {
             "anyOf": [
@@ -12209,6 +12229,16 @@
             },
             "type": "array",
             "title": "Items"
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -13236,6 +13266,67 @@
           "stem"
         ],
         "title": "Question"
+      },
+      "QuestionPlanAllocationSummary": {
+        "properties": {
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "difficulty": {
+            "$ref": "#/components/schemas/Difficulty"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "difficulty",
+          "count"
+        ],
+        "title": "QuestionPlanAllocationSummary",
+        "description": "Read-only quota without material excerpts or internal review evidence."
+      },
+      "QuestionPlanSummary": {
+        "properties": {
+          "total_count": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Total Count"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "allocations": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionPlanAllocationSummary"
+            },
+            "type": "array",
+            "title": "Allocations"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total_count",
+          "reason",
+          "allocations"
+        ],
+        "title": "QuestionPlanSummary",
+        "description": "The validated plan displayed with a turn and restored with its session."
       },
       "QuestionProvenance": {
         "properties": {

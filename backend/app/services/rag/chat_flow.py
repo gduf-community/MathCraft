@@ -5,7 +5,10 @@ from uuid import UUID, uuid4
 
 from app.models.ops_run import RunErrorCode
 from app.schemas.api import ChatSourceClarification, GenerationReviewGroup
-from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice, SourceMode
+from app.schemas.question import (
+    ExistingQuestion, GenerateParams, OriginalShortageChoice, QuestionPlan, SourceMode,
+)
+from app.services.question_planning import finalize_plan, requirements_from_state
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
 from app.services.rag.chat_attachment_context import (
@@ -291,6 +294,7 @@ def handle_chat(
 
     report(3, "正在理解你的要求")
     replace_scope = False
+    task_action = None
     if repeats_source_prompt(slot_state, message, source_mode):
         return _await_source(dict(slot_state), conflict=True)
     confirmed_parent = confirms_knowledge_only(slot_state, message, source_mode)
@@ -303,7 +307,12 @@ def handle_chat(
         extracted = extracted_slots if extracted_slots is not None else extract_slots(
             message, history, api_key=api_key, images=images,
         )
-        state = merge_slots(slot_state or {}, extracted)
+        task_action = extracted.get("task_action")
+        try:
+            state = merge_slots(slot_state or {}, extracted)
+        except ValueError:
+            return {"reply": "出题要求包含无效题量、题型或难度，请更正后继续。",
+                    "slot_state": dict(slot_state), "questions": [], "done": False}
         replace_scope = bool(
             str(extracted.get("scope") or "").strip()
             and state.get("scope") != slot_state.get("scope")
@@ -359,6 +368,23 @@ def handle_chat(
         generation_context = f"{generation_context}\n【截图母题】\n{transcript}".strip()
         if not generation_state.get("scope") and state.get("screenshot_scope"):
             generation_state = {**generation_state, "scope": _SCREENSHOT_SCOPE}
+    if state.get("planning_clarification") and not (shortage_choice or confirmed_parent):
+        return {"reply": state["planning_clarification"], "slot_state": state,
+                "questions": [], "done": False}
+    requirements = requirements_from_state(generation_state)
+    updates = {}
+    if not requirements.scope and generation_state.get("scope"):
+        updates["scope"] = generation_state["scope"]
+    if requirements.allowed_sources is None and generation_state.get("allowed_sources"):
+        updates["allowed_sources"] = generation_state["allowed_sources"]
+    elif requirements.allowed_sources is None and generation_state.get("source_mode"):
+        updates["allowed_sources"] = [generation_state["source_mode"]]
+    if source_mode or confirmed_parent:
+        updates["allowed_sources"] = ["new" if confirmed_parent else source_mode]
+    if updates:
+        requirements = requirements.model_copy(update=updates)
+    state["question_requirements"] = requirements.model_dump(mode="json")
+    generation_state["question_requirements"] = state["question_requirements"]
     missing = missing_keys(generation_state)
     if missing:
         reply = (
@@ -370,12 +396,22 @@ def handle_chat(
         )
         return {"reply": reply, "slot_state": state,
                 "questions": [], "done": False}
-    if document_id and not (generation_state.get("source_mode")
-                            or generation_state.get("allowed_sources")):
-        return _await_source(state, conflict=False)
-
     _guard(cancel_check)
+    try:
+        existing_plan = generation_state.get("question_plan")
+        plan = finalize_plan(
+            generation_state,
+            QuestionPlan.model_validate(existing_plan) if existing_plan is not None else None,
+            generation_state.pop("_planning_context", None),
+        )
+    except ValueError as exc:
+        return {"reply": str(exc), "slot_state": state, "questions": [], "done": False}
+    state.pop("_planning_context", None)
+    state["question_plan"] = plan.model_dump(mode="json")
+    generation_state["question_plan"] = state["question_plan"]
     params, scope = build_params(generation_state, bank_id, document_id)
+    if document_id and not params.allowed_sources and "source_mode" not in params.model_fields_set:
+        return _await_source(state, conflict=False)
     params = params.model_copy(update={
         "scope": scope, "existing_stems": list(existing_stems or []),
         "existing_questions": list(existing_questions or []),
@@ -387,8 +423,10 @@ def handle_chat(
     if scope != _SCREENSHOT_SCOPE:
         state["scope"] = scope
     return {
-        "reply": "",
+        "reply": f"计划共 {plan.total_count} 道。{plan.reason}",
         "generation_ready": True,
+        "task_action": task_action,
+        "question_task_action": task_action,
         "generation_params": params,
         "generation_attachment_context": generation_context,
         "generation_directive": creative_directive(params, state),

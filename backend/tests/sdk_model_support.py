@@ -37,7 +37,10 @@ class SdkCall:
 def _question_arguments(call: SdkCall) -> dict:
     """Replay the SDK request through the legacy slot fixture's prompt builder."""
     assert isinstance(call.input, list)
-    content = call.input[-1]["content"]
+    content = next(
+        item["content"] for item in reversed(call.input)
+        if item.get("role") == "user" and "content" in item
+    )
     images = []
     if isinstance(content, list):
         images = [part["image_url"] for part in content if part["type"] == "input_image"]

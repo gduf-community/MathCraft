@@ -14,10 +14,13 @@ from PIL import Image, ImageDraw
 from sqlalchemy import select
 
 from app.api import chat
+from app.db import SessionLocal
 from app.models import ChatMessage, ChatSession, User
 from app.models.chat import ChatAttachment
 from app.models.ops_run import RunErrorCode
-from app.schemas.question import GenerateParams, QuestionType, TypeCount
+from app.schemas.question import (
+    GenerateParams, QuestionAllocation, QuestionPlan, QuestionRequirements, QuestionType, TypeCount,
+)
 from app.services import question_turn
 from app.services.rag import (
     chat_attachment_context, chat_flow, llm, qa, question_gen, sdk_tools, skills, slots,
@@ -32,6 +35,23 @@ def _read_attachment_tool(tools):
     invocation = ToolContext(context=None, tool_name=reader.name,
                              tool_call_id="fixture-read", tool_arguments="{}")
     return asyncio.run(reader.on_invoke_tool(invocation, "{}"))
+
+
+def _finite_plan(kind: str, count: int, difficulty: str) -> dict:
+    """Provide explicit offline planning output without assigning automatic user constraints."""
+    return QuestionPlan(
+        requirements=QuestionRequirements(),
+        allocations=[QuestionAllocation(type=kind, count=count, difficulty=difficulty)],
+        reason="根据当前授权材料安排有限练习，保留用户明确要求。",
+    ).model_dump(mode="json")
+
+
+def _session_slots(session_id: str) -> dict:
+    """Inspect persisted internal state without requiring it in public responses."""
+    with SessionLocal() as db:
+        session = db.get(ChatSession, session_id)
+        assert session is not None
+        return json.loads(session.slot_state_json or "{}")
 
 
 def _stored_document(db, session_id, message_id, name, blocks, position=0, *, attachment_id=None):
@@ -301,6 +321,8 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
         assert result["slot_state"].get("scope", "") == prior_scope
         return
 
+    if prior_scope:
+        assert result["slot_state"]["scope"] == prior_scope
     assert result["generation_ready"]
     params = result["generation_params"]
     assert params.scope == expected_scope
@@ -312,18 +334,27 @@ def test_document_scope_fallback_is_grounded_in_the_current_user_request(
 
 
 @pytest.mark.parametrize("handle_turn", [chat_flow.handle_chat, chat_flow.handle_creative])
-def test_attachment_scope_fallback_keeps_required_difficulty_gate(handle_turn, monkeypatch):
+def test_attachment_scope_fallback_accepts_ai_difficulty_without_user_constraint(
+    handle_turn, monkeypatch,
+):
     monkeypatch.setattr(slots, "chat_json", lambda *args, **kwargs: {
         "types": [{"type": "compute", "count": 2}],
+        "question_plan": _finite_plan("compute", 2, "高"),
     })
 
     result = handle_turn(
-        "bank", "doc", "教材.pdf", "按附件内容出 2 道计算题", [], {},
+        "bank", "doc", "教材.pdf", "按附件内容改数据出 2 道计算题", [],
+        {"source_mode": "variant_data"},
         attachment_context="附件中的例题、题型和难度：计算题，高难度。",
     )
     assert result["done"] is False
-    assert not result.get("generation_ready")
+    assert result["generation_ready"]
     assert "difficulty" not in result["slot_state"]
+    assert result["generation_params"].scope == "附件参考片段覆盖的知识点"
+    assert [(row.count, row.difficulty.value) for row in result["generation_params"].types] == [
+        (2, "高"),
+    ]
+    assert result["slot_state"]["question_requirements"]["difficulties"] is None
 
 
 @pytest.mark.parametrize("handle_turn", [chat_flow.handle_chat, chat_flow.handle_creative])
@@ -336,7 +367,7 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     session = ChatSession(id="clarify", user_id=teacher_id, bank_id="bank", document_id="doc")
     db.add(session)
     db.flush()
-    first_message = "按附件内容出 2 道计算题"
+    first_message = "按附件内容出 2 道计算题，只取原题又要全新命题"
     db.add(ChatMessage(id="request", session_id=session.id, role="user", content=first_message))
     db.flush()
     _stored_document(db, session.id, "request", "notes.pdf", [
@@ -348,11 +379,13 @@ def test_attachment_scope_survives_clarification_with_validated_references(
         prompt = messages[-1]["content"]
         assert "ATTACHMENT-GROUNDING" not in prompt
         if prompt.endswith(first_message):
-            return {"types": [{"type": "compute", "count": 2}]}
-        if prompt.endswith("改考导数，中等"):
-            return {"scope": "导数", "difficulty": "中"}
-        assert prompt.endswith("中等")
-        return {"difficulty": "中"}
+            return {"types": [{"type": "compute", "count": 2}], "source_mode": "conflict"}
+        if prompt.endswith("改考导数，改数据，中等"):
+            return {"scope": "导数", "difficulty": "中", "source_mode": "variant_data",
+                    "question_plan": _finite_plan("compute", 2, "中")}
+        assert prompt.endswith("改数据，中等")
+        return {"difficulty": "中", "source_mode": "variant_data",
+                "question_plan": _finite_plan("compute", 2, "中")}
 
     monkeypatch.setattr(slots, "chat_json", slot_model)
     monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {"read_chat_attachment": []})
@@ -364,6 +397,7 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     )
     assert first["done"] is False
     assert not first.get("generation_ready")
+    assert first["slot_state"]["source_clarification_pending"]
     saved_slots = json.loads(json.dumps(first["slot_state"]))
     assert "ATTACHMENT-GROUNDING" not in json.dumps(saved_slots)
     assert not resolve("clarify", student_id, None, "中等", slot_state=saved_slots).text
@@ -372,9 +406,9 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     ).text
 
     history = [{"role": "user", "text": first_message}]
-    followup = resolve("clarify", teacher_id, None, "中等", slot_state=saved_slots)
+    followup = resolve("clarify", teacher_id, None, "改数据，中等", slot_state=saved_slots)
     continued = handle_turn(
-        "bank", "doc", "教材.pdf", "中等", history, saved_slots, attachment_context=followup,
+        "bank", "doc", "教材.pdf", "改数据，中等", history, saved_slots, attachment_context=followup,
     )
     assert continued["generation_ready"]
     scope = continued["generation_params"].scope
@@ -382,9 +416,9 @@ def test_attachment_scope_survives_clarification_with_validated_references(
     assert scope == "附件参考片段覆盖的知识点"
     assert "ATTACHMENT-GROUNDING" in generator_context
     assert len(generator_context) <= chat_attachment_context.MAX_CONTEXT_CHARS
-    override = resolve("clarify", teacher_id, None, "改考导数，中等", slot_state=saved_slots)
+    override = resolve("clarify", teacher_id, None, "改考导数，改数据，中等", slot_state=saved_slots)
     overridden = handle_turn(
-        "bank", "doc", "教材.pdf", "改考导数，中等", history, saved_slots,
+        "bank", "doc", "教材.pdf", "改考导数，改数据，中等", history, saved_slots,
         attachment_context=override,
     )
     assert overridden["generation_ready"] and overridden["generation_params"].scope == "导数"
@@ -417,7 +451,9 @@ def test_attachment_scope_reaches_shortage_refill(
     client, teacher, resources, monkeypatch, mode, followup, expected_scope, selector,
 ):
     endpoint = f"/api/chat/sessions/{resources['session_id']}/messages"
-    first_message = ("按附件内容全新命题" if mode == "creative" else "按附件内容改数据") + "出 2 道计算题"
+    first_message = "按附件内容出 2 道计算题，只取原题又要全新命题"
+    confirmed_source = "new" if mode == "creative" else "variant_data"
+    followup += "，全新命题" if mode == "creative" else "，改数据"
     attachment_text = "SCOPE-REFILL-GROUNDING"
     other_text = "ADDITIONAL-REFILL-GROUNDING"
     new_text = "FRESH-REFILL-GROUNDING"
@@ -432,12 +468,15 @@ def test_attachment_scope_reaches_shortage_refill(
         assert new_text not in prompt
         if prompt.endswith(first_message):
             return {"types": [{"type": "compute", "count": 2}],
-                    "source_mode": "new" if mode == "creative" else "variant_data",
-                    **({"scope": "导数"} if followup == "忽略全部附件，中等" else {})}
+                    "source_mode": "conflict",
+                    "clarification": "请明确选择原题还是允许改编、全新命题。",
+                    **({"scope": "导数"} if followup.startswith("忽略全部附件") else {})}
         assert prompt.endswith(followup)
         if expected_scope == "导数":
-            return {"scope": "导数", "difficulty": "中"}
-        return {"difficulty": "中"}
+            return {"scope": "导数", "difficulty": "中", "source_mode": confirmed_source,
+                    "question_plan": _finite_plan("compute", 2, "中")}
+        return {"difficulty": "中", "source_mode": confirmed_source,
+                "question_plan": _finite_plan("compute", 2, "中")}
 
     tool_reads = []
     review_with_refill = question_turn.review_with_refill
@@ -469,6 +508,7 @@ def test_attachment_scope_reaches_shortage_refill(
     )
     assert first.status_code == 200, first.text
     assert first.json()["done"] is False
+    assert first.json()["pending_source_clarification"] is not None
     assert not refill_calls
     attachments = first.json()["user_message"]["attachments"]
     note_id, other_id = (item["id"] for item in attachments)
@@ -572,7 +612,7 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
     image.save(png, format="PNG")
 
     def read_image(call):
-        content = call.input[-1]["content"]
+        content = call.messages()[-1]["content"]
         data, = [p["image_url"] for p in content if p["type"] == "input_image"]
         with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as received:
             assert received.convert("RGB").tobytes() == image.tobytes()
@@ -628,16 +668,23 @@ def pending_screenshot(client, teacher, resources, sdk_model):
     Image.new("RGB", (120, 36), "white").save(png, format="PNG")
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "types": [{"type": "blank"}], "difficulty": "低", "image_exercise": stem,
-        "image_note": "截图里的加法题", "source_mode": "new",
+        "image_note": "截图里的加法题", "source_mode": "conflict",
+        "clarification": "请确认只用截图原题，还是允许全新命题。",
     }})
     base = f"/api/chat/sessions/{resources['session_id']}"
     first = client.post(f"{base}/messages", headers=teacher,
                         files={"files": ("exercise.png", png.getvalue(), "image/png")},
                         data={"payload": json.dumps({"mode": "generate",
-                              "request_id": str(uuid4()), "message": "根据截图全新命题，出低难填空题"})})
+                              "request_id": str(uuid4()),
+                              "message": "根据截图出低难填空题，只取原题又要全新命题"})})
     assert first.status_code == 200, first.text
-    assert first.json()["slot_state"]["image_exercise"] == stem
-    assert first.json()["slot_state"]["screenshot_scope"] == first.json()["user_message"]["id"]
+    stored = _session_slots(resources["session_id"])
+    assert stored["image_exercise"] == stem
+    assert stored["screenshot_scope"] == first.json()["user_message"]["id"]
+    assert stored["source_clarification_pending"]
+    assert stored["question_requirements"]["quotas"][0]["count"] is None
+    assert first.json()["pending_source_clarification"] is not None
+    assert "pending_question_batch" not in first.json()["slot_state"]
     assert not first.json()["done"]
     return base, stem, png.getvalue()
 
@@ -647,7 +694,10 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
 ):
     base, stem, png = pending_screenshot
     sdk_model.calls.clear()
-    sdk_model.on_tool("request_questions", lambda _: {"requirements": {"count": 1, "scope": "导数"}})
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "count": 1, "scope": "导数", "source_mode": "new",
+        "question_plan": _finite_plan("blank", 1, "低"),
+    }})
     tool_reads = []
     material_tools = sdk_tools.material_tools
 
@@ -663,41 +713,61 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
         f"{base}/messages", headers=teacher,
         files=[("files", ("new.png", png, "image/png")),
                ("files", ("notes.md", b"excluded-material", "text/markdown"))],
-        data={"payload": json.dumps({"request_id": str(uuid4()), "message": "不用附件，出一道导数题"})},
+        data={"payload": json.dumps({
+            "request_id": str(uuid4()), "message": "不用附件，全新命题出一道导数题",
+        })},
     )
     assert continued.status_code == 200, continued.text
     planner, = (call for call in sdk_model.calls if "request_questions" in call.tools)
-    content = planner.input[-1]["content"]
+    content = planner.messages()[-1]["content"]
     assert isinstance(content, str)
     image_keys = {"image_exercise", "image_note", "screenshot_scope"}
     assert image_keys.isdisjoint(json.loads(content)["current_requirements"])
     assert image_keys.isdisjoint(continued.json()["slot_state"])
+    assert image_keys.isdisjoint(_session_slots(base.rsplit("/", 1)[-1]))
+    assert "pending_question_batch" not in continued.json()["slot_state"]
     assert all(marker not in content for marker in (stem, "截图里的加法题", "excluded-material"))
     assert tool_reads == ["", ""]  # 需求模型和出题策略各读取一次。
-    signature.assert_called_once()
-    directive, material = signature.call_args.args[-2:]
-    assert material == "" and "截图里的加法题" not in directive
+    assert signature.call_args_list
+    for recorded in signature.call_args_list:
+        directive, material = recorded.args[-2:]
+        assert material == ""
+        assert all(marker not in directive for marker in (stem, "截图里的加法题", "excluded-material"))
 
 
 def test_named_chinese_file_exclusion_keeps_other_materials(
-    client, teacher, pending_screenshot, sdk_model,
+    client, teacher, pending_screenshot, sdk_model, monkeypatch,
 ):
     base, stem, _ = pending_screenshot
     sdk_model.calls.clear()
-    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "scope": "截图覆盖的知识点", "source_mode": "new",
+        "question_plan": _finite_plan("blank", 2, "低"),
+    }})
+    generation_materials = []
+
+    def generate(_params, *_args, **kwargs):
+        generation_materials.append(kwargs["attachment_context"])
+        return []
+
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     response = client.post(
         f"{base}/messages", headers=teacher,
         files=[("files", ("中考.md", b"excluded-note", "text/markdown")),
                ("files", ("B.md", b"keep-second-note", "text/markdown"))],
         data={"payload": json.dumps({"request_id": str(uuid4()),
-                                     "message": "不用附件 中考.md，继续根据截图和 B.md 出题"})},
+                                     "message": "不用附件 中考.md，继续根据截图和 B.md 全新命题"})},
     )
     assert response.status_code == 200, response.text
     planner, = (call for call in sdk_model.calls if "request_questions" in call.tools)
-    current = json.loads(planner.input[-1]["content"])
-    assert current["current_requirements"]["image_exercise"] == stem
+    current = json.loads(planner.messages()[-1]["content"])
+    assert _session_slots(base.rsplit("/", 1)[-1])["image_exercise"] == stem
     assert "keep-second-note" in current["attachment_excerpts"]
     assert "excluded-note" not in current["attachment_excerpts"]
+    assert generation_materials
+    assert all(stem in material and "keep-second-note" in material
+               and "excluded-note" not in material for material in generation_materials)
+    assert "pending_question_batch" not in response.json()["slot_state"]
 
 
 @pytest.mark.parametrize(("followup", "scope", "use_image"), [
@@ -712,32 +782,37 @@ def test_screenshot_context_follows_explicit_turn_changes(
     base, stem, _ = pending_screenshot
 
     scope_only = followup == "这张截图不用了，范围是导数"
+    planned_count = 2 if scope_only else 1
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "count": None if scope_only else 1, "scope": scope if followup != "一道" else None,
+        "count": None if scope_only else 1, "scope": scope, "source_mode": "new",
+        "question_plan": _finite_plan("blank", planned_count, "低"),
     }})
     seen = []
 
     def generate(params, *_args, **kwargs):
+        assert sum(row.count for row in params.types) == planned_count
         seen.append((params.scope, kwargs["attachment_context"], kwargs["directive"]))
         return []
 
     monkeypatch.setattr(question_gen, "generate_questions", generate)
-    continued = client.post(f"{base}/messages", headers=teacher, json={"message": followup})
+    continued = client.post(f"{base}/messages", headers=teacher,
+                            json={"message": f"{followup}，全新命题"})
     assert continued.status_code == 200, continued.text
     if scope_only:
-        pending = continued.json()["slot_state"]
+        pending = _session_slots(base.rsplit("/", 1)[-1])
         assert pending["scope"] == "导数"
         assert not pending.keys() & {"image_exercise", "image_note", "screenshot_scope"}
-        assert not seen
-        sdk_model.on_tool("request_questions", lambda _: {"requirements": {"count": 1}})
-        continued = client.post(f"{base}/messages", headers=teacher, json={"message": "一道"})
-        assert continued.status_code == 200, continued.text
+        assert pending["question_requirements"]["total_count"] is None
+        assert pending["question_requirements"]["quotas"][0]["count"] is None
     assert len(seen) >= 2
     for actual_scope, materials, directive in seen:
         assert actual_scope == scope
         assert (stem in materials) == use_image
         assert ("截图里的加法题" in directive) == use_image
     assert not continued.json()["done"]
-    assert bool(continued.json()["slot_state"].get("image_exercise")) == use_image
+    stored = _session_slots(base.rsplit("/", 1)[-1])
+    assert bool(stored.get("image_exercise")) == use_image
+    assert "pending_question_batch" in stored
+    assert "pending_question_batch" not in continued.json()["slot_state"]
     if followup == "一道":
-        assert continued.json()["slot_state"].get("scope") != scope
+        assert stored["screenshot_scope"]

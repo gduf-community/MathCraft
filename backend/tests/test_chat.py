@@ -305,8 +305,11 @@ def test_build_result_reply_variants():
 def test_strategy_can_use_the_selected_textbook_hit_as_original(
     client, teacher, resources, sdk_model, monkeypatch, db, successor, complete,
 ):
+    import json
+
     from app.models import DocumentChunk
     from app.services.rag import material_retrieval, question_gen
+    from sdk_model_support import question_strategy_state
 
     # This resource fixture replaces nomination; exercise the actual original extractor.
     monkeypatch.setattr(question_gen, "generate_questions", nominate_from_material)
@@ -350,10 +353,17 @@ def test_strategy_can_use_the_selected_textbook_hit_as_original(
         return await original_response(system_instructions, input, model_settings, tools, **kwargs)
 
     monkeypatch.setattr(sdk_model, "get_response", choose)
-    steps = iter(("generate", "deliver"))
-    sdk_model.on_tool("question_strategy_step", lambda _: {"decision": {
-        "action": next(steps, "deliver"), "kind": "compute", "difficulty": "中", "source_mode": "original",
-    }})
+    def choose_step(call):
+        feedback = question_strategy_state(call)
+        if "groups" not in feedback:
+            feedback = json.loads(call.input[0]["content"])
+        group, = feedback["groups"]
+        return {"decision": {
+            "action": "generate" if group["missing"] and group["remaining_generations"] else "deliver",
+            "kind": "compute", "difficulty": "中", "source_mode": "original",
+        }}
+
+    sdk_model.on_tool("question_strategy_step", choose_step)
     result = client.post(f"/api/chat/sessions/{resources['session_id']}/messages", headers=teacher,
                          json={"message": "从教材导数部分取一道中等计算原题"})
     assert result.status_code == 200, result.text
