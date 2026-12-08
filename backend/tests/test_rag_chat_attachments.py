@@ -679,6 +679,27 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
     assert material == "" and "截图里的加法题" not in directive
 
 
+def test_named_chinese_file_exclusion_keeps_other_materials(
+    client, teacher, pending_screenshot, sdk_model,
+):
+    base, stem, _ = pending_screenshot
+    sdk_model.calls.clear()
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {}})
+    response = client.post(
+        f"{base}/messages", headers=teacher,
+        files=[("files", ("中考.md", b"excluded-note", "text/markdown")),
+               ("files", ("B.md", b"keep-second-note", "text/markdown"))],
+        data={"payload": json.dumps({"request_id": str(uuid4()),
+                                     "message": "不用附件 中考.md，继续根据截图和 B.md 出题"})},
+    )
+    assert response.status_code == 200, response.text
+    planner, = (call for call in sdk_model.calls if "request_questions" in call.tools)
+    current = json.loads(planner.input[-1]["content"])
+    assert current["current_requirements"]["image_exercise"] == stem
+    assert "keep-second-note" in current["attachment_excerpts"]
+    assert "excluded-note" not in current["attachment_excerpts"]
+
+
 @pytest.mark.parametrize(("followup", "scope", "use_image"), [
     ("一道", "截图覆盖的知识点", True),
     ("一道，范围是加法", "加法", True),
