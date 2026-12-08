@@ -75,9 +75,8 @@ class Reviewer(Protocol):
     ) -> tuple[list[Question], ReviewStats]: ...
 
 
-def _valid_preapproved(
-    question: Question, params: GenerateParams, inventory: OriginalCandidates | None,
-) -> bool:
+def matches_reviewed_original(question: Question, params: GenerateParams) -> bool:
+    """Match a saved original to its document, scope, version and extracted content."""
     provenance = question.provenance
     version = original_source_version(params)
     return (
@@ -90,7 +89,6 @@ def _valid_preapproved(
         and question.id == original_candidate_id(
             params.kb_id, params.scope, question.type, question.stem, question.options, provenance,
         )
-        and (inventory is None or question.id in inventory.source_ids)
     )
 
 
@@ -165,7 +163,8 @@ def review_with_refill(
             if (
                 delivered[key] < quota[key] and len(accepted) < requested
                 and question.id not in preapproved_ids
-                and _valid_preapproved(question, params, inventory)
+                and matches_reviewed_original(question, params)
+                and (inventory is None or question.id in inventory.source_ids)
             ):
                 accepted.append(question)
                 preapproved_ids.add(question.id)
@@ -251,10 +250,12 @@ def review_with_refill(
                 review_pool([q for q in pool if (q.source_mode or params.source_mode) == mode],
                             round_no, mode)
             return
+        review_mode = source or params.source_mode
+        if review_mode not in allowed_sources:
+            return
         pool = [question.model_copy(deep=True) for question in pool]
         candidates.update({q.id: q.model_copy(deep=True) for q in pool if q.id})
-        candidate_sources.update({q.id: source or q.source_mode or params.source_mode
-                                  for q in pool if q.id})
+        candidate_sources.update({q.id: review_mode for q in pool if q.id})
         percent = min(96, 78 + round_no * 2)
         report(percent, "正在审核题目" if not round_no else f"正在审核第 {round_no} 轮补题")
         deficits = remaining()
@@ -301,7 +302,7 @@ def review_with_refill(
                         candidate_rejections[question.id] = "重复题目"
                 passed, current = (
                     review_fn(pending, round_params(types).model_copy(update={
-                        "source_mode": source or params.source_mode,
+                        "source_mode": review_mode,
                     }), list(exclusions))
                     if pending else ([], ReviewStats())
                 )
@@ -334,10 +335,7 @@ def review_with_refill(
                 strict_source = params.allowed_sources is not None or (
                     "source_mode" in params.model_fields_set
                 )
-                if strict_source and (
-                    question.classification not in {expected[mode] for mode in allowed_sources}
-                    or (source is not None and question.classification != expected[source])
-                ):
+                if strict_source and question.classification != expected[review_mode]:
                     reason = "无法核对题目出处"
                     stats.rejections.setdefault(key, Counter())[reason] += 1
                     candidate_rejections[question.id] = reason
@@ -390,9 +388,7 @@ def review_with_refill(
                             source_rejections[source_key] = "重复题目"
                     continue
                 record_selection(question, round_no, "selected")
-                question = question.model_copy(update={
-                    "source_mode": source or question.source_mode or params.source_mode,
-                })
+                question = question.model_copy(update={"source_mode": review_mode})
                 candidate_rejections.pop(question.id, None)
                 delivered[key] += 1
                 accepted.append(question)

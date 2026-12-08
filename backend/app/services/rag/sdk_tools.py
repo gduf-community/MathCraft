@@ -16,6 +16,7 @@ from app.services.rag.chat_attachment_context import AttachmentContext, attachme
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag.prompts import SLOT_EXTRACT_SYSTEM
 from app.services.rag.skills import ChatContext
+from app.services.rag.slots import PENDING_QUESTION_BATCH
 from app.services.rag.vectorstore import VectorStoreError
 
 
@@ -138,7 +139,9 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             context["attachment_excerpts"] = attachment_reference_section(excerpts)
         context["current_quotas"] = ctx.slot_state.get("types", [])
         context["current_difficulty"] = ctx.slot_state.get("difficulty")
-        context["current_requirements"] = ctx.slot_state
+        context["current_requirements"] = {
+            key: value for key, value in ctx.slot_state.items() if key != PENDING_QUESTION_BATCH
+        }
         payload = json.dumps(context, ensure_ascii=False)
         return [sdk_runtime.user_input(payload, ctx.images, image_filenames=ctx.image_filenames)]
 

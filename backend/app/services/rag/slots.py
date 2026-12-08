@@ -22,6 +22,8 @@ from app.services.rag.prompts import FOLLOWUP_SYSTEM, SLOT_EXTRACT_SYSTEM
 
 logger = logging.getLogger("app.rag.slots")
 
+PENDING_QUESTION_BATCH = "pending_question_batch"
+
 
 def _message_input(messages: list[dict[str, object]]) -> tuple[str, TResponseInputItem]:
     """将槽位模块的旧消息形状转换为 SDK runtime 输入。"""

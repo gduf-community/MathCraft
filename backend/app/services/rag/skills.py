@@ -10,7 +10,7 @@ from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
 from app.services.generation_cancellation import GenerationCanceled, run_checked
-from app.services.rag.chat_attachment_context import AttachmentContext
+from app.services.rag.chat_attachment_context import AttachmentContext, declines_all_attachments
 from app.services.rag.chat_flow import ChatCanceled, confirms_knowledge_only, repeats_source_prompt
 from app.services.rag.modes import MODES, mode_label
 from app.services.rag.question_gen import FailureCB
@@ -170,6 +170,8 @@ def run_mode(ctx: ChatContext, mode: str) -> dict:
     ):
         execute = run_creative if mode == "creative" else run_generate
         return execute(replace(ctx, extracted_slots={}))
+    if declines_all_attachments(ctx.message):
+        ctx = replace(ctx, attachment_context=AttachmentContext())
     plan = plan_turn(ctx, mode)
     execute = run_creative if mode == "creative" else run_generate
     return execute(replace(ctx, extracted_slots=plan))

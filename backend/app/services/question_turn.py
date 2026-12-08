@@ -16,15 +16,14 @@ from app.services import generation, question_review
 from app.services.generation import GenerationEvents
 from app.services.generation_lifecycle import error_code
 from app.services.question_dedup import QuestionDeduper
-from app.services.question_delivery import Progress, review_with_refill
+from app.services.question_delivery import Progress, matches_reviewed_original, review_with_refill
 from app.services.rag import chat_flow, material_retrieval, question_gen, retrieval, sdk_tools
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.original_source import SourceExercise
 from app.services.rag.question_gen import TYPE_LABELS, FailureCB, QuestionWithParent
 from app.services.rag.skills import ChatContext
-
-PENDING_QUESTION_BATCH = "pending_question_batch"
+from app.services.rag.slots import PENDING_QUESTION_BATCH
 
 
 class PendingCandidate(BaseModel):
@@ -33,15 +32,33 @@ class PendingCandidate(BaseModel):
     question: Question
     parent: SourceExercise | None = None
 
-    def restore(self) -> Question:
-        """Restore the internal comparison material without changing public Question."""
-        return QuestionWithParent.from_parent(self.question, self.parent) if self.parent else self.question
+    def restore(self, params: GenerateParams, *, same_attachment_material: bool) -> Question | None:
+        """Restore a candidate only when its recorded source can still be verified."""
+        question = self.question
+        if question.source_mode is None:
+            return None
+        provenance = question.provenance
+        if self.parent is not None and self.parent.item.provenance != provenance:
+            return None
+        if provenance is not None:
+            if (params.original_version is None or not provenance.chunk_ids
+                    or not question_gen.is_pinned_original(provenance, params)):
+                return None
+        elif self.parent is not None:
+            if not same_attachment_material:
+                return None
+        elif question.classification == "variant":
+            return None
+        if question.classification == "original" and not matches_reviewed_original(question, params):
+            return None
+        return QuestionWithParent.from_parent(question, self.parent) if self.parent else question
 
 
 class PendingQuestionBatch(BaseModel):
     """Session-owned approvals bound to the exact reviewed task conditions."""
 
     signature: str
+    attachment_fingerprint: str | None = None
     candidates: list[PendingCandidate]
 
 
@@ -109,7 +126,8 @@ def approve_candidates(
         cancel_check()
         return {"selected": list(dict.fromkeys(chunk_ids))}
 
-    tools = [*sdk_tools.material_tools(ctx, remember, pinned, include_chunk_ids=True),
+    material_ctx = replace(ctx, attachment_context=attachment_context)
+    tools = [*sdk_tools.material_tools(material_ctx, remember, pinned, include_chunk_ids=True),
              select_generation_material]
 
     def review(
@@ -243,6 +261,10 @@ def prepare_question_turn(
     )
     generation_material = result.get("generation_attachment_context", attachment_text)
     signature = _task_signature(ctx, params, prepared.slots, directive, generation_material)
+    attachment_fingerprint = None
+    if generation_material:
+        material = json.dumps([params.scope, generation_material], ensure_ascii=False)
+        attachment_fingerprint = sha256(material.encode()).hexdigest()
     pending = None
     if raw_pending := ctx.slot_state.get(PENDING_QUESTION_BATCH):
         try:
@@ -251,7 +273,23 @@ def prepare_question_turn(
             prepared.slots.pop(PENDING_QUESTION_BATCH, None)
     approved = []
     if pending is not None:
-        previous = [candidate.restore() for candidate in pending.candidates]
+        same_material = (
+            attachment_fingerprint is not None
+            and pending.attachment_fingerprint == attachment_fingerprint
+        )
+        previous = []
+        retained = []
+        for candidate in pending.candidates:
+            question = candidate.restore(params, same_attachment_material=same_material)
+            if question is not None:
+                previous.append(question)
+                retained.append(candidate)
+        if len(retained) != len(pending.candidates):
+            if retained:
+                pending.candidates = retained
+                prepared.slots[PENDING_QUESTION_BATCH] = pending.model_dump(mode="json")
+            else:
+                prepared.slots.pop(PENDING_QUESTION_BATCH, None)
         if pending.signature == signature:
             approved = previous
         else:
@@ -296,7 +334,11 @@ def prepare_question_turn(
             prepared.approved_originals = exc.approved_questions
         else:
             if keep_slots_on_failure:
-                prepared.slots = ctx.slot_state
+                prior_slots = dict(ctx.slot_state)
+                prior_slots.pop(PENDING_QUESTION_BATCH, None)
+                if PENDING_QUESTION_BATCH in prepared.slots:
+                    prior_slots[PENDING_QUESTION_BATCH] = prepared.slots[PENDING_QUESTION_BATCH]
+                prepared.slots = prior_slots
             prepared.reply = friendly_error(exc)
         return prepared
 
@@ -312,7 +354,8 @@ def prepare_question_turn(
     if status == "waiting_input":
         prepared.reply = delivery.stats.clarification or "请补充出题要求后继续。"
         prepared.slots[PENDING_QUESTION_BATCH] = PendingQuestionBatch(
-            signature=signature, candidates=[PendingCandidate(
+            signature=signature, attachment_fingerprint=attachment_fingerprint,
+            candidates=[PendingCandidate(
                 question=q, parent=q.parent if isinstance(q, QuestionWithParent) else None,
             ) for q in delivery.questions],
         ).model_dump(mode="json")

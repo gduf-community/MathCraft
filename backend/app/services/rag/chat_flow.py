@@ -8,7 +8,9 @@ from app.schemas.api import ChatSourceClarification, GenerationReviewGroup
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice, SourceMode
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
 from app.services.question_delivery import review_with_refill as review_with_refill
-from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
+from app.services.rag.chat_attachment_context import (
+    SCOPE_ATTACHMENT_REFERENCES, AttachmentContext, declines_all_attachments,
+)
 from app.services.rag.original_source import has_attachment_exercise
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
 from app.services.rag.question_gen import (
@@ -112,6 +114,8 @@ _SOURCE_CHOICES: list[SourceMode] = ["original", "variant_data", "variant_contex
 
 def screenshot_reference(message: str, *, current_images: bool = False) -> str | None:
     """有新上传时，只用针对当前图片的指令决定是否使用它们。"""
+    if declines_all_attachments(message):
+        return "exclude"
     matches = [match for match in _SCREENSHOT_REFERENCE.finditer(message)
                if not (current_images and match["previous"])]
     if any(match["negated"] or match["excluded_after"] for match in matches):
@@ -223,11 +227,7 @@ def _with_document_scope(
     fresh_text = context.fresh_text
     state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
     references = list(_DOCUMENT_REFERENCE.finditer(message))
-    attachment_declined = any(
-        reference["negated"] and reference["attachment"]
-        and re.match(r"(?:$|[，。；！？,.;!?]|的|中|里|出题)", message[reference.end():].lstrip())
-        for reference in references
-    )
+    attachment_declined = declines_all_attachments(message)
     if attachment_declined:
         fresh_text = ""
     if str(state.get("scope") or "").strip():
