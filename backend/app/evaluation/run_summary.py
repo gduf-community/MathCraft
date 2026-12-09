@@ -3,6 +3,7 @@
 import json
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean
 
@@ -10,6 +11,68 @@ _CASE_KINDS = ("qa", "generation", "retrieval")
 _RETRIEVAL_STAGES = ("dense", "sparse", "fused", "reranked")
 _SCORE_STATUSES = ("scored", "skipped", "error")
 _DELIVERY_COUNTS = ("requested", "delivered", "missing", "rejected")
+
+
+@dataclass
+class _ChapterCounts:
+    chapter: dict[str, object] | None
+    requested: int = 0
+    group_delivered: int = 0
+    delivered: int = 0
+    original: int = 0
+    types: Counter[str] = field(default_factory=Counter)
+    answer_complete: int = 0
+    missing_classification: int = 0
+    missing_type: int = 0
+    missing_answer_evidence: int = 0
+    incomplete_answers: int = 0
+
+    def observe(self, question: dict[str, object]) -> None:
+        self.delivered += 1
+        question_type = question.get("type")
+        if isinstance(question_type, str) and question_type:
+            self.types[question_type] += 1
+        else:
+            self.missing_type += 1
+        classification = question.get("classification")
+        if classification == "original":
+            self.original += 1
+        elif classification not in ("variant", "innovative"):
+            self.missing_classification += 1
+        has_answer, has_analysis = question.get("has_answer"), question.get("has_analysis")
+        if has_answer is True and has_analysis is True:
+            self.answer_complete += 1
+        elif has_answer is False or has_analysis is False:
+            self.incomplete_answers += 1
+        else:
+            self.missing_answer_evidence += 1
+
+    @property
+    def original_ratio(self) -> float | None:
+        if not self.delivered or self.missing_classification:
+            return None
+        return self.original / self.delivered
+
+    @property
+    def original_ratio_pass(self) -> bool | None:
+        ratio = self.original_ratio
+        return ratio <= 0.30 if ratio is not None else None
+
+    @property
+    def answers_present(self) -> bool | None:
+        if self.incomplete_answers or not self.delivered:
+            return False
+        return None if self.missing_answer_evidence else True
+
+
+def _type_coverage(
+    counts: _ChapterCounts, required_types: dict[str, set[str]],
+) -> dict[str, bool | None]:
+    return {
+        label: True if type_names.intersection(counts.types)
+        else None if counts.missing_type else False
+        for label, type_names in required_types.items()
+    }
 
 
 def _records(value: object) -> Iterator[dict[str, object]]:
@@ -52,9 +115,24 @@ def _workflow_summary(runs: list[dict[str, object]]) -> dict[str, object]:
 def _delivery_summary(cases: list[dict[str, object]]) -> dict[str, object]:
     totals: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     gaps: list[dict[str, object]] = []
+    audits: list[dict[str, object]] = []
+    required_types = {
+        "填空": {"blank"}, "选择": {"single", "multiple"},
+        "计算": {"compute"}, "证明": {"proof"},
+    }
     for case in cases:
         if case.get("kind") != "generation":
             continue
+        chapters: dict[str, _ChapterCounts] = {}
+
+        def chapter_entry(value: object) -> _ChapterCounts:
+            chapter = value if isinstance(value, dict) else {}
+            chapter_id = chapter.get("id") if isinstance(chapter.get("id"), str) else None
+            key = chapter_id or "__unspecified__"
+            if key not in chapters:
+                chapters[key] = _ChapterCounts(chapter=chapter or None)
+            return chapters[key]
+
         for group in _records(case.get("groups")):
             question_type, difficulty = group.get("type"), group.get("difficulty")
             if not isinstance(question_type, str) or not isinstance(difficulty, str):
@@ -70,6 +148,71 @@ def _delivery_summary(cases: list[dict[str, object]]) -> dict[str, object]:
                     "id": case.get("id"), "type": question_type, "difficulty": difficulty,
                     **group_counts,
                 })
+            chapter = chapter_entry(group.get("target_chapter"))
+            chapter.requested += group_counts.get("requested", 0)
+            chapter.group_delivered += group_counts.get("delivered", 0)
+
+        delivered_questions = list(_records(case.get("questions")))
+        overall = _ChapterCounts(chapter=None)
+        for question in delivered_questions:
+            chapter = chapter_entry(question.get("target_chapter"))
+            chapter.observe(question)
+            overall.observe(question)
+
+        chapter_audits = []
+        named_chapters = [
+            value for key, value in chapters.items() if key != "__unspecified__"
+        ]
+        for value in sorted(
+            chapters.values(),
+            key=lambda item: str((item.chapter or {}).get("title", "")),
+        ):
+            delivered = value.delivered
+            originals = value.original
+            types = value.types
+            type_coverage = _type_coverage(value, required_types)
+            chapter_audits.append({
+                "chapter": value.chapter, "requested": value.requested,
+                "delivered": delivered, "original": originals,
+                "original_ratio": value.original_ratio,
+                "missing_classification_count": value.missing_classification,
+                "minimum_five_pass": delivered >= 5,
+                "original_ratio_pass": value.original_ratio_pass,
+                "type_counts": dict(types), "required_type_coverage": type_coverage,
+                "missing_type_count": value.missing_type,
+                "answer_complete": value.answer_complete,
+            })
+        global_type_coverage = _type_coverage(overall, required_types)
+        all_required_types_covered = (
+            False if False in global_type_coverage.values()
+            else None if None in global_type_coverage.values() else True
+        )
+        chapter_assignment_complete = bool(named_chapters) and "__unspecified__" not in chapters
+        original_ratios_pass = (
+            all(item.original_ratio_pass is True
+                for item in named_chapters)
+            if chapter_assignment_complete and not overall.missing_classification else None
+        )
+        minimums_pass = (
+            all(item.delivered >= 5 for item in named_chapters)
+            if chapter_assignment_complete else None
+        )
+        audits.append({
+            "id": case.get("id"), "delivered": len(delivered_questions),
+            "original": overall.original,
+            "original_ratio": overall.original_ratio,
+            "missing_classification_count": overall.missing_classification,
+            "chapters": chapter_audits,
+            "chapter_assignment_complete": chapter_assignment_complete,
+            "minimum_five_per_chapter_pass": minimums_pass,
+            "original_ratio_per_chapter_pass": original_ratios_pass,
+            "required_type_coverage": global_type_coverage,
+            "all_required_types_covered": all_required_types_covered,
+            "missing_type_count": overall.missing_type,
+            "answer_complete": overall.answer_complete,
+            "missing_answer_evidence_count": overall.missing_answer_evidence,
+            "all_answers_and_analyses_present": overall.answers_present,
+        })
     return {
         "groups": [
             {"type": question_type, "difficulty": difficulty,
@@ -77,6 +220,11 @@ def _delivery_summary(cases: list[dict[str, object]]) -> dict[str, object]:
             for (question_type, difficulty), counts in sorted(totals.items())
         ],
         "gaps": gaps,
+        "criteria": {
+            "minimum_per_chapter": 5, "maximum_original_ratio_per_chapter": 0.30,
+            "required_types": list(required_types),
+        },
+        "case_audits": audits,
     }
 
 

@@ -4,12 +4,60 @@ import asyncio
 import json
 from io import StringIO
 
+import httpx
+import pytest
+
 from app.config import settings
-from app.evaluation.live_app import replay
+from app.evaluation.capture import capture_delivery
+from app.evaluation.live_app import _capture, replay
 from app.evaluation.live_manifest import LiveManifest
 from app.evaluation.run_summary import summarize_run, summarize_stages
 from app.evaluation.schema import EvaluationDataset
 from app.evaluation.scoring import evaluate
+from app.schemas.question import Question
+
+
+@pytest.mark.parametrize("delivery_turn", [1, 2])
+def test_generation_capture_input_contains_only_sent_messages(delivery_turn, isolated_redis):
+    manifest = LiveManifest.model_validate({
+        "version": 1, "approved_data": "public", "documents": {"paper": "paper.md"},
+        "cases": [{
+            "id": "generation", "kind": "generation", "document": "paper",
+            "message": "根据文档出一道填空题", "followups": ["难度你随机决定", "未发送的追问"],
+        }],
+    })
+    spec, = manifest.cases
+    sent_messages = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/chat/sessions":
+            return httpx.Response(201, json={"session_id": "eval-session"})
+        assert request.url.path == "/api/chat/sessions/eval-session/messages"
+        sent_messages.append(json.loads(request.content)["message"])
+        delivered = len(sent_messages) == delivery_turn
+        if delivered:
+            capture_delivery([None], [Question.model_validate({
+                "id": "eval-question", "type": "blank", "stem": "计算 $1+1$。",
+                "answer": "$2$", "analysis": "将两个单位相加得到两个单位。",
+            })])
+        return httpx.Response(200, json={
+            "reply": "已交付" if delivered else "请选择难度",
+            "questions": [], "done": delivered, "batch_id": "eval-batch" if delivered else None,
+            "slot_state": {}, "kind": "reply", "mode": "generate", "mode_changed": False,
+            "suggested_template": None, "confirm": None,
+        })
+
+    async def capture():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://mathcraft-eval.local",
+        ) as client:
+            return await _capture(client, manifest, spec, "eval-bank", "eval-document")
+
+    captured = asyncio.run(capture())
+    expected_messages = [spec.message, *spec.followups][:delivery_turn]
+    assert sent_messages == expected_messages
+    assert captured.input == "\n".join(expected_messages)
+    assert "未发送的追问" not in captured.input
 
 
 def test_live_evaluation_ingests_searches_generates_and_retains_case_failures(
@@ -47,6 +95,7 @@ def test_live_evaluation_ingests_searches_generates_and_retains_case_failures(
     assert search.relevant_chunk_ids == search.retrieval[0].reranked
     question, = generated.delivery.questions
     assert question.candidate_id and question.id != question.candidate_id
+    assert question.type == "single"
     assert generated.trajectory and generated.nominations
     stage_events = [json.loads(line) for line in stages.getvalue().splitlines()]
     assert any(row["case_id"] == "generate" and row["stage_event"]["stage"] == "summary"
@@ -62,3 +111,58 @@ def test_live_evaluation_ingests_searches_generates_and_retains_case_failures(
     assert summary["retrieval"]["reranked"]["mean_recall"] == 1.0
     assert summary["delivery"]["groups"][0]["delivered"] == 1
     assert summary["deepeval"]["question_correctness"]["skipped"] == 1
+    assert summary["deepeval"]["answer_detailedness"]["skipped"] == 1
+
+
+def test_delivery_audit_checks_chapter_counts_sources_types_and_answers():
+    chapter = {"id": "chapter-1", "title": "第一章"}
+    question_types = ["blank", "single", "compute", "proof", "single"]
+    report = {"cases": [{
+        "kind": "generation", "id": "generation",
+        "groups": [{
+            "type": question_type, "difficulty": "中", "requested": 1, "delivered": 1,
+            "missing": 0, "rejected": 0, "target_chapter": chapter,
+        } for question_type in question_types],
+        "questions": [{
+            "type": question_type, "target_chapter": chapter,
+            "classification": "original" if index == 0 else "variant",
+            "has_answer": True, "has_analysis": True,
+        } for index, question_type in enumerate(question_types)],
+    }]}
+
+    audit, = summarize_run(report, [])["delivery"]["case_audits"]
+    chapter_audit, = audit["chapters"]
+    assert chapter_audit["delivered"] == 5
+    assert chapter_audit["original_ratio"] == 0.2
+    assert chapter_audit["minimum_five_pass"] is True
+    assert chapter_audit["original_ratio_pass"] is True
+    assert audit["all_required_types_covered"] is True
+    assert audit["all_answers_and_analyses_present"] is True
+
+    report["cases"][0]["questions"][1]["classification"] = "original"
+    audit, = summarize_run(report, [])["delivery"]["case_audits"]
+    assert audit["chapters"][0]["original_ratio_pass"] is False
+
+
+def test_delivery_audit_does_not_infer_compliance_from_missing_evidence():
+    chapter = {"id": "chapter-1", "title": "第一章"}
+    questions = [{
+        "type": "compute", "target_chapter": chapter,
+        "classification": "variant", "has_answer": True, "has_analysis": True,
+    } for _ in range(5)]
+    questions.append({"classification": None})
+    report = {"cases": [{"id": "legacy", "kind": "generation", "questions": questions}]}
+
+    audit, = summarize_run(report, [])["delivery"]["case_audits"]
+    assert audit["minimum_five_per_chapter_pass"] is None
+    assert audit["original_ratio_per_chapter_pass"] is None
+    assert audit["original_ratio"] is None
+    assert audit["required_type_coverage"]["计算"] is True
+    assert audit["required_type_coverage"]["证明"] is None
+    assert audit["all_required_types_covered"] is None
+    assert audit["all_answers_and_analyses_present"] is None
+
+    questions[-1].update({"type": "compute", "has_answer": False, "has_analysis": True})
+    audit, = summarize_run(report, [])["delivery"]["case_audits"]
+    assert audit["all_required_types_covered"] is False
+    assert audit["all_answers_and_analyses_present"] is False

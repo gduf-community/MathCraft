@@ -92,8 +92,9 @@ def test_real_sdk_replays_captured_qa_and_generation(tmp_path, monkeypatch):
         "answer_relevancy", "faithfulness", "contextual_precision", "contextual_recall",
     }
     assert all(result["status"] == "scored" and result["score"] == 1 for result in scores.values())
-    assert requests.count(frozenset({"steps"})) == 2
+    assert requests.count(frozenset({"steps"})) == 3
     delivered, = generation_report["questions"]
     assert delivered["math_verification"]["status"] == "not_run"
     assert delivered["scores"]["question_correctness"]["score"] == 0.9
+    assert delivered["scores"]["answer_detailedness"]["score"] == 0.9
     assert delivered["scores"]["material_alignment"]["score"] == 0.9

@@ -4,7 +4,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
-from app.schemas.question import OptionItem, QuestionProvenance
+from app.schemas.question import (
+    ChapterReference, Difficulty, OptionItem, QuestionProvenance, QuestionType,
+)
 
 NominationOutcome = Literal["produced", "invalid_output", "filtered", "model_error"]
 ApprovedData = Literal["public", "redacted"]
@@ -58,6 +60,9 @@ class Candidate(Record):
     id: str
     stem: str
     options: list[OptionItem]
+    type: QuestionType | None = None
+    difficulty: Difficulty | None = None
+    target_chapter: ChapterReference | None = None
     classification: Literal["original", "variant", "innovative"] | None
     provenance: QuestionProvenance | None = None
 
@@ -93,6 +98,7 @@ class DeliveryGroup(Record):
     delivered: int
     missing: int
     rejected: int
+    target_chapter: ChapterReference | None = None
 
 
 class Delivery(Record):

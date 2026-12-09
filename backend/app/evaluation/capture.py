@@ -231,6 +231,9 @@ def candidate_snapshot(question: "Question") -> Candidate:
     return Candidate(
         id=question.id, stem=question.stem,
         options=[option.model_copy(deep=True) for option in question.options],
+        type=question.type, difficulty=question.difficulty,
+        target_chapter=question.target_chapter.model_copy(deep=True)
+        if question.target_chapter else None,
         classification=question.classification,
         provenance=question.provenance.model_copy(deep=True) if question.provenance else None,
     )
@@ -257,6 +260,8 @@ def capture_delivery(
             groups=[DeliveryGroup(
                 type=group.type.value, difficulty=group.difficulty.value, requested=group.requested,
                 delivered=group.delivered, missing=group.missing, rejected=sum(group.rejections.values()),
+                target_chapter=group.target_chapter.model_copy(deep=True)
+                if group.target_chapter else None,
             ) for group in groups],
         ))
     except Exception:

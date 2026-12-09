@@ -60,9 +60,21 @@ class DeepEvalJudge:
                 name="Question correctness",
                 criteria=(
                     "Check whether the question satisfies the request, has a well-posed stem, "
-                    "and has a mathematically correct answer and explanatory solution. "
-                    "For questions with options, check that option labels agree with the answer."
+                    "and has a mathematically correct answer. Check that the explanation "
+                    "supports the answer and that option labels agree with it."
                 ), evaluation_params=params, model=self._model, async_mode=False,
+            )
+        elif metric == "answer_detailedness":
+            evaluator = GEval(
+                name="Answer detailedness",
+                criteria=(
+                    "Evaluate whether the reference answer and analysis explain the solution "
+                    "in enough concrete steps for a learner to follow. For fill-in and choice "
+                    "questions, explain how the answer is derived and why the selected answer "
+                    "is correct; for calculations and proofs, show the essential derivation or "
+                    "logical steps. A bare answer or a restatement of the answer is insufficient."
+                ), evaluation_params=[SingleTurnParams.INPUT, SingleTurnParams.ACTUAL_OUTPUT],
+                model=self._model, async_mode=False,
             )
         elif metric == "material_alignment":
             evaluator = GEval(

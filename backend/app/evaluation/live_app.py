@@ -115,24 +115,26 @@ def _published_labels(spec: LiveCase, document_id: str) -> list[str] | None:
 
 async def _chat(
     client: httpx.AsyncClient, spec: LiveCase, bank_id: str, document_id: str,
-) -> None:
+) -> list[str]:
     response = await client.post("/api/chat/sessions", json={
         "bank_id": bank_id, "document_id": document_id,
     })
     _check_response(response, 201)
     session_id = response.json()["session_id"]
+    sent_messages: list[str] = []
     for index, message in enumerate([spec.message, *spec.followups]):
         response = await client.post(f"/api/chat/sessions/{session_id}/messages", json={
             "request_id": str(uuid4()), "message": message,
             "mode": "qa" if spec.kind == "qa" else "generate",
             "source_mode": spec.source_mode if index == 0 else None,
         })
+        sent_messages.append(message)
         _check_response(response, 200)
         reply = ChatMessageResponse.model_validate_json(response.content)
         if reply.error is not None:
             raise RunFailure(reply.error.code)
         if spec.kind == "qa" or reply.batch_id:
-            return
+            return sent_messages
         if reply.original_shortage is not None:
             raise RunFailure("ORIGINAL_SHORTAGE_CONFIRMATION")
     raise RunFailure("GENERATION_NOT_DELIVERED")
@@ -143,6 +145,7 @@ async def _capture(
     document_id: str,
 ) -> EvaluationCase:
     labels = _published_labels(spec, document_id) if spec.kind == "retrieval" else None
+    sent_messages = [spec.message]
     with capture_case(approved_data=manifest.approved_data) as capture:
         if spec.kind == "retrieval":
             response = await client.post(f"/api/banks/{bank_id}/search", json={
@@ -150,10 +153,10 @@ async def _capture(
             })
             _check_response(response, 200)
         else:
-            await _chat(client, spec, bank_id, document_id)
+            sent_messages = await _chat(client, spec, bank_id, document_id)
     try:
         return capture.case(
-            spec.id, spec.kind, "\n".join([spec.message, *spec.followups]),
+            spec.id, spec.kind, "\n".join(sent_messages),
             expected_output=spec.expected_output, relevant_chunk_ids=labels,
         )
     except (ValidationError, ValueError) as exc:

@@ -14,7 +14,7 @@ from app.evaluation.schema import (
 
 Metric = Literal[
     "answer_relevancy", "faithfulness", "contextual_precision", "contextual_recall",
-    "question_correctness", "material_alignment",
+    "question_correctness", "answer_detailedness", "material_alignment",
     "task_completion", "step_efficiency", "turn_relevancy", "knowledge_retention",
     "conversation_completeness",
 ]
@@ -141,6 +141,8 @@ def _generation_report(case: EvaluationCase, judge: Judge | None) -> dict[str, o
         matched = candidates.get(question.candidate_id) if question.candidate_id else None
         context = _context(matched[0].material) if matched else ()
         sample = Sample(case.input, json.dumps({
+            "type": question.type,
+            "difficulty": question.difficulty,
             "stem": question.stem, "options": [option.model_dump() for option in question.options],
             "answer": question.answer, "analysis": question.analysis,
         }, ensure_ascii=False), context, case.expected_output)
@@ -159,12 +161,18 @@ def _generation_report(case: EvaluationCase, judge: Judge | None) -> dict[str, o
             )
         questions.append({
             "candidate_id": question.candidate_id, "question_id": question.id,
+            "type": question.type, "difficulty": question.difficulty,
+            "target_chapter": question.target_chapter.model_dump()
+            if question.target_chapter else None,
             "classification": question.classification, "nomination_captured": matched is not None,
+            "has_answer": bool(question.answer.strip()),
+            "has_analysis": bool(question.analysis.strip()),
             "has_original_provenance": has_original_source,
             "original_matches_extraction": matches_original,
             "math_verification": {"status": "not_run"},
             "scores": {
                 "question_correctness": _score(judge, "question_correctness", sample),
+                "answer_detailedness": _score(judge, "answer_detailedness", sample),
                 "material_alignment": (
                     _score(judge, "material_alignment", sample) if context
                     else _skipped("no_captured_nomination_material")
