@@ -71,6 +71,7 @@ def _prefetch_material(
     bank_id: str, document_id: str, message: str, *, api_key: str | None, user_id: str | None,
     source: RetrievalSource, has_original: bool,
     cancel_check: Callable[[], None] | None,
+    pinned_scope: material_retrieval.MaterialScope | None = None,
 ) -> tuple[material_retrieval.MaterialHits, material_retrieval.MaterialScope | None]:
     sources: tuple[RetrievalSource, ...] = (source,)
     if source == "simplified" and has_original:
@@ -79,7 +80,12 @@ def _prefetch_material(
     def prefetch(check: Callable[[], None]) -> tuple[
         material_retrieval.MaterialHits, material_retrieval.MaterialScope | None,
     ]:
-        scope = material_retrieval.pin_material(bank_id, document_id, user_id=user_id)
+        current = material_retrieval.pin_material(bank_id, document_id, user_id=user_id)
+        if pinned_scope is not None and (
+            pinned_scope.bank_id != bank_id or pinned_scope.document_id != document_id
+        ):
+            raise ValueError("Pinned material does not belong to the requested document")
+        scope = pinned_scope if pinned_scope is not None else current
         initial = _recall(scope, message, sources, check)
         if initial.chunks:
             return initial, scope
@@ -104,8 +110,11 @@ def _prefetch_material(
 
 
 def _context_part(chunk: dict) -> str:
+    from app.services.rag import pdf_context
+
     section = chunk.get("section") or "未分节"
-    return f"【{chunk.get('doc_name') or '文档'} · {section}】\n{chunk.get('text', '')}"
+    return (f"【{chunk.get('doc_name') or '文档'} · {section}】\n{chunk.get('text', '')}"
+            + pdf_context.reference_label(chunk))
 
 
 def _coverage_hint(chunks: list[dict]) -> str:
@@ -153,6 +162,7 @@ def answer_question(
     attachment_context: str = "",
     material_source: RetrievalSource = "simplified",
     has_original: bool = False,
+    pinned_scope: material_retrieval.MaterialScope | None = None,
     make_tools: Callable[
         [Callable[[dict, str], None], material_retrieval.MaterialScope | None], list[FunctionTool],
     ] | None = None,
@@ -188,6 +198,7 @@ def answer_question(
                 bank_id, document_id, message, api_key=api_key, user_id=user_id,
                 source=material_source, has_original=has_original,
                 cancel_check=cancel_check,
+                pinned_scope=pinned_scope,
             )
             chunks = result.chunks
             unavailable = result.incomplete and not chunks

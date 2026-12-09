@@ -1,12 +1,13 @@
 """Recover chapter starts from verified OCR headers without changing source paragraphs."""
 
 import re
+from bisect import bisect_left
 from collections import defaultdict
 from typing import NamedTuple
 
 
 class OcrContentBlock(NamedTuple):
-    """An OCR content block bound to a verified cache and a one-based PDF page."""
+    """A verified-cache OCR block; page zero is an internal marker for unknown location."""
 
     kind: str
     text: str
@@ -19,9 +20,100 @@ class OcrContentBlock(NamedTuple):
         text = self.text
         if self.text_level is not None:
             text = f"{'#' * self.text_level} {text}"
-        if self.kind == "equation":
+        if self.kind == "equation" and not text.strip().startswith("$$"):
             text = f"$$ {text} $$"
         return text
+
+
+def locate_paragraph_pages(
+    paragraphs: list[str], blocks: list[OcrContentBlock],
+) -> dict[int, tuple[int, int]]:
+    """Locate exact ordered passages, retaining unknown blocks as evidence against false matches.
+
+    Only placements shared by the earliest and latest complete alignment between unique
+    anchors are accepted. Ambiguous passages and passages touching unknown pages stay unset.
+    """
+    fragments = [
+        (" ".join(part.split()), block.page if type(block.page) is int and block.page > 0 else 0)
+        for block in blocks
+        for part in re.split(r"\n[ \t]*\n", block.markdown.strip()) if part.strip()
+    ]
+    known_pages = [page for _, page in fragments if page > 0]
+    if not fragments or any(left > right for left, right in zip(known_pages, known_pages[1:])):
+        return {}
+    starts: list[int] = []
+    ends: dict[int, int] = {}
+    offset = 0
+    for index, (text, _) in enumerate(fragments):
+        starts.append(offset)
+        ends[offset + len(text)] = index
+        offset += len(text) + 1
+    stream = " ".join(text for text, _ in fragments)
+    boundaries = {start: index for index, start in enumerate(starts)}
+    cached: dict[str, list[tuple[int, int]]] = {}
+    candidates: list[tuple[int, list[tuple[int, int]]]] = []
+    for number, paragraph in enumerate(paragraphs, 1):
+        key = " ".join(paragraph.split())
+        if key not in cached:
+            matches = []
+            position = stream.find(key)
+            while position >= 0:
+                end = position + len(key)
+                if position in boundaries and end in ends:
+                    matches.append((boundaries[position], ends[end] + 1))
+                position = stream.find(key, position + 1)
+            cached[key] = matches
+        if cached[key]:
+            candidates.append((number, cached[key]))
+    unique = [(number, matches[0]) for number, matches in candidates if len(matches) == 1]
+    following_starts = [len(fragments)] * len(unique)
+    cursor = len(fragments)
+    for index in reversed(range(len(unique))):
+        following_starts[index] = cursor
+        cursor = min(cursor, unique[index][1][0])
+    anchors: list[tuple[int, tuple[int, int]]] = []
+    cursor = 0
+    for index, (number, bounds) in enumerate(unique):
+        if cursor <= bounds[0] and bounds[1] <= following_starts[index]:
+            anchors.append((number, bounds))
+        cursor = max(cursor, bounds[1])
+    located = dict(anchors)
+    anchor_numbers = [number for number, _ in anchors]
+    boundaries = [(0, (0, 0)), *anchors, (len(paragraphs) + 1, (len(fragments), len(fragments)))]
+    groups: list[list[tuple[int, list[tuple[int, int]]]]] = [[] for _ in boundaries[:-1]]
+    for number, matches in candidates:
+        if number in located:
+            continue
+        group = bisect_left(anchor_numbers, number)
+        lower, upper = boundaries[group][1][1], boundaries[group + 1][1][0]
+        bounded = [match for match in matches if lower <= match[0] and match[1] <= upper]
+        if bounded:
+            groups[group].append((number, bounded))
+    for group, passages in enumerate(groups):
+        earliest: dict[int, tuple[int, int]] = {}
+        latest: dict[int, tuple[int, int]] = {}
+        cursor = boundaries[group][1][1]
+        for number, matches in passages:
+            index = bisect_left(matches, (cursor, -1))
+            if index == len(matches):
+                break
+            earliest[number] = matches[index]
+            cursor = matches[index][1]
+        else:
+            cursor = boundaries[group + 1][1][0]
+            for number, matches in reversed(passages):
+                match = next((match for match in reversed(matches) if match[1] <= cursor), None)
+                if match is None:
+                    break
+                latest[number] = match
+                cursor = match[0]
+            else:
+                located.update({number: bounds for number, bounds in earliest.items()
+                                if latest[number] == bounds})
+    return {
+        number: (fragments[start][1], fragments[end - 1][1])
+        for number, (start, end) in located.items() if all(page > 0 for _, page in fragments[start:end])
+    }
 
 
 _HEADING = re.compile(r"^#{1,6}\s+")

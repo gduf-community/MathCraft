@@ -130,3 +130,46 @@ async def run_bounded(
                 pending.cancel()
     finally:
         stop.set()
+
+
+def run_bounded_sync(
+    operation: Callable[[Callable[[], None]], _T], *,
+    timeout: float, cancel_check: Callable[[], None] | None,
+) -> _T:
+    """Use the same bounded workers and deadline when preparing synchronous agent input."""
+    deadline = monotonic() + timeout
+    stop = Event()
+
+    def check() -> None:
+        check_cancellation(cancel_check)
+        if stop.is_set():
+            raise GenerationCanceled()
+        if monotonic() >= deadline:
+            raise TimeoutError
+
+    def work() -> _T:
+        check()
+        result = operation(check)
+        check()
+        return result
+
+    while not _search_slots.acquire(timeout=_POLL_SECONDS):
+        check()
+    try:
+        check()
+        worker = _search_pool.submit(copy_context().run, work)
+    except BaseException:
+        _search_slots.release()
+        raise
+    worker.add_done_callback(lambda _: _search_slots.release())
+    try:
+        while True:
+            check()
+            try:
+                return worker.result(timeout=min(_POLL_SECONDS, deadline - monotonic()))
+            except TimeoutError:
+                if worker.done():
+                    return worker.result()
+    finally:
+        stop.set()
+        worker.cancel()

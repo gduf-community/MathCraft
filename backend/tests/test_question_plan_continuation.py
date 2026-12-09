@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import User
+from app.models import Bank, BankMember, Document, User
 from app.models.chat import ChatSession
 from app.models.question import Question as SavedQuestion
 from app.schemas.question import (
@@ -24,6 +24,9 @@ from app.services.rag.original_source import SourceExercise, original_candidate_
 from app.services.rag.skills import ChatContext
 from sdk_model_support import question_strategy_state
 from test_chat_modes import chat_context as chat_context
+
+
+pytestmark = pytest.mark.usefixtures("client")
 
 
 CHAPTER = ChapterReference(id="chapter-1", title="第一章 导数")
@@ -52,8 +55,23 @@ def _question(identifier="candidate-1", *, chapter=CHAPTER):
 
 
 def _context(db, slots=None):
+    user = db.get(User, "user")
+    if user is None:
+        user = User(id="user", account="continuation-teacher", password_hash="fake-unused-hash",
+                    role="teacher", identity="教师", display_name="续跑教师")
+        db.add(user)
+        db.flush()
+        db.add(Bank(id="bank", name="续跑题库", code="CONTINUATION", creator_id=user.id))
+        db.flush()
+        db.add_all([
+            BankMember(id="continuation-member", bank_id="bank", user_id=user.id, role="creator"),
+            Document(id="doc", bank_id="bank", name="教材.md", format="MD", size_bytes=1,
+                     storage_path="synthetic-unused.md", status="ready", uploader_id=user.id,
+                     original_version="v1"),
+        ])
+        db.commit()
     return ChatContext(
-        db=db, user=User(id="user"),
+        db=db, user=user,
         session=ChatSession(id="session", bank_id="bank", document_id="doc"),
         doc_name="教材", message="继续补足", history=[], slot_state=slots or {},
         existing_stems=[], api_key=None, hyde_text=None, images=[],

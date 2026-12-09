@@ -1346,6 +1346,9 @@ def _solve_all(
         return set()
 
     def run(q: Question) -> tuple[Question, Question, bool]:
+        from app.services.rag import pdf_context
+
+        pdf_context.focus_question(q.provenance)
         candidate = q.model_copy(deep=True)
         try:
             return q, candidate, run_checked(
@@ -1680,6 +1683,9 @@ def _review_candidate(
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
 ) -> _CandidateResult:
     """候选及其唯一一次修订共用验收链。"""
+    from app.services.rag import pdf_context
+
+    pdf_context.focus_question(question.provenance)
     candidate = question.model_copy(deep=True)
     scope = params.scope
     if not chapter_evidence_matches(

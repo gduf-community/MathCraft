@@ -2,6 +2,8 @@
 
 基于 FastAPI、SQLAlchemy、Alembic、SQLite、Redis 和 Chroma，提供账号与权限、题库文档、混合检索、出题、组卷、作答及批卷接口。ASGI 入口为 `app.main:app`。
 
+教材 PDF 入库保留来源页范围与版本身份。内部 Agent 工具可按已读引用渲染原页，用于核对 OCR 公式；命题、审核和重试共用本轮依据。工具需要对话模型支持图像，不新增用户原页预览接口，详见[扫描 PDF 策略](../docs/design/扫描PDF云端OCR策略.md)。
+
 ## 目录结构
 
 ```text

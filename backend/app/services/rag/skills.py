@@ -1,5 +1,5 @@
 """按已确认的产品模式分发到出题、知识答疑或数据管理工作流；兼容旧创新会话。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Callable
 
@@ -48,6 +48,9 @@ class ChatContext:
     task_id: str = ""
     check_access: Callable[[], None] | None = None
     image_filenames: tuple[str, ...] = ()
+    pdf_evidence: list[dict] = field(default_factory=list)
+    on_pdf_evidence: Callable[[list[dict]], None] | None = None
+    restoring_pdf_evidence: bool = False
 
     @property
     def resuming_originals(self) -> bool:
@@ -116,6 +119,7 @@ def run_qa(ctx: ChatContext) -> dict:
     from app.services.rag.llm import LLMError, friendly_error
     from app.services.rag.qa import answer_question
     from app.services.rag.sdk_tools import material_tools
+    from app.services.rag import material_retrieval, pdf_context
 
     attachment_context = (
         ctx.attachment_context.text if isinstance(ctx.attachment_context, AttachmentContext)
@@ -127,16 +131,28 @@ def run_qa(ctx: ChatContext) -> dict:
             raise ChatCanceled()
 
     try:
-        reply = run_checked(
-            check, answer_question,
-            ctx.session.bank_id, ctx.session.document_id, ctx.message,
-            ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
-            mode="qa", doc_name=ctx.doc_name, cancel_check=check,
-            images=ctx.images, attachment_context=attachment_context, material_source=ctx.qa_source,
-            image_filenames=ctx.image_filenames,
-            user_id=ctx.user.id if ctx.user else None,
-            has_original=ctx.has_original, make_tools=partial(material_tools, ctx),
+        check()
+        scope = material_retrieval.pin_material(
+            ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
         )
+        if ctx.restoring_pdf_evidence:
+            scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
+        with pdf_context.use_material(
+            scope, ctx.user.id, check,
+            saved=ctx.pdf_evidence if ctx.restoring_pdf_evidence else [],
+            on_change=ctx.on_pdf_evidence,
+        ):
+            reply = run_checked(
+                check, answer_question,
+                ctx.session.bank_id, ctx.session.document_id, ctx.message,
+                ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
+                mode="qa", doc_name=ctx.doc_name, cancel_check=check,
+                images=ctx.images, attachment_context=attachment_context,
+                material_source=ctx.qa_source, image_filenames=ctx.image_filenames,
+                user_id=ctx.user.id if ctx.user else None,
+                has_original=ctx.has_original, make_tools=partial(material_tools, ctx),
+                pinned_scope=scope,
+            )
     except ChatCanceled:
         raise
     except GenerationCanceled as exc:

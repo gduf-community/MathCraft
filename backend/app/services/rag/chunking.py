@@ -13,6 +13,7 @@
 每个 chunk 携带元信息（chunk_type / section），供原题数量统计使用。
 """
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from app.config import settings
@@ -40,58 +41,105 @@ class Chunk:
     meta: dict = field(default_factory=dict)
 
 
+def source_page_range(meta: Mapping[str, object]) -> tuple[int, int] | None:
+    """Return only complete, positive one-based PDF page bounds, including legacy pages."""
+    start, end = meta.get("original_page_start"), meta.get("original_page_end")
+    if start is None and end is None:
+        start = end = meta.get("page")
+    if type(start) is int and type(end) is int and 1 <= start <= end:
+        return start, end
+    return None
+
+
+@dataclass(frozen=True)
+class _SourceText:
+    text: str
+    pages: tuple[int, int] | None
+
+
+def _source_meta(meta: dict, parts: list[_SourceText]) -> dict:
+    result = dict(meta)
+    for key in ("page", "original_page_start", "original_page_end"):
+        result.pop(key, None)
+    bounds = [part.pages for part in parts if part.text.strip()]
+    if bounds and all(bound is not None for bound in bounds):
+        known = [bound for bound in bounds if bound is not None]
+        start, end = min(bound[0] for bound in known), max(bound[1] for bound in known)
+        result.update(original_page_start=start, original_page_end=end)
+        if start == end:
+            result["page"] = start
+    return result
+
+
+def _source_lines(blocks: list[ParsedBlock]) -> list[_SourceText]:
+    return [
+        _SourceText(line.strip(), source_page_range(block.meta))
+        for block in blocks for line in block.text.splitlines() if line.strip()
+    ]
+
+
 def _looks_like_exam(blocks: list[ParsedBlock]) -> bool:
     hits = sum(1 for b in blocks for line in b.text.splitlines() if QUESTION_NO.match(line))
     return hits >= QUESTION_NO_MIN_HITS
 
 
-def _split_long(text: str) -> list[str]:
+def _split_long(text: str) -> list[tuple[str, int, int]]:
     """超长块滑窗切分，带 overlap。"""
     size, overlap = settings.chunk_size, settings.chunk_overlap
     if len(text) <= size:
-        return [text]
+        return [(text, 0, len(text))]
     parts = []
     step = size - overlap
     for i in range(0, len(text), step):
-        piece = text[i : i + size].strip()
+        raw = text[i : i + size]
+        piece = raw.strip()
         if len(piece) > overlap // 2:
-            parts.append(piece)
+            start = i + len(raw) - len(raw.lstrip())
+            parts.append((piece, start, start + len(piece)))
         if i + size >= len(text):
             break
     return parts
 
 
-def _flush(chunks: list[Chunk], buf: list[str], meta: dict) -> None:
+def _flush(chunks: list[Chunk], buf: list[_SourceText], meta: dict) -> None:
     if buf:
-        text = "\n".join(buf).strip()
+        raw = "\n".join(part.text for part in buf)
+        text = raw.strip()
         if text:
             # 过滤答案区溢出产生的无意义碎块
             if len(text) >= 10 or not chunks:
-                for piece in _split_long(text):
-                    chunks.append(Chunk(text=piece, meta=dict(meta)))
+                intervals = []
+                offset = -(len(raw) - len(raw.lstrip()))
+                for part in buf:
+                    intervals.append((offset, offset + len(part.text), part))
+                    offset += len(part.text) + 1
+                for piece, start, end in _split_long(text):
+                    sources = [part for left, right, part in intervals if left < end and start < right]
+                    chunks.append(Chunk(text=piece, meta=_source_meta(meta, sources)))
         buf.clear()
 
 
 def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
-    lines = [ln.strip() for b in blocks for ln in b.text.splitlines() if ln.strip()]
+    lines = _source_lines(blocks)
     chunks: list[Chunk] = []
-    cur: list[str] = []
+    cur: list[_SourceText] = []
     cur_meta: dict = {"chunk_type": "question", "section": ""}
     in_answer = False
-    answer_buf: list[str] = []
+    answer_buf: list[_SourceText] = []
     # 当前块以大题标题开头时，第一道题直接并入该块，标题作为上下文
     cur_is_section = False
 
-    for line in lines:
+    for part in lines:
+        line = part.text
         if ANSWER_START.match(line):
             _flush(chunks, cur, cur_meta)
             cur_is_section = False
             in_answer = True
-            answer_buf.append(line)
+            answer_buf.append(part)
             continue
         if in_answer:
-            answer_buf.append(line)
-            if sum(len(x) for x in answer_buf) > settings.chunk_size:
+            answer_buf.append(part)
+            if sum(len(x.text) for x in answer_buf) > settings.chunk_size:
                 _flush(chunks, answer_buf, {"chunk_type": "answer", "section": "参考答案"})
             continue
         if QUESTION_NO.match(line):
@@ -103,7 +151,7 @@ def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
             _flush(chunks, cur, cur_meta)
             cur_meta = {"chunk_type": "question", "section": line}
             cur_is_section = True
-        cur.append(line)
+        cur.append(part)
 
     _flush(chunks, cur, cur_meta)
     _flush(chunks, answer_buf, {"chunk_type": "answer", "section": "参考答案"})
@@ -113,7 +161,7 @@ def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
 def _chunk_generic(blocks: list[ParsedBlock]) -> list[Chunk]:
     """通用模式：块按顺序聚合到 chunk_size，保留元信息前缀。"""
     chunks: list[Chunk] = []
-    buffer: list[str] = []
+    buffer: list[_SourceText] = []
     length = 0
     cur_meta: dict = {"chunk_type": "general", "section": ""}
     for b in blocks:
@@ -127,14 +175,16 @@ def _chunk_generic(blocks: list[ParsedBlock]) -> list[Chunk]:
             prefix = f"[第{page}页] "
         text = prefix + b.text
         if length + len(text) > settings.chunk_size and buffer:
-            chunks.append(Chunk(text="\n".join(buffer).strip(), meta=dict(cur_meta)))
-            tail = buffer[-1][-settings.chunk_overlap :] if settings.chunk_overlap else ""
-            buffer = [tail] if tail else []
+            chunks.append(Chunk(text="\n".join(part.text for part in buffer).strip(),
+                                meta=_source_meta(cur_meta, buffer)))
+            tail = buffer[-1].text[-settings.chunk_overlap :] if settings.chunk_overlap else ""
+            buffer = [_SourceText(tail, buffer[-1].pages)] if tail else []
             length = len(tail)
-        buffer.append(text)
+        buffer.append(_SourceText(text, source_page_range(b.meta)))
         length += len(text)
     if buffer:
-        chunks.append(Chunk(text="\n".join(buffer).strip(), meta=dict(cur_meta)))
+        chunks.append(Chunk(text="\n".join(part.text for part in buffer).strip(),
+                            meta=_source_meta(cur_meta, buffer)))
     return [c for c in chunks if c.text]
 
 
@@ -144,14 +194,15 @@ def _chunk_by_headings(blocks: list[ParsedBlock]) -> list[Chunk]:
     章标题（##）作为其后各节的上下文前缀；目录区域整体跳过；
     超长节内部用滑窗兜底，保证单节内容完整地落在同一个或相邻 chunk 中。
     """
-    lines = [ln.strip() for b in blocks for ln in b.text.splitlines() if ln.strip()]
+    lines = _source_lines(blocks)
     chunks: list[Chunk] = []
-    cur: list[str] = []
+    cur: list[_SourceText] = []
     cur_section = ""
     chapter = ""  # 最近一级标题（## 章），作为节的上下文前缀
     in_toc = False
 
-    for line in lines:
+    for part in lines:
+        line = part.text
         if HEADING_TOC.match(line):
             _flush(chunks, cur, {"chunk_type": "general", "section": cur_section})
             in_toc = True
@@ -165,14 +216,14 @@ def _chunk_by_headings(blocks: list[ParsedBlock]) -> list[Chunk]:
             _flush(chunks, cur, {"chunk_type": "general", "section": cur_section})
             chapter = line
             cur_section = line
-            cur = [line]
+            cur = [part]
             continue
         if HEADING_H3.match(line):
             _flush(chunks, cur, {"chunk_type": "general", "section": cur_section})
             cur_section = f"{chapter} · {line}" if chapter else line
-            cur = [line]
+            cur = [part]
             continue
-        cur.append(line)
+        cur.append(part)
 
     _flush(chunks, cur, {"chunk_type": "general", "section": cur_section})
     return chunks

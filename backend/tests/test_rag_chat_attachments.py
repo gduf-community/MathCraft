@@ -228,18 +228,27 @@ def test_attachment_exclusions_survive_selector_outage(client, db, monkeypatch, 
     assert ("EXTRA-SOURCE" in context) == ("att-extra" not in excluded)
 
 
-def test_qa_sends_documents_with_images_and_reports_answer_model_failure(monkeypatch):
+def test_qa_sends_documents_with_images_and_reports_answer_model_failure(monkeypatch, resources, db):
     image = "data:image/png;base64,Zml4dHVyZQ=="
+    user = db.get(User, resources["owner"])
+    session = db.get(ChatSession, resources["session_id"])
+    assert user is not None and session is not None
     context = skills.ChatContext(
-        db=None, user=None, session=ChatSession(bank_id="bank", document_id="doc"),
+        db=db, user=user, session=session,
         doc_name="知识库.pdf", message="解释图片和附件中的公式", history=[], slot_state={},
         existing_stems=None, api_key=None, hyde_text=None, images=[image],
         progress_cb=lambda *args: None, cancel_check=lambda: False,
         attachment_context="附件中的公式 grounding marker",
     )
-    monkeypatch.setattr(qa, "_prefetch_material", lambda *a, **kw: (
-        qa.material_retrieval.MaterialHits(None, []), None,
-    ))
+    def prefetch(bank_id, document_id, *args, **kwargs):
+        assert (bank_id, document_id) == (session.bank_id, session.document_id)
+        assert kwargs["user_id"] == user.id
+        assert kwargs["pinned_scope"] == qa.material_retrieval.MaterialScope(
+            session.bank_id, session.document_id,
+        )
+        return qa.material_retrieval.MaterialHits(None, []), None
+
+    monkeypatch.setattr(qa, "_prefetch_material", prefetch)
 
     def answer(messages, **kwargs):
         content = messages[-1]["content"]

@@ -32,7 +32,7 @@ from app.services.parsing.base import get_parser
 from app.services.parsing.markdown import HEADING
 from app.services.rag import chapter_material, embeddings, fts, vectorstore
 from app.services.rag.chunking import (
-    ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO, Chunk, chunk_blocks,
+    ANSWER_START, SECTION_NO, SOURCE_QUESTION_NO, Chunk, chunk_blocks, source_page_range,
 )
 from app.services.rag.tokenizer import tokenize
 from app.services.rag_runtime import current_snapshot, with_snapshot
@@ -390,6 +390,7 @@ def _ocr_heading_level(level: int, title: str, headings: list[tuple[int, str]]) 
 def _ordered_markdown_chunks(
     markdown: str, pages: dict[str, int] | None = None, *, ocr: bool = False,
     chapter_starts: dict[int, str] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> list[Chunk]:
     """按 Markdown 正文顺序保存段落和标题，只有明确对应的段落补充页码。"""
     chunks: list[Chunk] = []
@@ -446,13 +447,23 @@ def _ordered_markdown_chunks(
         elif SECTION_NO.match(lines[0]) or SOURCE_QUESTION_NO.match(lines[0]):
             chunk_type = "question"
         key = " ".join(block.split())
-        page = pages.get(key) if pages and occurrences[key] == 1 else None
+        if paragraph_pages is not None:
+            location = paragraph_pages.get(paragraph)
+            bounds = source_page_range({
+                "original_page_start": location[0], "original_page_end": location[1],
+            }) if location is not None else None
+            page = bounds[0] if bounds and bounds[0] == bounds[1] else None
+        else:
+            page = pages.get(key) if pages and occurrences[key] == 1 else None
+            bounds = source_page_range({"page": page})
         meta = {
             "section": (" / " if ocr else " > ").join(title for _, title in headings),
             "paragraph": paragraph,
             "page": page,
             "chunk_type": chunk_type,
         }
+        if bounds is not None:
+            meta.update(original_page_start=bounds[0], original_page_end=bounds[1])
         chunks.append(Chunk(block.strip(), meta))
     return chunks
 
@@ -532,6 +543,20 @@ def _publish_source(
                 json.dumps(chapter_contents, ensure_ascii=False) if chapter_contents else None
             )
             doc.original_error = None
+            original = original_upload_path(doc)
+            pdf_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
+            if pdf_path.suffix.lower() == ".pdf" and pdf_path.is_file():
+                from app.services.rag.pdf_pages import (
+                    PdfIdentityConflict, PdfIdentityUnavailable, publish_pdf_identity,
+                )
+
+                if not doc.original_sha256:
+                    raise PdfIdentityUnavailable("Parsed PDF identity is unavailable")
+                snapshot = publish_pdf_identity(doc.id, version, pdf_path)
+                if snapshot.sha256 != doc.original_sha256:
+                    raise PdfIdentityConflict("Parsed PDF digest does not match snapshot")
+                if doc.page_count is not None and snapshot.page_count != doc.page_count:
+                    raise PdfIdentityConflict("Parsed PDF page count does not match snapshot")
         if shared or source == "simplified":
             doc.simplified_version = version
             doc.simplified_error = None
@@ -564,7 +589,7 @@ def _simplified_chunks(
     original: list[Chunk], original_version: str | None, paragraph_count: int,
 ) -> list[Chunk]:
     """为简化正文附加原文段落范围及可验证的物理页码。"""
-    pages = {chunk.meta["paragraph"]: chunk.meta.get("page") for chunk in original}
+    pages = {chunk.meta["paragraph"]: source_page_range(chunk.meta) for chunk in original}
     effective = {
         chunk.meta["paragraph"] for chunk in original
         if knowledge_simplify.has_effective_content(chunk.text)
@@ -589,11 +614,11 @@ def _simplified_chunks(
         ):
             raise knowledge_simplify.SimplifyContentError("summary source range invalid")
         located_pages = [
-            page for i in range(start, end + 1) if isinstance(page := pages.get(i), int)
+            bounds for i in range(start, end + 1) if (bounds := pages.get(i)) is not None
         ]
         if len(located_pages) == end - start + 1:
-            chunk.meta["original_page_start"] = min(located_pages)
-            chunk.meta["original_page_end"] = max(located_pages)
+            chunk.meta["original_page_start"] = min(bounds[0] for bounds in located_pages)
+            chunk.meta["original_page_end"] = max(bounds[1] for bounds in located_pages)
         chunk.meta.update(
             original_source_version=original_version,
             original_paragraph_start=start, original_paragraph_end=end,
@@ -634,9 +659,12 @@ def _cached_simplified(
 def _publish_scanned_sources(
     db: Session, doc: Document, markdown: str, pages: dict[str, int], deepseek_api_key: str | None,
     *, original_only: bool, chapter_starts: dict[int, str] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> None:
+    from app.services.rag.pdf_pages import PdfIdentityConflict, PdfIdentityUnavailable
+
     original = _ordered_markdown_chunks(
-        markdown, pages, ocr=True, chapter_starts=chapter_starts,
+        markdown, pages, ocr=True, chapter_starts=chapter_starts, paragraph_pages=paragraph_pages,
     )
     previous_original_error = doc.original_error
     original_version = None
@@ -649,7 +677,7 @@ def _publish_scanned_sources(
         original_version = _publish_source(
             db, doc, original, "original", chapter_contents=contents,
         )
-    except _IngestionStopped:
+    except (_IngestionStopped, PdfIdentityConflict, PdfIdentityUnavailable):
         raise
     except Exception as exc:
         _require_ingestion(db, doc.id, lock=True)
@@ -731,6 +759,7 @@ def _publish_simplified_source(
 def _read_document_ocr_cache(
     doc: Document,
     *, content_blocks: list[ocr_structure.OcrContentBlock] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> tuple[Path, tuple[str, int, dict[str, int]] | None]:
     ocr_root = settings.ocr_path().resolve()
     result_dir = ocr_root / doc.id
@@ -738,7 +767,7 @@ def _read_document_ocr_cache(
         return result_dir, None
     return result_dir, mineru.read_cached_without_pdf(
         result_dir, page_count=doc.page_count, source_sha256=doc.original_sha256,
-        content_blocks=content_blocks,
+        content_blocks=content_blocks, paragraph_pages=paragraph_pages,
     )
 
 
@@ -755,7 +784,8 @@ def _retry_simplified(db: Session, doc: Document, deepseek_api_key: str | None) 
     )
     original = _ordered_markdown_chunks(markdown, ocr=True, chapter_starts=chapter_starts)
     published = db.execute(
-        select(DocumentChunk.paragraph, DocumentChunk.text, DocumentChunk.page)
+        select(DocumentChunk.paragraph, DocumentChunk.text, DocumentChunk.page,
+               DocumentChunk.original_page_start, DocumentChunk.original_page_end)
         .where(
             DocumentChunk.document_id == doc.id,
             DocumentChunk.source_version == original_version,
@@ -769,6 +799,8 @@ def _retry_simplified(db: Session, doc: Document, deepseek_api_key: str | None) 
         raise AppError("SIMPLIFY_INPUT_UNAVAILABLE", _SIMPLIFY_INPUT_ERROR, 409)
     for chunk, row in zip(original, published, strict=True):
         chunk.meta["page"] = row.page
+        chunk.meta.update(original_page_start=row.original_page_start,
+                          original_page_end=row.original_page_end)
     _publish_simplified_source(
         db, doc, markdown, original, original_version, deepseek_api_key,
         chapter_starts=chapter_starts,
@@ -791,16 +823,6 @@ def _native_chunks(file_path: Path) -> tuple[list[Chunk], list[str] | None]:
     if suffix in (".docx", ".txt", ".md", ".markdown"):
         for paragraph, chunk in enumerate(chunks, start=1):
             chunk.meta.setdefault("paragraph", paragraph)
-    if suffix != ".pdf":
-        return chunks, contents
-    # 仅当切片文字唯一对应某一页时提供页码。跨页切片的正文仍可检索。
-    by_page = {int(block.meta["page"]): " ".join(block.text.split()) for block in blocks}
-    for chunk in chunks:
-        clean = re.sub(r"\[第\d+页\]\s*", "", chunk.text)
-        normalized = " ".join(clean.split())
-        matches = [page for page, text in by_page.items() if normalized and normalized in text]
-        if len(matches) == 1:
-            chunk.meta["page"] = matches[0]
     return chunks, contents
 
 
@@ -888,6 +910,7 @@ def _ingest_original(
     *, original_only: bool,
 ) -> None:
     content_blocks: list[ocr_structure.OcrContentBlock] = []
+    paragraph_pages: dict[int, tuple[int, int]] = {}
     original = original_upload_path(doc)
     file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
     missing_pdf = (original is None and is_scanned_artifact(doc)) or (
@@ -895,7 +918,9 @@ def _ingest_original(
         and (doc.is_scanned or doc.text_source == "ocr")
     )
     if missing_pdf:
-        result_dir, cached = _read_document_ocr_cache(doc, content_blocks=content_blocks)
+        result_dir, cached = _read_document_ocr_cache(
+            doc, content_blocks=content_blocks, paragraph_pages=paragraph_pages,
+        )
         if cached is None:
             raise AppError(
                 "SOURCE_FILE_UNAVAILABLE", "原始 PDF 已不存在，且没有通过校验的全文 OCR 缓存",
@@ -906,6 +931,13 @@ def _ingest_original(
     elif not file_path.is_file():
         raise AppError("SOURCE_FILE_UNAVAILABLE", "源文件不存在", 409)
     elif file_path.suffix.lower() == ".pdf":
+        from app.services.rag.pdf_pages import PdfIdentityConflict
+
+        with file_path.open("rb") as pdf:
+            source_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
+        if doc.original_sha256 and source_sha256 != doc.original_sha256:
+            raise PdfIdentityConflict("Source PDF digest does not match uploaded PDF")
+        doc.original_sha256 = source_sha256
         doc.is_scanned, doc.page_count = mineru.detect_scanned_pdf(file_path)
     else:
         doc.is_scanned, doc.page_count = False, None
@@ -915,10 +947,8 @@ def _ingest_original(
                                                  mineru_token)
             pages = mineru.markdown_page_lookup(
                 file_path, result_dir, doc.page_count or 0, content_blocks=content_blocks,
+                paragraph_pages=paragraph_pages,
             )
-            if doc.original_sha256 is None:
-                with file_path.open("rb") as pdf:
-                    doc.original_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
         doc.original_name = original_document_name(doc)
         _set_stage(db, doc, "chunking", "OCR 完成，正在整理原文", 45, ocr_status="done",
                    text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
@@ -927,6 +957,7 @@ def _ingest_original(
             chapter_starts=ocr_structure.recover_chapter_starts(
                 knowledge_simplify.markdown_paragraphs(markdown), content_blocks,
             ),
+            paragraph_pages=paragraph_pages,
         )
     else:
         _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",

@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db import SessionLocal
 from app.schemas.question import QuestionRequest
 from app.services.generation import validate_resources
-from app.services.rag import llm, material_retrieval, sdk_runtime
+from app.services.rag import llm, material_retrieval, pdf_context, sdk_runtime
 from app.services.rag.chat_attachment_context import AttachmentContext, attachment_reference_section
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag.prompts import QUESTION_PLANNING_SYSTEM
@@ -53,11 +53,12 @@ def material_tools(
         bank_id, document_id, user_id = ctx.session.bank_id, ctx.session.document_id, ctx.user.id
         selected = scope_provider() if scope_provider is not None else pinned_scope
         if selected is None:
-            return material_retrieval.pin_material(bank_id, document_id, user_id=user_id)
+            selected = material_retrieval.pin_material(bank_id, document_id, user_id=user_id)
         if (selected.bank_id, selected.document_id) != (bank_id, document_id):
             raise ValueError("Pinned material does not belong to the conversation")
         with SessionLocal() as db:
             validate_resources(db, user_id, bank_id, document_id)
+        pdf_context.set_scope(selected)
         return selected
 
     @function_tool(failure_error_function=None)
@@ -98,6 +99,7 @@ def material_tools(
             excerpts.append({"text": text, "document": hit.get("doc_name"), "page": hit.get("page"),
                              "paragraph": hit.get("paragraph"), "section": hit.get("section"),
                              "source": source, "version": result.version})
+            excerpts[-1].update(pdf_context.reference(hit))
             if include_chunk_ids and hit.get("chunk_id"):
                 excerpts[-1]["chunk_id"] = hit["chunk_id"]
             if on_read:
@@ -130,7 +132,12 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     from app.services.rag.chat_flow import _with_document_scope
     from app.services.rag.slots import merge_slots
 
-    facts = prepare_planning_context(ctx)
+    retry_scope = None
+    if ctx.restoring_pdf_evidence and ctx.pdf_evidence:
+        retry_scope = pdf_context.restored_scope(material_retrieval.pin_material(
+            ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+        ), ctx.pdf_evidence)
+    facts = prepare_planning_context(ctx, pinned_scope=retry_scope)
     from dataclasses import replace
 
     migration_error = None
@@ -149,6 +156,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         nonlocal pinned, restoring_previous
         if action != "new" or not restoring_previous:
             return False
+        pdf_context.reset_evidence()
         fresh = replace(ctx, slot_state=prepare_planning_state(ctx.slot_state, new_task=True))
         facts.clear()
         facts.update(prepare_planning_context(fresh, force_catalog=True))
@@ -156,6 +164,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             ctx.session.bank_id, ctx.session.document_id,
             facts.get("original_version"), facts.get("simplified_version"),
         )
+        pdf_context.set_scope(pinned)
         restoring_previous = False
         return True
 

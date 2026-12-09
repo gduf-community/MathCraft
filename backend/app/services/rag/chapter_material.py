@@ -579,6 +579,8 @@ def read_original_paragraphs(
     cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """Page through real paragraph coordinates, headings and pages of a pinned original."""
+    from app.services.rag import pdf_context
+
     check_cancellation(cancel_check)
     if not scope.original_version:
         raise ValueError("没有可读取的固定原文版本")
@@ -597,6 +599,7 @@ def read_original_paragraphs(
             "paragraph": position, "pages": list(dict.fromkeys(row.get("page") for row in blocks)),
             "sections": list(dict.fromkeys(row.get("section", "") for row in blocks)),
             "text": "\n".join(row["text"] for row in blocks)[:6000],
+            "pdf_references": [pdf_context.reference(row) for row in blocks],
         })
     return {"original_version": scope.original_version, "paragraphs": excerpts,
             "next_paragraph": positions[limit] if len(positions) > limit else None,

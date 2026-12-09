@@ -1,12 +1,15 @@
 """Verify Chat Completions policies against the actual SDK HTTP payload."""
 
+import asyncio
 import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore, Event
+from types import ModuleType
 
 import httpx
 import pytest
-from agents import function_tool, get_current_trace
+from agents import ToolOutputImage, ToolOutputText, function_tool, get_current_trace
 
 from app.services.generation_cancellation import GenerationCanceled
 from app.services.rag import llm, memory, qa, sdk_runtime
@@ -16,6 +19,19 @@ from app.services.run_events import AgentMetadataClient
 _OFFICIAL = "https://api.openai.com/v1"
 _COMPATIBLE = "https://api.openai.com.gateway.invalid/v1"
 _ANSWER = {"related": True, "answer": "The answer is 4.", "coverage": "Arithmetic"}
+
+
+@pytest.fixture(autouse=True)
+def pdf_context(monkeypatch):
+    """Keep runtime tests independent of PDF storage and context setup."""
+    module = ModuleType("app.services.rag.pdf_context")
+    monkeypatch.setattr(
+        module, "prepare_agent", lambda name, instructions, inputs, tools: (
+            instructions, inputs, tools,
+        ), raising=False,
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
 
 
 @pytest.fixture
@@ -504,3 +520,327 @@ def test_terminal_tool_is_rejected_with_other_parallel_calls_before_execution(wi
             [deliver, read_catalog], terminal_tools=["deliver"],
         )
     assert actions == []
+
+
+@pytest.mark.parametrize("url", [_OFFICIAL, _COMPATIBLE])
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_tool_images_reach_api_after_all_parallel_receipts_once(wire, url, json_mode):
+    calls = []
+    started = set()
+    both_started = asyncio.Event()
+    images = [f"data:image/png;base64,fixture{i}" for i in range(3)]
+
+    async def rendezvous(name):
+        started.add(name)
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2)
+
+    @function_tool(failure_error_function=None)
+    async def read_page() -> list[ToolOutputText | ToolOutputImage]:
+        """Read a page with source metadata and two images."""
+        await rendezvous("page")
+        return [
+            ToolOutputText(text="document=fixture; version=1; page=3"),
+            ToolOutputImage(image_url=images[0], detail="low"),
+            ToolOutputImage(image_url=images[1], detail="high"),
+        ]
+
+    @function_tool(failure_error_function=None)
+    async def read_diagram() -> ToolOutputImage:
+        """Read an image-only diagram."""
+        await rendezvous("diagram")
+        return ToolOutputImage(image_url=images[2])
+
+    @function_tool(failure_error_function=None)
+    def read_text() -> str:
+        """Read another excerpt in a later round."""
+        return "additional excerpt"
+
+    def handler(request, body):
+        calls.append(body)
+        if len(calls) == 1:
+            return _completion(body["model"], tools=[("read_page", {}), ("read_diagram", {})])
+        messages = body["messages"]
+        receipts = [message for message in messages if message["role"] == "tool"]
+        assert all(isinstance(message["content"], str) for message in receipts)
+        assert receipts[0]["content"] == "document=fixture; version=1; page=3"
+        assert receipts[1]["content"]
+        assert all("data:image" not in message["content"] for message in receipts)
+        image_messages = [
+            message for message in messages
+            if message["role"] == "user" and isinstance(message["content"], list)
+        ]
+        assert len(image_messages) == 2
+        assert messages.index(image_messages[0]) > messages.index(receipts[1])
+        for message, name in zip(image_messages, ("read_page", "read_diagram"), strict=True):
+            assert f"call_id=call_{name}" in message["content"][0]["text"]
+            assert name in message["content"][0]["text"]
+        parts = [
+            part["image_url"] for message in image_messages for part in message["content"]
+            if part["type"] == "image_url"
+        ]
+        assert parts == [
+            {"url": images[0], "detail": "low"},
+            {"url": images[1], "detail": "high"},
+            {"url": images[2], "detail": "auto"},
+        ]
+        if len(calls) == 2:
+            return _completion(body["model"], tool=("read_text", {}))
+        assert messages[:-2] == calls[1]["messages"]
+        return _completion(body["model"], text='{"ok":true}' if json_mode else "OK")
+
+    wire(handler)
+    args = ("fixture", "Read sources and reply in JSON", "Solve", _user_key(url))
+    tools = [read_page, read_diagram, read_text]
+    result = (
+        sdk_runtime.run_json_agent(*args, tools=tools) if json_mode
+        else sdk_runtime.run_agent(*args, tools)
+    )
+    assert result == ({"ok": True} if json_mode else "OK")
+    assert len(calls) == 3
+
+
+def test_tool_image_compatibility_probe_keeps_payload_and_does_not_replay(wire):
+    calls, reads = [], []
+
+    @function_tool(failure_error_function=None)
+    def read_page() -> ToolOutputImage:
+        """Read the fixture page once."""
+        reads.append(1)
+        return ToolOutputImage(image_url="data:image/png;base64,fixture")
+
+    def handler(request, body):
+        calls.append(body)
+        if len(calls) == 1:
+            return _completion(body["model"], tool=("read_page", {}))
+        if len(calls) == 2:
+            return httpx.Response(400, json={"error": {"message": "Unsupported thinking option"}})
+        assert body["messages"] == calls[1]["messages"]
+        assert body["messages"][-1]["content"][-1]["type"] == "image_url"
+        return _completion(body["model"], text="OK")
+
+    wire(handler)
+    assert sdk_runtime.run_agent(
+        "fixture", "Read page", "Solve", _user_key(_COMPATIBLE), [read_page],
+        max_output_tokens=600,
+    ) == "OK"
+    assert reads == [1]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("error", [
+    {"code": "unsupported_modality", "message": "fixture rejection"},
+    {"message": "This endpoint does not support image content"},
+])
+def test_model_image_rejection_is_friendly_and_does_not_log_image(wire, caplog, error):
+    calls = []
+    image = "data:image/png;base64,fixture-private-image"
+
+    @function_tool(failure_error_function=None)
+    def read_page() -> ToolOutputImage:
+        """Read a fixture image."""
+        return ToolOutputImage(image_url=image)
+
+    def handler(request, body):
+        calls.append(body)
+        if len(calls) == 1:
+            return _completion(body["model"], tool=("read_page", {}))
+        assert body["messages"][-1]["content"][-1]["image_url"]["url"] == image
+        return httpx.Response(400, json={"error": {**error, "echo": image}})
+
+    wire(handler)
+    caplog.set_level("DEBUG")
+    with pytest.raises(llm.LLMError, match=llm.IMAGE_UNSUPPORTED) as caught:
+        sdk_runtime.run_agent(
+            "fixture", "Read page", "Solve", _user_key(_COMPATIBLE, model="unknown-name"),
+            [read_page],
+        )
+    assert len(calls) == 2
+    assert image not in str(caught.value) and image not in caplog.text
+
+
+@pytest.mark.parametrize("detail", ["low", "high"])
+def test_tool_images_are_budgeted_before_api_without_counting_base64(wire, monkeypatch, detail):
+    calls = []
+    image = "data:image/png;base64," + "A" * 100_000
+    monkeypatch.setattr(sdk_runtime.context_budget, "window_for", lambda *_: (
+        sdk_runtime.context_budget.ContextBudget(2000, 2000, 1500, 1800)
+    ))
+
+    @function_tool(failure_error_function=None)
+    def read_page() -> ToolOutputImage:
+        """Read a large encoded image."""
+        return ToolOutputImage(image_url=image, detail=detail)
+
+    def handler(request, body):
+        calls.append(body)
+        if len(calls) == 1:
+            return _completion(body["model"], tool=("read_page", {}))
+        assert body["messages"][-1]["content"][-1]["image_url"]["url"] == image
+        return _completion(body["model"], text="OK")
+
+    wire(handler)
+    args = ("fixture", "Read page", "Solve", _user_key(_OFFICIAL), [read_page])
+    if detail == "low":
+        assert sdk_runtime.run_agent(*args) == "OK"
+        assert len(calls) == 2
+    else:
+        with pytest.raises(sdk_runtime.ContextLimitError):
+            sdk_runtime.run_agent(*args)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("stop", ["cancel", "file_id"])
+def test_tool_image_unavailable_or_canceled_never_sends_lossy_request(wire, stop):
+    calls = []
+    canceled = Event()
+
+    @function_tool(failure_error_function=None)
+    def read_page() -> ToolOutputImage:
+        """Return an image or cancel after reading."""
+        if stop == "cancel":
+            canceled.set()
+            return ToolOutputImage(image_url="data:image/png;base64,fixture")
+        return ToolOutputImage(file_id="file-fixture")
+
+    def check():
+        if canceled.is_set():
+            raise GenerationCanceled
+
+    def handler(request, body):
+        calls.append(body)
+        return _completion(body["model"], tool=("read_page", {}))
+
+    wire(handler)
+    error = GenerationCanceled if stop == "cancel" else llm.LLMError
+    with pytest.raises(error):
+        sdk_runtime.run_agent(
+            "fixture", "Read page", "Solve", _user_key(_OFFICIAL), [read_page],
+            cancel_check=check,
+        )
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_prepare_agent_runs_once_and_injects_all_inputs_before_retry(
+    wire, monkeypatch, pdf_context, json_mode,
+):
+    preparations, calls = [], []
+
+    @function_tool(failure_error_function=None)
+    def injected_reader() -> str:
+        """Read injected context."""
+        return "fixture source"
+
+    def prepare(name, instructions, inputs, tools):
+        preparations.append((name, instructions, inputs, tools))
+        return "Prepared JSON instructions", "Prepared input", [injected_reader]
+
+    monkeypatch.setattr(pdf_context, "prepare_agent", prepare)
+
+    def handler(request, body):
+        calls.append(body)
+        assert body["messages"][0]["content"] == "Prepared JSON instructions"
+        assert body["messages"][1]["content"] == "Prepared input"
+        assert body["tools"][0]["function"]["name"] == "injected_reader"
+        text = "{" if json_mode and len(calls) == 1 else '{"ok":true}'
+        return _completion(body["model"], text=text)
+
+    wire(handler)
+    args = ("fixture", "Original JSON", "Original input", _user_key(_OFFICIAL))
+    if json_mode:
+        assert sdk_runtime.run_json_agent(*args, retries=1) == {"ok": True}
+    else:
+        assert sdk_runtime.run_agent(*args, []) == '{"ok":true}'
+    assert preparations == [("fixture", "Original JSON", "Original input", [])]
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+@pytest.mark.parametrize(("provider_overflow", "hard_limit"), [
+    (False, 22000), (True, 22000), (False, 3000),
+])
+def test_compaction_preserves_prepared_pdf_evidence_in_api_payload(
+    wire, monkeypatch, pdf_context, json_mode, provider_overflow, hard_limit,
+):
+    calls, fitted, prepared = [], [], []
+    image = "data:image/png;base64,fixture-pinned-page"
+    evidence = {"role": "user", "content": [
+        {"type": "input_text", "text": (
+            "【本轮原页核对依据；修正未经独立确认】"
+            '{"reference_id":"fixture-reference","original_version":"v1",'
+            '"original_text":"x2","corrected_text":"x^2"}'
+        )},
+        {"type": "input_image", "image_url": image, "detail": "high"},
+    ]}
+
+    def prepare(name, instructions, inputs, tools):
+        prepared.append(inputs)
+        return instructions, [evidence, *inputs], tools
+
+    def fit(runtime, budget, target, *, compact):
+        assert compact
+        fitted.append(target)
+        return memory.ConversationHistory(
+            [], summary="compressed history", fit=fit, check_access=lambda: None,
+        )
+
+    history = memory.ConversationHistory(
+        [{"role": "user", "text": "prior " * 4000}], summary="",
+        fit=fit, check_access=lambda: None,
+    )
+    monkeypatch.setattr(pdf_context, "prepare_agent", prepare)
+    monkeypatch.setattr(sdk_runtime.context_budget, "window_for", lambda *_: (
+        sdk_runtime.context_budget.ContextBudget(
+            24000, 24000, min(hard_limit, 18000 if provider_overflow else 6000), hard_limit,
+        )
+    ))
+
+    @function_tool(failure_error_function=None)
+    def read_more() -> str:
+        """Read more text after history compaction."""
+        return "additional excerpt"
+
+    def handler(request, body):
+        calls.append(body)
+        assert hard_limit >= 4096, "fixed evidence exceeding the hard limit must not reach the API"
+        messages = body["messages"]
+        assert messages[1] == {"role": "user", "content": [
+            {"type": "text", "text": evidence["content"][0]["text"]},
+            {"type": "image_url", "image_url": {"url": image, "detail": "high"}},
+        ]}
+        assert json.dumps(messages, ensure_ascii=False).count(image) == 1
+        if provider_overflow and len(calls) == 1:
+            return httpx.Response(400, json={"error": {
+                "code": "context_length_exceeded", "message": "maximum context length",
+            }})
+        assert "compressed history" in messages[2]["content"]
+        assert messages[3] == {"role": "user", "content": "Current request"}
+        if len(calls) == (2 if provider_overflow else 1):
+            return _completion(body["model"], tool=("read_more", {}))
+        assert messages[-1]["role"] == "tool"
+        return _completion(body["model"], text='{"ok":true}' if json_mode else "OK")
+
+    wire(handler)
+    with memory.bind_conversation_input(
+        "fixture", history, lambda recent: memory.conversation_input(recent, "Current request"),
+    ) as inputs:
+        args = ("fixture", "Reply in JSON", inputs, _user_key(_OFFICIAL))
+
+        def invoke():
+            return (
+                sdk_runtime.run_json_agent(*args, tools=[read_more]) if json_mode
+                else sdk_runtime.run_agent(*args, [read_more])
+            )
+
+        if hard_limit < 4096:
+            with pytest.raises(sdk_runtime.ContextLimitError):
+                invoke()
+            assert not calls and len(prepared) == len(fitted) == 1
+            return
+        result = invoke()
+        assert inputs is prepared[0]
+        assert len(inputs) == 2 and inputs[-1]["content"] == "Current request"
+    assert result == ({"ok": True} if json_mode else "OK")
+    assert len(prepared) == len(fitted) == 1
+    assert len(calls) == (3 if provider_overflow else 2)

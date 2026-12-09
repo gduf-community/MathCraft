@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Query, Session, aliased
@@ -60,6 +60,7 @@ from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually
 from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
+from app.services.rag.pdf_context import PdfEvidence
 from app.services.rag.skills import ChatContext, get_skill, run_creative, run_generate
 from app.services.rag.slots import normalize_difficulty_slots
 
@@ -117,6 +118,7 @@ class _AttachmentTurnInput(BaseModel):
     # Read-only compatibility for already frozen requests; never dispatched to an executor.
     chapter_plan: dict[str, object] | None = None
     generation_plan: _GenerationPlan | None = None
+    pdf_evidence: list[PdfEvidence] = Field(default_factory=list, max_length=16)
 
 
 def _normalize_stored_mode(mode: str | None) -> str:
@@ -732,6 +734,7 @@ def _public_slots(slots: dict) -> dict:
                 _MODE_SUGGESTION, "source_conflict_message", "pending_question_batch",
                 "question_requirements", "question_plan", "question_progress", "_planning_context",
                 "legacy_chapter_plan",
+                "_pdf_evidence",
             )}
 
 
@@ -1454,6 +1457,23 @@ def _run_message(
             )
             user_message_id = saved_message_id
 
+    def save_pdf_evidence(items: list[dict]) -> None:
+        with SessionLocal() as writer:
+            current = _current_run(writer, session_id, run_id).filter(
+                ChatSession.user_id == user_id,
+            ).update({"run_status": ChatSession.run_status}, synchronize_session=False)
+            if not current:
+                raise ChatCanceled()
+            request = writer.scalar(select(ChatRequest).where(
+                ChatRequest.session_id == session_id, ChatRequest.run_id == run_id,
+            ))
+            if request is not None:
+                frozen = (_AttachmentTurnInput.model_validate_json(request.input_json)
+                          if request.input_json else _freeze_attachment_input(body, s))
+                frozen.pdf_evidence = [PdfEvidence.model_validate(item) for item in items]
+                request.input_json = frozen.model_dump_json()
+            writer.commit()
+
     ctx = ChatContext(
         db=db, user=user, session=s, doc_name=doc_name, message=body.message,
         history=history, slot_state=state.slots, existing_stems=body.existing_stems,
@@ -1468,6 +1488,10 @@ def _run_message(
         screenshot_message_id=user_message_id,
         task_id=run_id, check_access=check_context_access,
         shortage_choice=shortage_choice, qa_source=qa_source, has_original=has_original,
+        pdf_evidence=([item.model_dump(mode="json") for item in retry_input.pdf_evidence]
+                      if retry_input else state.slots.get("_pdf_evidence", [])),
+        on_pdf_evidence=save_pdf_evidence,
+        restoring_pdf_evidence=retry_input is not None,
     )
     if product_mode(state.mode) == "generate":
         prepared = question_turn.prepare_question_turn(

@@ -25,7 +25,7 @@ import pymupdf as fitz
 
 from app.config import settings
 from app.services.generation_cancellation import check_cancellation, run_checked
-from app.services.ocr_structure import OcrContentBlock
+from app.services.ocr_structure import OcrContentBlock, locate_paragraph_pages
 
 
 BASE_URL = "https://mineru.net/api/v4"
@@ -387,6 +387,7 @@ def read_cached_markdown(file_path: Path, result_dir: Path) -> str | None:
 def read_cached_without_pdf(
     result_dir: Path, *, page_count: int | None, source_sha256: str | None,
     content_blocks: list[OcrContentBlock] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> tuple[str, int, dict[str, int]] | None:
     """恢复由调用方限定在本文档目录内的整本 OCR 缓存。"""
     try:
@@ -415,12 +416,15 @@ def read_cached_without_pdf(
     parts = _checked_parts(result_dir, identity, pages, complete)
     if not parts:
         return None
-    return complete[0], pages, _page_lookup(parts, content_blocks=content_blocks)
+    return complete[0], pages, _page_lookup(
+        parts, content_blocks=content_blocks, paragraph_pages=paragraph_pages,
+    )
 
 
 def markdown_page_lookup(
     file_path: Path, result_dir: Path, page_count: int,
     *, content_blocks: list[OcrContentBlock] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> dict[str, int]:
     """返回可核验的一基页号，缺少可信页码的段落仍可使用章节和段落定位。
 
@@ -433,6 +437,7 @@ def markdown_page_lookup(
 
     return _page_lookup(
         _checked_parts(result_dir, identity, page_count, complete), content_blocks=content_blocks,
+        paragraph_pages=paragraph_pages,
     )
 
 
@@ -463,8 +468,10 @@ def _checked_parts(
     return parts
 
 
-def _structured_blocks(part: _CachedPart) -> list[OcrContentBlock]:
-    """Read only content blocks bound to a checked Markdown cache by their digest."""
+def _structured_blocks(
+    part: _CachedPart, *, include_unlocated: bool = False,
+) -> list[OcrContentBlock]:
+    """Read digest-bound blocks, optionally keeping unlocated text as a page-zero barrier."""
     target, start, end, _, manifest = part
     try:
         structured = manifest.get("structured_content")
@@ -489,25 +496,39 @@ def _structured_blocks(part: _CachedPart) -> list[OcrContentBlock]:
         if not isinstance(item, dict):
             continue
         text, page = item.get("text"), item.get("page_idx")
-        if not isinstance(text, str) or type(page) is not int or not 0 <= page < end - start:
+        if not isinstance(text, str):
+            continue
+        absolute_page = start + page + 1 if type(page) is int and 0 <= page < end - start else 0
+        if absolute_page == 0 and not include_unlocated:
             continue
         level = item.get("text_level")
         level = level if type(level) is int and 1 <= level <= 6 else None
         kind = item.get("type")
         blocks.append(OcrContentBlock(
-            kind if isinstance(kind, str) else "", text, start + page + 1, level,
+            kind if isinstance(kind, str) else "", text, absolute_page, level,
         ))
     return blocks
 
 
 def _page_lookup(
     parts: list[_CachedPart], *, content_blocks: list[OcrContentBlock] | None = None,
+    paragraph_pages: dict[int, tuple[int, int]] | None = None,
 ) -> dict[str, int]:
     matches: dict[str, set[int]] = {}
+    paragraph_offset = 0
     for part in parts:
         _, _, _, markdown, _ = part
-        blocks = {" ".join(block.split()) for block in re.split(r"\n[ \t]*\n", markdown)}
-        structured = _structured_blocks(part)
+        paragraphs = [block.strip() for block in re.split(r"\n[ \t]*\n", markdown.strip())
+                      if block.strip()]
+        blocks = {" ".join(block.split()) for block in paragraphs}
+        structured = _structured_blocks(part, include_unlocated=True)
+        if paragraph_pages is not None:
+            paragraph_pages.update({
+                number + paragraph_offset: bounds
+                for number, bounds in locate_paragraph_pages(paragraphs, structured).items()
+            })
+        paragraph_offset += len(paragraphs)
+        structured = [block for block in structured if block.page > 0]
         if content_blocks is not None:
             content_blocks.extend(structured)
         for block in structured:

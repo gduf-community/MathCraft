@@ -83,6 +83,20 @@ def tool_outputs(sdk_model):
     ]
 
 
+def test_retry_prefetch_keeps_frozen_versions_after_republish(scope, monkeypatch, sdk_model):
+    frozen = material_retrieval.MaterialScope("bank", "doc", "original-old", "simplified-old")
+    search = Mock(return_value={
+        "reranked": [{"text": "旧版本教材内容"}], "recall_incomplete": False,
+    })
+    monkeypatch.setattr(retrieval, "hybrid_retrieve", search)
+    sdk_model.on_tool("answer_from_material", lambda _: {
+        "related": True, "answer": "旧版本内容。", "coverage": "教材",
+    })
+    assert run_qa(pinned_scope=frozen) == "旧版本内容。"
+    scope.assert_called_once_with("bank", "doc", user_id="teacher")
+    assert search.call_args.kwargs["source_version"] == "simplified-old"
+
+
 def test_sdk_material_uses_preflight_versions_after_republish(
     monkeypatch, sdk_model, resources, material_context,
 ):

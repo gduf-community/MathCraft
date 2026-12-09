@@ -628,6 +628,11 @@ def _prepare_question_turn(
         generation_params = params
         if ctx.on_generate is not None:
             ctx.on_generate(params)
+        from app.services.rag import pdf_context
+
+        pdf_context.set_scope(material_retrieval.MaterialScope(
+            params.kb_id, params.doc_id, params.original_version, params.simplified_version,
+        ))
 
     try:
         result = execute(replace(
@@ -899,6 +904,8 @@ def prepare_question_turn(
     continue_task: bool | None = None,
 ) -> PreparedQuestionTurn:
     """Prepare a turn; callers mark explicit new requests with ``continue_task=False``."""
+    from app.services.rag import pdf_context
+
     raw_progress = ctx.slot_state.get(QUESTION_PROGRESS)
     closed = isinstance(raw_progress, dict) and raw_progress.get("active") is False
     if continue_task is False or closed:
@@ -907,10 +914,34 @@ def prepare_question_turn(
         slots[QUESTION_PROGRESS] = {"active": False}
         slots.pop(PENDING_QUESTION_BATCH, None)
         ctx = replace(ctx, slot_state=slots)
-    prepared = _prepare_question_turn(
-        ctx, mode, execute=execute, cancel_check=cancel_check, review_progress=review_progress,
-        keep_slots_on_failure=keep_slots_on_failure, prior_shortage=prior_shortage,
+    cancel_check()
+    scope = material_retrieval.pin_material(
+        ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
     )
+    plan = ctx.slot_state.get("question_plan")
+    if isinstance(plan, dict) and plan.get("original_version"):
+        scope = material_retrieval.MaterialScope(
+            scope.bank_id, scope.document_id, plan["original_version"], plan.get("simplified_version"),
+        )
+    if ctx.restoring_pdf_evidence:
+        scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
+    if ctx.restoring_pdf_evidence:
+        saved = ctx.pdf_evidence
+    elif continue_task is False or closed:
+        saved = []
+    else:
+        saved = ctx.pdf_evidence or ctx.slot_state.get("_pdf_evidence", [])
+    with pdf_context.use_material(
+        scope, ctx.user.id, cancel_check, saved=saved, on_change=ctx.on_pdf_evidence,
+    ) as pdf_material:
+        prepared = _prepare_question_turn(
+            ctx, mode, execute=execute, cancel_check=cancel_check, review_progress=review_progress,
+            keep_slots_on_failure=keep_slots_on_failure, prior_shortage=prior_shortage,
+        )
+        if pdf_material.evidence:
+            prepared.slots["_pdf_evidence"] = pdf_material.snapshot()
+        else:
+            prepared.slots.pop("_pdf_evidence", None)
     if prepared.params is not None and prepared.params.question_plan is not None:
         plan = prepared.params.question_plan
         prepared.slots["question_plan"] = plan.model_dump(mode="json")

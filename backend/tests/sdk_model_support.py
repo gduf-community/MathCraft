@@ -135,7 +135,9 @@ class FakeSdkModel(Model):
         call = SdkCall(system_instructions or "", input, tuple(tool.name for tool in tools), model_settings)
         self.calls.append(call)
         call_id = uuid4().hex
-        if not tools:
+        optional_pdf_tools = {"read_original_pdf_pages", "record_pdf_correction"}
+        if not tools or (set(call.tools) <= optional_pdf_tools
+                         and not any(name in self._handlers for name in call.tools)):
             reply = next((self._replies[key] for key in self._replies if key in call.instructions), None)
             item = ResponseOutputMessage(
                 id=call_id, role="assistant", type="message", status="completed",

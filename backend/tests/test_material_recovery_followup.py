@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import Event
 
 import httpx
+import pymupdf
 import pytest
 
 from app.db import SessionLocal
@@ -123,7 +124,9 @@ def test_question_update_rechecks_after_another_session_starts_delete(
 def scanned_material(client, teacher, db, material, monkeypatch):
     bank_id, doc_id, path = material
     source = path.with_suffix(".pdf")
-    source.write_bytes(b"fake-pdf-no-parser-required")
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(source)
     doc = db.get(Document, doc_id)
     doc.name, doc.format, doc.storage_path = "textbook.pdf", "PDF", source.as_posix()
     doc.status = "uploaded"
@@ -133,6 +136,75 @@ def scanned_material(client, teacher, db, material, monkeypatch):
     monkeypatch.setattr(documents.vectorstore, "add_chunks", lambda *args, **kwargs: None)
     monkeypatch.setattr(documents, "notify_bank_ingest_done", lambda *args, **kwargs: None)
     return bank_id, doc_id, source
+
+
+@pytest.mark.parametrize("identity_error", ["conflict", "unavailable"])
+@pytest.mark.parametrize("published", [False, True])
+def test_pdf_identity_failure_stops_simplification_and_preserves_published_sources(
+    db, scanned_material, monkeypatch, identity_error: str, published: bool,
+) -> None:
+    """An unverified PDF cannot produce a summary or replace any visible source version."""
+    from app.models import DocumentChunk
+    from app.services.rag import pdf_pages
+
+    _, doc_id, source = scanned_material
+
+    def simplify(*args, source_ranges, **kwargs):
+        source_ranges[4] = (1, 1)
+        return "# 《教材》知识点简化版\n\n---\n\n## 章节\n\n完整数学讲解。", {}
+
+    monkeypatch.setattr(documents.knowledge_simplify, "build_simplified_markdown", simplify)
+    if published:
+        documents.run_ingestion(doc_id)
+    db.expire_all()
+    doc = db.get(Document, doc_id)
+    assert doc is not None
+    if published:
+        assert doc.original_version and doc.simplified_version
+    versions = doc.original_version, doc.simplified_version
+    original_chunks = {
+        row.id for row in db.query(DocumentChunk).filter_by(document_id=doc_id).all()
+    }
+    doc.name, doc.format, doc.storage_path = "textbook.pdf", "PDF", source.as_posix()
+    doc.status = "uploaded"
+    db.commit()
+    staged_vectors: set[str] = set()
+
+    def stage(*args, chunk_ids, **kwargs):
+        staged_vectors.update(chunk_ids)
+
+    def cleanup(bank_id, chunk_ids):
+        staged_vectors.difference_update(chunk_ids)
+
+    error_type = (pdf_pages.PdfIdentityConflict if identity_error == "conflict"
+                  else pdf_pages.PdfIdentityUnavailable)
+    rejected = []
+
+    def reject(*args):
+        assert staged_vectors
+        rejected.append(True)
+        raise error_type("test PDF identity rejection")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Identity rejection must stop before simplified cache or generation")
+
+    monkeypatch.setattr(documents.vectorstore, "add_chunks", stage)
+    monkeypatch.setattr(documents.vectorstore, "delete_chunks", cleanup)
+    monkeypatch.setattr(pdf_pages, "publish_pdf_identity", reject)
+    monkeypatch.setattr(documents, "_publish_simplified_source", unexpected)
+    documents.run_ingestion(doc_id)
+
+    db.expire_all()
+    doc = db.get(Document, doc_id)
+    assert doc is not None
+    assert (doc.original_version, doc.simplified_version) == versions
+    assert doc.status == ("ready" if published else "failed")
+    assert doc.original_error and doc.simplified_error
+    assert rejected == [True]
+    assert not staged_vectors
+    assert {
+        row.id for row in db.query(DocumentChunk).filter_by(document_id=doc_id).all()
+    } == original_chunks
 
 
 @pytest.mark.parametrize("damage", ["unmarked", "truncated", "same-length", "source", "none"])

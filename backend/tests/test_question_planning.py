@@ -20,6 +20,43 @@ def _chapter(index: int) -> ChapterReference:
     return ChapterReference(id=f"chapter-{index}", title=f"第{index}章")
 
 
+def test_planning_retry_uses_page_evidence_versions_before_plan_exists(monkeypatch):
+    import json
+    from app.models import ChatSession, User
+    from app.services import question_planning
+    from app.services.rag import material_retrieval, pdf_context, sdk_tools
+    from app.services.rag.skills import ChatContext
+
+    latest = material_retrieval.MaterialScope("bank", "doc", "original-v2", "simplified-v2")
+    frozen = material_retrieval.MaterialScope("bank", "doc", "original-v1", "simplified-v1")
+    saved = pdf_context.PdfEvidence(
+        reference_id="chunk", document_id="doc", original_version="original-v1",
+        simplified_version="simplified-v1", pdf_sha256="a" * 64, start_page=13, page_count=1,
+    ).model_dump()
+    ctx = ChatContext(
+        db=None, user=User(id="user"), session=ChatSession(bank_id="bank", document_id="doc"),
+        doc_name="教材", message="重试", history=[], slot_state={}, existing_stems=[],
+        api_key=None, hyde_text=None, images=None, progress_cb=lambda *a: None,
+        cancel_check=lambda: False, restoring_pdf_evidence=True, pdf_evidence=[saved],
+    )
+    monkeypatch.setattr(material_retrieval, "pin_material", lambda *a, **kw: latest)
+
+    def facts(context, *, pinned_scope, **kwargs):
+        assert pinned_scope == frozen
+        return {"original_version": pinned_scope.original_version,
+                "simplified_version": pinned_scope.simplified_version}
+
+    def run(mode, instructions, items, key, tools, **kwargs):
+        payload = json.loads(items[-1]["content"])
+        assert payload["planning_material"]["original_version"] == "original-v1"
+        return {"clarification": "继续确认范围"}
+
+    monkeypatch.setattr(question_planning, "prepare_planning_context", facts)
+    monkeypatch.setattr(sdk_tools, "material_tools", lambda *a, **kw: [])
+    monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", run)
+    assert sdk_tools.plan_turn(ctx, "generate") == {"clarification": "继续确认范围"}
+
+
 def _plan(*, counts: tuple[int, ...] = (5, 5), **changes) -> QuestionPlan:
     chapters = [_chapter(index + 1) for index in range(len(counts))]
     requirements = QuestionRequirements(

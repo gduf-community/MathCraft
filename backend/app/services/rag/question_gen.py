@@ -333,11 +333,14 @@ def _draft_questions(
 
 
 def _context_parts(hits: list[dict]) -> list[str]:
+    from app.services.rag import pdf_context
+
+    pdf_context.focus_references(hits)
     parts = []
     for i, hit in enumerate(hits, 1):
         label = hit.get("section") or hit.get("chunk_type") or ""
         prefix = f" · {label}" if label else ""
-        parts.append(f"[片段{i}{prefix}]\n{hit['text']}")
+        parts.append(f"[片段{i}{prefix}]\n{hit['text']}" + pdf_context.reference_label(hit))
     return parts
 
 
