@@ -277,9 +277,17 @@ remove 用空列表解除整个列表字段，用 constraint_ids 精确删除文
 四种题型只要求整批覆盖时用 target_chapter=null 的 quotas(minimum=1)，不强迫每章都有四种。
 全局来源上限写 maximum_original_percent/count；每章上限写 chapter_sources，各章用真实目录 id。
 每章原题比例不能换成全局比例；允许来源与原题上限分别保存；原题比例按最终真实交付总数验收。
-章节计划必须先读取 read_chapter_catalog 的真实目录，只能复制其章节 id/title 和固定版本，禁止脑补章节。
-all_chapters=true 必须 catalog_complete=true；目录缺失、不完整或章名无法唯一定位时需要澄清，
-保留用户原要求，说明可核验的章节，请用户点名；不能将全书请求降为少数章节。
+章节计划先读取 read_chapter_catalog；系统目录是定位依据之一，不能脑补章节或固定版本。
+开始新任务时，首次读取目录或原文应传 task_action=new，重置旧任务固定版本与临时范围；
+继续或调整未完成任务则用 continue，保留已核验范围。
+目录缺失、不完整或标题未被识别时，调用 read_original_paragraphs 顺序读取固定原文的标题、
+小节、页码与正文，使用 next_paragraph 翻页核实章末，不能仅凭搜索返回的少量片段猜边界。
+依据实际正文用 register_temporary_chapter 提交标准章名、一基起止段落、起止原文锚点及定位依据。
+临时范围可以纠正系统粗分到上一章的正文，但不能跨越另一章的明确正文标题、目录或附录。
+章节 id/title 只能复制系统目录或注册工具返回值，temporary_chapters 由服务端验证和冻结。
+all_chapters=true 保留用户全书语义，不要求 catalog_complete=true：可先按已定位范围安排并执行，
+reason 必须说明「已定位范围出题，尚未确认全书覆盖」及待定位部分，不得将临时章声称为全书完整目录。
+只有读取固定原文后仍无法找到有效正文或定位范围，才针对真正缺失的材料或范围窄澄清。
 固定版本和目录由服务端提供，不得自行构造。范围、来源授权或明确硬要求真实冲突时可 clarification。
 例如总量小于每章最低量或明确配额之和，说明冲突并请用户选择调整哪项，不擅自降低硬要求。
 真实语义矛盾也可提交 clarification_reason=conflicting_requirements，

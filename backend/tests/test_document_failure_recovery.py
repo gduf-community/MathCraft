@@ -456,7 +456,7 @@ def test_source_reprocess_repairs_original_then_simplified(
     file_path = Path(doc.storage_path)
     identity = mineru._cache_identity(file_path, 1)
 
-    def regenerate(text, name, progress, *, api_key, source_ranges):
+    def regenerate(text, name, progress, *, api_key, source_ranges, chapter_starts=None):
         assert text == matching_input
         source_ranges[4] = (2, 2)
         return "# 知识点简化版\n\n---\n\n## 导数\n\n导数是差商的极限。", {}

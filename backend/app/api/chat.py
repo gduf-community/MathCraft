@@ -2,8 +2,9 @@
 import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Request
@@ -36,7 +37,7 @@ from app.schemas.api import (
     QuestionPlanAllocationSummary, QuestionPlanSummary,
 )
 from app.schemas.auth import ErrorResponse
-from app.schemas.question import GenerateParams, OptionItem, Question
+from app.schemas.question import GenerateParams, OptionItem, Question, QuestionPlan
 from app.services import auth, cache, chat_attachments, chat_question_revision
 from app.services import generation, question_turn, rag_settings
 from app.services.generation import persist_batch
@@ -59,7 +60,7 @@ from app.services.rag.intent import detect_intent
 from app.services.rag.llm import LLMError, friendly_error
 from app.services.rag.memory import answer_casually
 from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
-from app.services.rag.skills import ChatContext, get_skill
+from app.services.rag.skills import ChatContext, get_skill, run_creative, run_generate
 from app.services.rag.slots import normalize_difficulty_slots
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,15 @@ class _ModeSuggestion(BaseModel):
     body: ChatMessageMetadata
 
 
+class _GenerationPlan(BaseModel):
+    """Server-validated plan checkpoint for the same accepted request."""
+
+    bank_id: str
+    document_id: str
+    plan: QuestionPlan
+    task_action: Literal["continue", "new"] | None = None
+
+
 class _AttachmentTurnInput(BaseModel):
     """已收录附件的执行参数与受理时的槽位。"""
 
@@ -106,6 +116,7 @@ class _AttachmentTurnInput(BaseModel):
     preserve_session_state: bool = False
     # Read-only compatibility for already frozen requests; never dispatched to an executor.
     chapter_plan: dict[str, object] | None = None
+    generation_plan: _GenerationPlan | None = None
 
 
 def _normalize_stored_mode(mode: str | None) -> str:
@@ -327,9 +338,25 @@ def _transition_chat_ledger(
         raise RunConflictError("运行观察发生并发冲突，请回滚后重新读取")
 
 
+def _user_message_text(body: ChatMessageMetadata) -> str:
+    """Render the same user action for accepted checkpoints and final publication."""
+    if body.original_shortage_confirmation is not None:
+        return _SHORTAGE_CHOICE_TEXT[body.original_shortage_confirmation.choice]
+    if body.source_clarification_id:
+        assert body.source_mode is not None
+        return {
+            "original": "取教材原题", "variant_data": "改数据",
+            "variant_context": "换背景", "new": "全新命题",
+        }[body.source_mode]
+    return body.message
+
+
 def _begin_generation(
     session_id: str, user_id: str, run_id: str, run: GenerationRun, params: GenerateParams,
-) -> None:
+    *, task_action: Literal["continue", "new"] | None = None,
+    frozen_input: _AttachmentTurnInput | None = None,
+    message_text: str | None = None,
+) -> str | None:
     """受理和开始分别持久化，均与删除、取消按会话行串行化。"""
     with SessionLocal() as db:
         changed = _current_run(db, session_id, run_id).filter(ChatSession.user_id == user_id).update(
@@ -339,6 +366,28 @@ def _begin_generation(
             raise ChatCanceled
         run.run_id = run_id
         run.accept(params, db=db)
+        request = db.scalar(select(ChatRequest).where(
+            ChatRequest.session_id == session_id, ChatRequest.run_id == run_id,
+        ))
+        if request is not None and params.question_plan is not None:
+            frozen = (_AttachmentTurnInput.model_validate_json(request.input_json)
+                      if request.input_json else frozen_input)
+            if frozen is None:
+                raise ValueError("受理计划缺少原始请求检查点")
+            frozen.generation_plan = _GenerationPlan(
+                bank_id=params.kb_id, document_id=params.doc_id, plan=params.question_plan,
+                task_action=task_action,
+            )
+            request.input_json = frozen.model_dump_json()
+            if request.user_message_id is None:
+                request.user_message_id = new_id("msg")
+                content = message_text if message_text is not None else _user_message_text(frozen.body)
+                db.add(ChatMessage(
+                    id=request.user_message_id, session_id=session_id, role="user",
+                    content=content,
+                    context_included=not frozen.body.switch_only,
+                ))
+        message_id = request.user_message_id if request is not None else None
         db.commit()
     run.register_accepted()
     with SessionLocal() as db:
@@ -349,6 +398,7 @@ def _begin_generation(
             raise ChatCanceled
         _transition_chat_ledger(db, session_id, user_id, run_id, RunStatus.RUNNING)
         db.commit()
+    return message_id
 
 
 def _end_failed_run(
@@ -1348,6 +1398,31 @@ def _run_message(
             state.slots, retry_input.chapter_plan if retry_input else None,
         )
 
+    checkpoint = retry_input.generation_plan if retry_input is not None else None
+    if checkpoint is not None:
+        if (checkpoint.bank_id, checkpoint.document_id) != (bank_id, document_id):
+            raise AppError("CHAT_RETRY_PLAN_STALE", "已保存计划不属于当前教材", 409)
+        state.slots["question_plan"] = checkpoint.plan.model_dump(mode="json")
+        state.slots["question_requirements"] = checkpoint.plan.requirements.model_dump(mode="json")
+    task_action: Literal["continue", "new"] | None = checkpoint.task_action if checkpoint else None
+    checkpoint_message = False
+
+    def plan_ready(payload: dict) -> None:
+        nonlocal task_action
+        action = payload.get("task_action")
+        task_action = "new" if action == "new" else "continue" if action == "continue" else None
+
+    def execute_generation(current: ChatContext) -> dict:
+        if checkpoint is None:
+            return get_skill(state.mode).run(current)
+        payload = {
+            "question_plan": checkpoint.plan.model_dump(mode="json"),
+            "_canonical_requirements": checkpoint.plan.requirements.model_dump(mode="json"),
+            "task_action": checkpoint.task_action,
+        }
+        execute = run_creative if state.mode == "creative" else run_generate
+        return execute(replace(current, extracted_slots=payload))
+
     last_progress = 0
 
     def progress(percent: int, stage: str) -> None:
@@ -1356,6 +1431,7 @@ def _run_message(
         _write_progress(session_id, run_id, last_progress, stage)
 
     def begin_generation(params: GenerateParams) -> None:
+        nonlocal user_message_id, checkpoint_message
         if prior_shortage is not None:
             params.source_version = prior_shortage.get("source_version")
             params.original_version = params.source_version
@@ -1365,7 +1441,18 @@ def _run_message(
                 doc = generation.validate_resources(reader, user_id, bank_id, document_id)
                 generation.pin_sources(doc, params)
         # 会话的每轮消息有 run_id，台账只在真正决定出题时受理。
-        _begin_generation(session_id, user_id, run_id, run, params)
+        saved_message_id = _begin_generation(
+            session_id, user_id, run_id, run, params, task_action=task_action,
+            frozen_input=_freeze_attachment_input(body, s),
+            message_text=_user_message_text(body),
+        )
+        if saved_message_id is not None:
+            checkpoint_message = (
+                user_message_id is None and not body.switch_only
+                and body.source_clarification_id is None and state.mode_suggestion is None
+                and body.original_shortage_confirmation is None
+            )
+            user_message_id = saved_message_id
 
     ctx = ChatContext(
         db=db, user=user, session=s, doc_name=doc_name, message=body.message,
@@ -1375,6 +1462,7 @@ def _run_message(
         image_filenames=image_filenames,
         progress_cb=progress, cancel_check=lambda: _is_canceled(session_id, run_id),
         on_generate=begin_generation,
+        on_plan=plan_ready,
         attachment_context=attachment_context,
         source_mode=body.source_mode, source_selection=source_selection,
         screenshot_message_id=user_message_id,
@@ -1383,7 +1471,7 @@ def _run_message(
     )
     if product_mode(state.mode) == "generate":
         prepared = question_turn.prepare_question_turn(
-            ctx, state.mode, execute=get_skill(state.mode).run, cancel_check=check_canceled,
+            ctx, state.mode, execute=execute_generation, cancel_check=check_canceled,
             review_progress=lambda _percent, stage: progress(last_progress, stage),
             keep_slots_on_failure=confirms_parent or source_selection, prior_shortage=prior_shortage,
         )
@@ -1411,7 +1499,8 @@ def _run_message(
     response = _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, params=params, hyde_text=hyde_text,
                             questions=questions,
-                            run=run, failure_code=failure_code, user_message_id=user_message_id)
+                            run=run, failure_code=failure_code, user_message_id=user_message_id,
+                            checkpoint_message=checkpoint_message)
     record_question_delivery(groups)
     if candidate_ids is not None and response.batch_id is not None:
         capture_delivery(candidate_ids, questions, groups=groups)
@@ -1463,6 +1552,7 @@ def _commit_turn(
     questions: list[Question] | None = None, run: GenerationRun | None = None,
     failure_code: RunErrorCode | None = None, user_message_id: str | None = None,
     revision_candidate: Question | None = None,
+    checkpoint_message: bool = False,
 ) -> ChatMessageResponse:
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
     s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存")
@@ -1537,15 +1627,7 @@ def _commit_turn(
     saved_message_id = user_message_id
     parent_message_id = user_message_id
     if user_message_id is None:
-        content = body.message
-        if body.source_clarification_id:
-            assert body.source_mode is not None
-            content = {
-                "original": "取教材原题", "variant_data": "改数据",
-                "variant_context": "换背景", "new": "全新命题",
-            }[body.source_mode]
-        if body.original_shortage_confirmation is not None:
-            content = _SHORTAGE_CHOICE_TEXT[body.original_shortage_confirmation.choice]
+        content = _user_message_text(body)
         message_id = state.mode_suggestion.message_id if state.mode_suggestion else new_id("msg")
         parent_message_id = message_id
         db.add(ChatMessage(
@@ -1557,6 +1639,8 @@ def _commit_turn(
                 or body.original_shortage_confirmation):
             db.flush()
             saved_message_id = message_id
+    if checkpoint_message and not retryable_failure:
+        saved_message_id = None
     shortage = result.get("original_shortage")
     assistant_message_id = None
     if not retryable_failure:

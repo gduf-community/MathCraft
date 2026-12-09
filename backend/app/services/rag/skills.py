@@ -34,6 +34,7 @@ class ChatContext:
     progress_cb: Callable[[int, str], None]
     cancel_check: Callable[[], bool]
     on_generate: Callable[[GenerateParams], None] | None = None
+    on_plan: Callable[[dict], None] | None = None
     on_generation_failure: FailureCB | None = None
     attachment_context: str | AttachmentContext = ""
     source_mode: str | None = None

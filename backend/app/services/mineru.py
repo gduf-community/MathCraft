@@ -25,6 +25,7 @@ import pymupdf as fitz
 
 from app.config import settings
 from app.services.generation_cancellation import check_cancellation, run_checked
+from app.services.ocr_structure import OcrContentBlock
 
 
 BASE_URL = "https://mineru.net/api/v4"
@@ -385,6 +386,7 @@ def read_cached_markdown(file_path: Path, result_dir: Path) -> str | None:
 
 def read_cached_without_pdf(
     result_dir: Path, *, page_count: int | None, source_sha256: str | None,
+    content_blocks: list[OcrContentBlock] | None = None,
 ) -> tuple[str, int, dict[str, int]] | None:
     """恢复由调用方限定在本文档目录内的整本 OCR 缓存。"""
     try:
@@ -413,11 +415,12 @@ def read_cached_without_pdf(
     parts = _checked_parts(result_dir, identity, pages, complete)
     if not parts:
         return None
-    return complete[0], pages, _page_lookup(parts)
+    return complete[0], pages, _page_lookup(parts, content_blocks=content_blocks)
 
 
 def markdown_page_lookup(
     file_path: Path, result_dir: Path, page_count: int,
+    *, content_blocks: list[OcrContentBlock] | None = None,
 ) -> dict[str, int]:
     """返回可核验的一基页号，缺少可信页码的段落仍可使用章节和段落定位。
 
@@ -428,7 +431,9 @@ def markdown_page_lookup(
     if complete is None:
         return {}
 
-    return _page_lookup(_checked_parts(result_dir, identity, page_count, complete))
+    return _page_lookup(
+        _checked_parts(result_dir, identity, page_count, complete), content_blocks=content_blocks,
+    )
 
 
 _CachedPart = tuple[Path, int, int, str, dict[str, object]]
@@ -458,42 +463,57 @@ def _checked_parts(
     return parts
 
 
-def _page_lookup(parts: list[_CachedPart]) -> dict[str, int]:
+def _structured_blocks(part: _CachedPart) -> list[OcrContentBlock]:
+    """Read only content blocks bound to a checked Markdown cache by their digest."""
+    target, start, end, _, manifest = part
+    try:
+        structured = manifest.get("structured_content")
+        if not isinstance(structured, dict):
+            return []
+        relative = Path(structured["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            return []
+        sidecar = (target / relative).resolve()
+        if not sidecar.is_relative_to(target.resolve()):
+            return []
+        data = sidecar.read_bytes()
+        if hashlib.sha256(data).hexdigest() != structured["sha256"]:
+            return []
+        items = json.loads(data)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return []
+    if not isinstance(items, list):
+        return []
+    blocks = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text, page = item.get("text"), item.get("page_idx")
+        if not isinstance(text, str) or type(page) is not int or not 0 <= page < end - start:
+            continue
+        level = item.get("text_level")
+        level = level if type(level) is int and 1 <= level <= 6 else None
+        kind = item.get("type")
+        blocks.append(OcrContentBlock(
+            kind if isinstance(kind, str) else "", text, start + page + 1, level,
+        ))
+    return blocks
+
+
+def _page_lookup(
+    parts: list[_CachedPart], *, content_blocks: list[OcrContentBlock] | None = None,
+) -> dict[str, int]:
     matches: dict[str, set[int]] = {}
-    for target, start, end, markdown, manifest in parts:
-        try:
-            structured = manifest.get("structured_content")
-            if not isinstance(structured, dict):
-                continue
-            relative = Path(structured["path"])
-            if relative.is_absolute() or ".." in relative.parts:
-                continue
-            sidecar = (target / relative).resolve()
-            if not sidecar.is_relative_to(target.resolve()):
-                continue
-            data = sidecar.read_bytes()
-            if hashlib.sha256(data).hexdigest() != structured["sha256"]:
-                continue
-            items = json.loads(data)
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-            continue
-        if not isinstance(items, list):
-            continue
+    for part in parts:
+        _, _, _, markdown, _ = part
         blocks = {" ".join(block.split()) for block in re.split(r"\n[ \t]*\n", markdown)}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            text, page = item.get("text"), item.get("page_idx")
-            if not isinstance(text, str) or type(page) is not int or not 0 <= page < end - start:
-                continue
-            level = item.get("text_level")
-            if type(level) is int and 1 <= level <= 6:
-                text = f"{'#' * level} {text}"
-            if item.get("type") == "equation":
-                text = f"$$ {text} $$"
-            key = " ".join(text.split())
+        structured = _structured_blocks(part)
+        if content_blocks is not None:
+            content_blocks.extend(structured)
+        for block in structured:
+            key = " ".join(block.markdown.split())
             if key and key in blocks:
-                matches.setdefault(key, set()).add(start + page + 1)
+                matches.setdefault(key, set()).add(block.page)
     return {text: next(iter(pages)) for text, pages in matches.items() if len(pages) == 1}
 
 

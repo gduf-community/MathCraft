@@ -60,8 +60,13 @@ class _ChapterEvidence:
         pinned = material_retrieval.MaterialScope(
             params.kb_id, params.doc_id, params.original_version, params.simplified_version,
         )
-        catalog, materials = chapter_material.load_snapshot(pinned, check)
-        if plan is not None and plan.requirements.all_chapters and not catalog.whole_book_supported:
+        catalog, materials = (
+            chapter_material.load_snapshot(pinned, check, temporary_chapters=plan.temporary_chapters)
+            if plan is not None and plan.temporary_chapters
+            else chapter_material.load_snapshot(pinned, check)
+        )
+        if (plan is not None and plan.requirements.all_chapters
+                and not catalog.whole_book_supported and not plan.unresolved_scope):
             raise ValueError(catalog.reason or "无法核验整书章节范围")
         evidence = cls(materials)
         for chapter in chapters:
@@ -295,6 +300,9 @@ def _content_signature(
         task["plan_versions"] = [
             params.question_plan.original_version, params.question_plan.simplified_version,
         ]
+        if params.question_plan.temporary_chapters:
+            task["temporary_chapters"] = [item.model_dump(mode="json")
+                                           for item in params.question_plan.temporary_chapters]
     else:
         task["type_difficulties"] = sorted({
             (item.type.value, (item.difficulty or params.difficulty).value) for item in params.types

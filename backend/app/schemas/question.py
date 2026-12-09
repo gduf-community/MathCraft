@@ -1,6 +1,7 @@
 """领域模型：与前端 frontend/src/types/index.ts 的 Question 结构严格对齐。"""
 import re
 from enum import Enum
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -118,6 +119,39 @@ class ChapterReference(BaseModel):
     title: str
 
 
+class TemporaryChapterRange(BaseModel):
+    """A provisional chapter located in one authorized, pinned original source."""
+
+    bank_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    original_version: str = Field(min_length=1)
+    title: str = Field(min_length=1, max_length=200)
+    start_paragraph: int = Field(ge=1, strict=True)
+    end_paragraph: int = Field(ge=1, strict=True)
+    start_anchor: str = Field(min_length=1, max_length=500)
+    end_anchor: str = Field(min_length=1, max_length=500)
+    basis: str = Field(min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "TemporaryChapterRange":
+        """Keep coordinates ordered and require meaningful locating evidence."""
+        if self.end_paragraph < self.start_paragraph:
+            raise ValueError("临时章节结束段落不能早于起始段落")
+        if any(not value.strip() for value in (
+            self.title, self.start_anchor, self.end_anchor, self.basis,
+        )):
+            raise ValueError("临时章节名称、锚点和范围依据不能为空")
+        return self
+
+    @property
+    def reference(self) -> ChapterReference:
+        """Derive the same chapter identity from the same pinned paragraph range."""
+        identity = "\n".join((self.bank_id, self.document_id, self.original_version,
+                              str(self.start_paragraph), str(self.end_paragraph)))
+        return ChapterReference(id="tmp_ch_" + sha256(identity.encode()).hexdigest()[:24],
+                                title=self.title)
+
+
 class RequirementConstraint(BaseModel):
     """An explicit instruction whose identity survives later edits."""
 
@@ -218,6 +252,8 @@ class QuestionPlan(BaseModel):
     simplified_version: str | None = None
     catalog: list[ChapterReference] = Field(default_factory=list)
     catalog_complete: bool = False
+    temporary_chapters: list[TemporaryChapterRange] = Field(default_factory=list)
+    unresolved_scope: list[str] = Field(default_factory=list)
 
     @property
     def total_count(self) -> int:

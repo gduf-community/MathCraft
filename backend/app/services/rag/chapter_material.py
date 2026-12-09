@@ -4,7 +4,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TypedDict
@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models.bank import Document, RetrievalSource
+from app.schemas.question import TemporaryChapterRange
 from app.services.generation_cancellation import check_cancellation
 from app.services.knowledge_simplify import has_effective_content, is_contents_title
 from app.services.rag import retrieval
@@ -269,12 +270,14 @@ def _is_appendix_heading(line: str, *, structured: bool = False) -> bool:
     return structured or marked is not None or not suffix or bool(_APPENDIX_LABEL.match(suffix))
 
 
-def _line_context(line: str, section: str) -> tuple[str, list[str]]:
+def _line_context(
+    line: str, section: str, *, use_section: bool = False,
+) -> tuple[str, list[str]]:
     prefix = _CONTEXT.match(line)
     if prefix is None:
-        return line, []
+        return line, _PATH_SEPARATOR.split(section) if use_section and section else []
     if _PAGE_CONTEXT.fullmatch(prefix[1]):
-        return line[prefix.end():], []
+        return line[prefix.end():], _PATH_SEPARATOR.split(section) if use_section and section else []
     path = prefix[1]
     if (
         " > " in path or path == section or section.startswith(path + " > ")
@@ -324,6 +327,7 @@ def _overlap(previous: str, current: str) -> int:
 def _scan_original(
     rows: list[dict], cancel_check: Callable[[], None] | None,
     *, published_contents: Collection[tuple[int, str]] = (),
+    chapter_starts: dict[int, list[str]] | None = None,
 ) -> tuple[list[_Span], list[str]]:
     spans: list[_Span] = []
     issues: list[str] = []
@@ -349,12 +353,16 @@ def _scan_original(
         pending: list[str] = []
         body = False
         divided = False
-        for line in lines:
-            source_line, path = _line_context(line.strip(), row["section"])
+        for line_index, line in enumerate(lines):
+            source_line, path = _line_context(
+                line.strip(), row["section"], use_section=line_index == 0,
+            )
             heading = _HEADING.sub("", _normalize(source_line)).strip("*# ")
             context = next((item for part in path if (item := _chapter_heading(part))), None)
             chapter = _chapter_heading(source_line)
-            if context and not chapter and (active is None or context[0] != active.number):
+            if context and not chapter and (
+                active is None or not _same_chapter_title(context[1], active.title)
+            ):
                 chapter = context
 
             contents_title = is_contents_title(heading)
@@ -392,6 +400,8 @@ def _scan_original(
                 continue
             if chapter is not None:
                 number, title = chapter
+                if chapter_starts is not None:
+                    chapter_starts.setdefault(row["chunk_index"], []).append(title)
                 if active is not None:
                     if pending:
                         _append_piece(active, row, pending, body, indexable=False)
@@ -489,7 +499,8 @@ def _attach_simplified(
         headings = _PATH_SEPARATOR.split(row["section"]) + row["text"].splitlines()
         if any(
             _is_appendix_heading(heading)
-            or ((chapter := _chapter_heading(heading)) is not None and chapter[0] != span.number)
+            or ((chapter := _chapter_heading(heading)) is not None
+                and not _same_chapter_title(chapter[1], span.title))
             for heading in headings
         ):
             continue
@@ -498,30 +509,50 @@ def _attach_simplified(
 
 def load_snapshot(
     scope: MaterialScope, cancel_check: Callable[[], None] | None = None,
+    *, temporary_chapters: Sequence[TemporaryChapterRange] = (),
 ) -> tuple[ChapterCatalog, dict[str, ChapterMaterial]]:
     """Read the catalog and all chapter material from the same pinned sources."""
     check_cancellation(cancel_check)
     if not (scope.bank_id and scope.document_id and scope.original_version):
+        if temporary_chapters:
+            raise ValueError("临时章节必须绑定已固定的原文版本")
         return ChapterCatalog((), ("缺少已固定的原文版本",)), {}
     original = retrieval.ordered_blocks(
         scope.bank_id, scope.document_id, source="original", version=scope.original_version,
     )
     if not original:
+        if temporary_chapters:
+            raise ValueError("临时章节固定的原文版本没有可读取的正文")
         return ChapterCatalog((), ("固定的原文版本没有可读取的正文",)), {}
+    chapter_starts: dict[int, list[str]] = {}
     spans, issues = _scan_original(
         original, cancel_check, published_contents=_published_contents(scope),
+        chapter_starts=chapter_starts,
     )
-    if spans and scope.simplified_version:
+    temporary_spans = _temporary_spans(
+        scope, original, spans, temporary_chapters, cancel_check, chapter_starts,
+    )
+    if temporary_spans:
+        issues.append("临时章节仅覆盖已定位段落，不能据此确认全书目录完整")
+    all_spans = [*spans, *temporary_spans]
+    if all_spans and scope.simplified_version:
         simplified = retrieval.ordered_blocks(
             scope.bank_id, scope.document_id, source="simplified", version=scope.simplified_version,
         )
-        _attach_simplified(spans, simplified, scope, cancel_check)
+        _attach_simplified(all_spans, simplified, scope, cancel_check)
 
     materials: dict[str, ChapterMaterial] = {}
-    for order, span in enumerate(spans, 1):
+    identified = [(span, None) for span in spans] + [
+        (span, item.reference.id)
+        for span, item in zip(temporary_spans, temporary_chapters, strict=True)
+    ]
+    identified.sort(key=lambda item: item[0].original[0]["chunk_index"])
+    for order, (span, temporary_id) in enumerate(identified, 1):
         check_cancellation(cancel_check)
         identity = f"{scope.document_id}\n{scope.original_version}\n{span.number}"
         chapter_id = "ch_" + sha256(identity.encode()).hexdigest()[:24]
+        if temporary_id is not None:
+            chapter_id = temporary_id
         chapter = Chapter(
             chapter_id, span.title, order, bool(span.original), bool(span.simplified),
         )
@@ -532,3 +563,126 @@ def load_snapshot(
         )
     chapters = tuple(material.chapter for material in materials.values())
     return ChapterCatalog(chapters, tuple(issues)), materials
+
+
+def _paragraphs(rows: list[dict]) -> dict[int, list[dict]]:
+    paragraphs: dict[int, list[dict]] = {}
+    for row in rows:
+        paragraph = row.get("paragraph")
+        if type(paragraph) is int and paragraph > 0:
+            paragraphs.setdefault(paragraph, []).append(row)
+    return paragraphs
+
+
+def read_original_paragraphs(
+    scope: MaterialScope, start_paragraph: int = 1, limit: int = 40,
+    cancel_check: Callable[[], None] | None = None,
+) -> dict:
+    """Page through real paragraph coordinates, headings and pages of a pinned original."""
+    check_cancellation(cancel_check)
+    if not scope.original_version:
+        raise ValueError("没有可读取的固定原文版本")
+    if start_paragraph < 1 or not 1 <= limit <= 80:
+        raise ValueError("起始段落应为一基正数，每次读取 1 至 80 段")
+    rows = retrieval.ordered_blocks(
+        scope.bank_id, scope.document_id, source="original", version=scope.original_version,
+    )
+    paragraphs = _paragraphs(rows)
+    positions = [position for position in sorted(paragraphs) if position >= start_paragraph]
+    excerpts = []
+    for position in positions[:limit]:
+        check_cancellation(cancel_check)
+        blocks = paragraphs[position]
+        excerpts.append({
+            "paragraph": position, "pages": list(dict.fromkeys(row.get("page") for row in blocks)),
+            "sections": list(dict.fromkeys(row.get("section", "") for row in blocks)),
+            "text": "\n".join(row["text"] for row in blocks)[:6000],
+        })
+    return {"original_version": scope.original_version, "paragraphs": excerpts,
+            "next_paragraph": positions[limit] if len(positions) > limit else None,
+            "last_paragraph": max(paragraphs, default=None)}
+
+
+def _temporary_spans(
+    scope: MaterialScope, rows: list[dict], official: list[_Span],
+    ranges: Sequence[TemporaryChapterRange], cancel_check: Callable[[], None] | None,
+    chapter_starts: dict[int, list[str]],
+) -> list[_Span]:
+    paragraphs = _paragraphs(rows)
+    occupied: set[int] = set()
+    spans = []
+    for item in ranges:
+        check_cancellation(cancel_check)
+        if (item.bank_id, item.document_id, item.original_version) != (
+            scope.bank_id, scope.document_id, scope.original_version,
+        ):
+            raise ValueError("临时章节不属于当前授权教材的固定原文版本")
+        positions = [p for p in sorted(paragraphs)
+                     if item.start_paragraph <= p <= item.end_paragraph]
+        if len(positions) != item.end_paragraph - item.start_paragraph + 1:
+            raise ValueError("临时章节段落越界或原文存在缺口")
+        if occupied.intersection(positions):
+            raise ValueError("临时章节范围互相重叠")
+        for position, anchor in ((positions[0], item.start_anchor), (positions[-1], item.end_anchor)):
+            text = "\n".join(row["text"] for row in paragraphs[position])
+            if _normalize(anchor) not in _normalize(text):
+                raise ValueError("临时章节起止锚点与固定原文不匹配")
+        selected_positions = set(positions)
+        selected = [row for row in rows if row.get("paragraph") in selected_positions]
+        opening = paragraphs[positions[0]]
+        if not any(
+            _HEADING.match(line.strip()) or _chapter_heading(line)
+            or re.match(r"^(?:§\s*\d|\d+[.．]\d|第.+节)", line.strip())
+            for row in opening for line in row["text"].splitlines()
+            if _normalize(item.start_anchor) in _normalize(line)
+        ):
+            raise ValueError("临时章节起点需以实际正文标题或小节标题为锚点")
+        for row in selected:
+            if any(not _same_chapter_title(title, item.title)
+                   for title in chapter_starts.get(row["chunk_index"], [])):
+                raise ValueError("临时章节不能覆盖其他章节的明确章首")
+            sections = _PATH_SEPARATOR.split(row["section"])
+            headings = row["text"].splitlines()
+            if any(is_contents_title(_HEADING.sub("", heading).strip())
+                   or _is_appendix_heading(heading, structured=True)
+                   or _TERMINATOR.fullmatch(_HEADING.sub("", heading).strip())
+                   for heading in [*sections, *headings]) or any(
+                       (chapter := _chapter_heading(heading)) is not None
+                       and not _same_chapter_title(chapter[1], item.title) for heading in headings
+                   ):
+                raise ValueError("临时章节不能跨入目录、附录或其他章节")
+        if not any(has_effective_content(row["text"]) for row in selected):
+            raise ValueError("临时章节范围没有有效正文")
+        number = _chapter_heading(item.title)
+        span = _Span(number[0] if number else len(official) + len(spans) + 1, item.title)
+        span.original = [
+            {**row, "section": item.title,
+             "chapter_indexable": True, "chapter_body": has_effective_content(row["text"]),
+             "source_boundary": index == len(selected) - 1}
+            for index, row in enumerate(selected)
+        ]
+        occupied.update(positions)
+        spans.append(span)
+    if occupied:
+        replaced = {
+            id(span) for span in official for item in ranges
+            if _same_chapter_title(span.title, item.title)
+            and span.original[0].get("paragraph") == item.start_paragraph
+            and any(_same_chapter_title(title, item.title) for title in chapter_starts.get(
+                span.original[0]["chunk_index"], [],
+            ))
+        }
+        official[:] = [span for span in official if id(span) not in replaced]
+        for span in official:
+            span.original = [block for block in span.original
+                             if block.get("paragraph") not in occupied]
+            for index, block in enumerate(span.original):
+                if (index == len(span.original) - 1
+                        or span.original[index + 1]["chunk_index"] > block["chunk_index"] + 1):
+                    block["source_boundary"] = True
+        official[:] = [span for span in official if span.has_body()]
+    official_numbers = {span.number for span in official}
+    numbers = [heading[0] for span in spans if (heading := _chapter_heading(span.title))]
+    if len(numbers) != len(set(numbers)) or official_numbers.intersection(numbers):
+        raise ValueError("临时章节章号与其他已定位章节重复")
+    return spans

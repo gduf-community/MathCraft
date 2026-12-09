@@ -372,7 +372,7 @@ def test_legacy_selectors_match_real_titles_and_preserve_exact_type_counts():
     assert req.quotas == [RequirementQuota(target_chapter=_chapter(2), type="proof", count=2)]
 
 
-@pytest.mark.parametrize("catalog,complete", [([], True), ([_chapter(1)], False),
+@pytest.mark.parametrize("catalog,complete", [([], True),
                                              ([_chapter(1), _chapter(1)], True)])
 def test_legacy_missing_incomplete_or_ambiguous_catalog_preserves_original_state(catalog, complete):
     state = {"chapter_requirements": {"chapters": ["第1章"] if complete else None,
@@ -382,6 +382,21 @@ def test_legacy_missing_incomplete_or_ambiguous_catalog_preserves_original_state
         migrate_legacy_requirements(state, {"catalog": catalog, "catalog_complete": complete,
                                             "original_version": "original-v1"})
     assert repr(state) == before
+
+
+def test_incomplete_catalog_retains_whole_book_intent_with_pending_coverage():
+    state = {"chapter_requirements": {"minimum_per_chapter": 5, "detailed_analysis": True}}
+    facts = {"catalog": [_chapter(1).model_dump()], "catalog_complete": False,
+             "catalog_issues": ["其余章节待定位"], "original_version": "original-v1"}
+    migrated = migrate_legacy_requirements(state, facts)
+    req = requirements_from_state(migrated)
+    assert req.all_chapters and req.minimum_per_chapter == 5 and req.detailed_analysis
+    proposal = _plan(counts=(5,), requirements=req)
+    plan = finalize_plan(migrated, proposal, facts)
+    assert plan.requirements == req and not plan.catalog_complete
+    assert plan.unresolved_scope == ["其余章节待定位"]
+    assert "已定位范围出题，尚未确认全书覆盖" in plan.reason
+    assert validate_actual(plan, _questions(plan)) == []
 
 
 def test_requirement_conflicts_distinguish_missing_choices_from_infeasible_hard_constraints():

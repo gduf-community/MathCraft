@@ -26,7 +26,7 @@ from app.errors import AppError
 from app.models import Bank, Document, DocumentChunk, User
 from app.models.bank import RetrievalSource
 from app.models.base import new_id
-from app.services import cache, knowledge_simplify, mineru
+from app.services import cache, knowledge_simplify, mineru, ocr_structure
 from app.services.notifications import notify_bank_ingest_done
 from app.services.parsing.base import get_parser
 from app.services.parsing.markdown import HEADING
@@ -389,6 +389,7 @@ def _ocr_heading_level(level: int, title: str, headings: list[tuple[int, str]]) 
 
 def _ordered_markdown_chunks(
     markdown: str, pages: dict[str, int] | None = None, *, ocr: bool = False,
+    chapter_starts: dict[int, str] | None = None,
 ) -> list[Chunk]:
     """按 Markdown 正文顺序保存段落和标题，只有明确对应的段落补充页码。"""
     chunks: list[Chunk] = []
@@ -421,6 +422,9 @@ def _ordered_markdown_chunks(
             has_section_body = False
     for paragraph, block in enumerate(blocks, 1):
         lines = block.splitlines()
+        if ocr and chapter_starts and paragraph in chapter_starts:
+            headings = [(1, chapter_starts[paragraph])]
+            in_contents = False
         if heading := HEADING.match(lines[0]):
             level, title = len(heading[1]), heading[2].strip()
             if ocr:
@@ -629,9 +633,11 @@ def _cached_simplified(
 
 def _publish_scanned_sources(
     db: Session, doc: Document, markdown: str, pages: dict[str, int], deepseek_api_key: str | None,
-    *, original_only: bool,
+    *, original_only: bool, chapter_starts: dict[int, str] | None = None,
 ) -> None:
-    original = _ordered_markdown_chunks(markdown, pages, ocr=True)
+    original = _ordered_markdown_chunks(
+        markdown, pages, ocr=True, chapter_starts=chapter_starts,
+    )
     previous_original_error = doc.original_error
     original_version = None
     try:
@@ -656,12 +662,16 @@ def _publish_scanned_sources(
         if original_version and doc.simplified_error == previous_original_error:
             doc.simplified_error = None
         return
-    _publish_simplified_source(db, doc, markdown, original, original_version, deepseek_api_key)
+    _publish_simplified_source(
+        db, doc, markdown, original, original_version, deepseek_api_key,
+        chapter_starts=chapter_starts,
+    )
 
 
 def _publish_simplified_source(
     db: Session, doc: Document, markdown: str, original: list[Chunk],
     original_version: str | None, deepseek_api_key: str | None,
+    *, chapter_starts: dict[int, str] | None = None,
 ) -> None:
     paragraph_count = len(knowledge_simplify.markdown_paragraphs(markdown))
     try:
@@ -671,6 +681,10 @@ def _publish_simplified_source(
             "version": SIMPLIFIED_MANIFEST_VERSION, "kind": "knowledge_simplified",
             "ocr_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
         }
+        if chapter_starts:
+            identity["chapter_starts_sha256"] = hashlib.sha256(
+                json.dumps(chapter_starts, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            ).hexdigest()
         cached = _cached_simplified(simplified_path.parent, identity, manifest_name)
         if cached is not None:
             try:
@@ -691,6 +705,7 @@ def _publish_simplified_source(
             simplified, _ = knowledge_simplify.build_simplified_markdown(
                 markdown, original_document_name(doc), progress, api_key=deepseek_api_key,
                 source_ranges=ranges,
+                chapter_starts=chapter_starts,
             )
             chunks = _simplified_chunks(
                 simplified, ranges, original, original_version, paragraph_count,
@@ -715,6 +730,7 @@ def _publish_simplified_source(
 
 def _read_document_ocr_cache(
     doc: Document,
+    *, content_blocks: list[ocr_structure.OcrContentBlock] | None = None,
 ) -> tuple[Path, tuple[str, int, dict[str, int]] | None]:
     ocr_root = settings.ocr_path().resolve()
     result_dir = ocr_root / doc.id
@@ -722,17 +738,22 @@ def _read_document_ocr_cache(
         return result_dir, None
     return result_dir, mineru.read_cached_without_pdf(
         result_dir, page_count=doc.page_count, source_sha256=doc.original_sha256,
+        content_blocks=content_blocks,
     )
 
 
 def _retry_simplified(db: Session, doc: Document, deepseek_api_key: str | None) -> None:
     _set_stage(db, doc, "chunking", "正在读取已发布原文", 45)
     original_version = doc.original_version
-    _, cached = _read_document_ocr_cache(doc)
+    content_blocks: list[ocr_structure.OcrContentBlock] = []
+    _, cached = _read_document_ocr_cache(doc, content_blocks=content_blocks)
     if not original_version or cached is None:
         raise AppError("SIMPLIFY_INPUT_UNAVAILABLE", _SIMPLIFY_INPUT_ERROR, 409)
     markdown, _, _ = cached
-    original = _ordered_markdown_chunks(markdown, ocr=True)
+    chapter_starts = ocr_structure.recover_chapter_starts(
+        knowledge_simplify.markdown_paragraphs(markdown), content_blocks,
+    )
+    original = _ordered_markdown_chunks(markdown, ocr=True, chapter_starts=chapter_starts)
     published = db.execute(
         select(DocumentChunk.paragraph, DocumentChunk.text, DocumentChunk.page)
         .where(
@@ -748,7 +769,10 @@ def _retry_simplified(db: Session, doc: Document, deepseek_api_key: str | None) 
         raise AppError("SIMPLIFY_INPUT_UNAVAILABLE", _SIMPLIFY_INPUT_ERROR, 409)
     for chunk, row in zip(original, published, strict=True):
         chunk.meta["page"] = row.page
-    _publish_simplified_source(db, doc, markdown, original, original_version, deepseek_api_key)
+    _publish_simplified_source(
+        db, doc, markdown, original, original_version, deepseek_api_key,
+        chapter_starts=chapter_starts,
+    )
 
 
 def _source_failure_message(exc: Exception, fallback: str) -> str:
@@ -863,6 +887,7 @@ def _ingest_original(
     db: Session, doc: Document, mineru_token: str | None, deepseek_api_key: str | None,
     *, original_only: bool,
 ) -> None:
+    content_blocks: list[ocr_structure.OcrContentBlock] = []
     original = original_upload_path(doc)
     file_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
     missing_pdf = (original is None and is_scanned_artifact(doc)) or (
@@ -870,7 +895,7 @@ def _ingest_original(
         and (doc.is_scanned or doc.text_source == "ocr")
     )
     if missing_pdf:
-        result_dir, cached = _read_document_ocr_cache(doc)
+        result_dir, cached = _read_document_ocr_cache(doc, content_blocks=content_blocks)
         if cached is None:
             raise AppError(
                 "SOURCE_FILE_UNAVAILABLE", "原始 PDF 已不存在，且没有通过校验的全文 OCR 缓存",
@@ -888,7 +913,9 @@ def _ingest_original(
         if not missing_pdf:
             markdown, result_dir = _ocr_markdown(db, doc, file_path, doc.page_count or 0,
                                                  mineru_token)
-            pages = mineru.markdown_page_lookup(file_path, result_dir, doc.page_count or 0)
+            pages = mineru.markdown_page_lookup(
+                file_path, result_dir, doc.page_count or 0, content_blocks=content_blocks,
+            )
             if doc.original_sha256 is None:
                 with file_path.open("rb") as pdf:
                     doc.original_sha256 = hashlib.file_digest(pdf, "sha256").hexdigest()
@@ -897,6 +924,9 @@ def _ingest_original(
                    text_source="ocr", ocr_result_path=str(result_dir), ocr_task_id="local")
         _publish_scanned_sources(
             db, doc, markdown, pages, deepseek_api_key, original_only=original_only,
+            chapter_starts=ocr_structure.recover_chapter_starts(
+                knowledge_simplify.markdown_paragraphs(markdown), content_blocks,
+            ),
         )
     else:
         _set_stage(db, doc, "chunking", "解析完成，正在切片", 40, text_source="native",

@@ -551,7 +551,9 @@ def _keyword_fallback(corpus: str, start: int, end: int,
     return fused
 
 
-def _attach_section_slices(toc: dict, corpus: str) -> None:
+def _attach_section_slices(
+    toc: dict, corpus: str, *, explicit_chapter_starts: dict[int, str] | None = None,
+) -> None:
     """按目录定位节首，以后续节、章末内容或章界限定正文。"""
     chapters = toc.get("chapters") or []
     chapter_keys = [_heading_key(chapter["title"]) for chapter in chapters]
@@ -566,6 +568,22 @@ def _attach_section_slices(toc: dict, corpus: str) -> None:
     chapter_spans = _find_chapters(
         corpus, chapter_keys, section_keys, spans, section_starts, chapter_starts,
     )
+    explicit_spans: dict[int, _TitleSpan] = {}
+    for start, title in (explicit_chapter_starts or {}).items():
+        if type(start) is not int or not 0 <= start < len(corpus):
+            continue
+        key = _heading_key(title)
+        if not key or chapter_keys.count(key) != 1:
+            continue
+        ci = chapter_keys.index(key)
+        if ci in explicit_spans:
+            raise SimplifyContentError("multiple explicit starts for one chapter")
+        explicit_spans[ci] = _TitleSpan(start, start, markdown=True)
+    ordered_explicit = sorted(explicit_spans.items())
+    if any(left.start >= right.start for (_, left), (_, right)
+           in zip(ordered_explicit, ordered_explicit[1:])):
+        raise SimplifyContentError("explicit chapter starts contradict table of contents order")
+    chapter_spans.update(explicit_spans)
     ordered_chapters = sorted((span, ci) for ci, span in chapter_spans.items())
 
     for chapter in chapters:
@@ -693,12 +711,15 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
                               on_progress: Callable[[int, int], None] | None = None,
                               *, api_key: str | None = None,
                               source_ranges: dict[int, tuple[int, int]] | None = None,
+                              chapter_starts: dict[int, str] | None = None,
                               ) -> tuple[str, dict]:
     """完整简化流程：清洗 → 提目录 → 按节定位 → 按章概括 → 组装。
 
     返回 (简化文档 Markdown, LLM 用量统计)。目录提取失败或 LLM 服务不可用时抛异常，
     无法定位正文的小节保留提示。on_progress 汇报已概括章数及待概括的章数。
     api_key 为本次操作者的有效凭据，显式传入并发子任务；为空时沿用服务端默认。
+    chapter_starts 将一基原文段落编号映射到已验证章名；无效编号或非唯一目录章名忽略，
+    同章多个起点或与目录相悖的章序明确拒绝，不插入标题或改变原文段落编号。
     """
     original_paragraphs = markdown_paragraphs(ocr_markdown)
     cleaned = [clean_ocr_text(paragraph) for paragraph in original_paragraphs]
@@ -713,7 +734,11 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     if not chapters:
         raise RuntimeError("目录解析失败：无法定位章节结构")
 
-    _attach_section_slices(toc, corpus)
+    explicit_chapter_starts = {
+        starts[number - 1]: title for number, title in (chapter_starts or {}).items()
+        if type(number) is int and 1 <= number <= len(cleaned)
+    }
+    _attach_section_slices(toc, corpus, explicit_chapter_starts=explicit_chapter_starts)
 
     # 按批并发概括：每批 4 节，结果按章序拼装，兼顾速度与不截断
     tasks: list[tuple[int, int, dict, list[dict]]] = []

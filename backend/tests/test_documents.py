@@ -635,7 +635,7 @@ def test_scanned_pdf_uses_mineru(client, teacher, monkeypatch):
         return md.read_text(encoding="utf-8"), result_dir
 
     def fake_simplify(markdown, source_name="教材", on_progress=None, *,
-                      api_key=None, source_ranges=None):
+                      api_key=None, source_ranges=None, chapter_starts=None):
         source_ranges[5] = (2, 2)
         return ("# 《scan》知识点简化版\n\n---\n\n## 第一章 函数与极限\n\n"
                 "### 第一节 映射与函数\n\n映射由定义域、目标集和对应法则确定。\n"), {}

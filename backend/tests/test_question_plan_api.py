@@ -3,16 +3,20 @@
 import json
 from collections import Counter
 from itertools import count
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import ChatRequest, ChatSession, Document, GenerationBatch
+from app.models import ChatMessage, ChatRequest, ChatSession, Document, GenerationBatch
+from app.models.base import new_id
 from app.models.bank import DocumentChunk
 from app.models.question import Question as SavedQuestion
-from app.services.rag import chapter_material, material_retrieval
+from app.services.rag import chapter_material, chat_flow, material_retrieval
+from app.services import question_turn
+from app.services.rag.llm import LLMError
 from sdk_model_support import FakeSdkModel, SdkCall, question_strategy_state
 from test_chat_modes import chat_context as chat_context
 
@@ -504,6 +508,220 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     assert detail.status_code == 200, detail.text
     assert detail.json()["question_plan"] == complete["question_plan"]
     _assert_public(detail.json())
+
+
+@pytest.mark.parametrize("resume_mode", ["continue", "failed", "canceled"])
+def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_original(
+    client, teacher, chat_context, sdk_model, monkeypatch, resume_mode,
+) -> None:
+    """Actual SDK reads and registration survive publication, reload and a newer source."""
+    bank, doc, session_id, _ = chat_context
+    texts = [
+        ("第一章 导数", "## 第一章 导数\n导数表示瞬时变化率。\n1. 求函数的导数。"),
+        ("第一章 导数", "### 2.1 尚未定位的小节\n这部分正文不属于已定位的第一章。"),
+        ("第五章 积分", "## 第五章 积分\n定积分用于计算面积。\n1. 计算定积分。"),
+    ]
+    with SessionLocal.begin() as db:
+        document = db.get(Document, doc.id)
+        document.original_version = "temporary-v1"
+        document.chapter_contents_json = None
+        for index, (section, text) in enumerate(texts):
+            db.add(DocumentChunk(
+                id=f"temporary-{index}", bank_id=bank["id"], document_id=doc.id,
+                source_version="temporary-v1", has_original=True, has_simplified=False,
+                page=index + 13, paragraph=index + 1, chunk_index=index, chunk_type="text",
+                section=section, text=text, tokens="", char_count=len(text),
+            ))
+    observed = []
+    chapters = []
+    pages_read = []
+
+    def submit(call):
+        registered = question_strategy_state(call)
+        assert "validation_errors" not in registered, registered
+        chapters.extend(registered["catalog"])
+        observed.append("registered")
+        return {"requirements": {
+            "task_action": "new",
+            "requirement_updates": [{"action": "set", "requirements": {
+                "scope": "整本教材", "all_chapters": True, "total_count": 2,
+                "minimum_per_chapter": 1, "allowed_sources": ["new"],
+                "allowed_types": ["compute"], "difficulties": ["中"],
+            }}],
+            "question_plan": {"requirements": {}, "reason": "先按已定位的两个章节安排练习。",
+                              "allocations": [
+                                  {"target_chapter": chapter, "type": "compute",
+                                   "difficulty": "中", "count": 1} for chapter in chapters
+                              ]},
+        }}
+
+    def register(call):
+        ordered = question_strategy_state(call)
+        assert pages_read == [1, 2, 3]
+        assert [row["paragraph"] for row in ordered["paragraphs"]] == [3]
+        assert ordered["next_paragraph"] is None
+        observed.append("read")
+        first_range = {"title": "第一章 导数", "start_paragraph": 1, "end_paragraph": 2,
+                       "start_anchor": "第一章 导数", "end_anchor": "尚未定位的小节",
+                       "basis": "初次读取，以第五章之前的正文作为暂定章末。"}
+
+        def revise(next_call):
+            registered = question_strategy_state(next_call)
+            assert "validation_errors" not in registered, registered
+            sdk_model.on_tool("request_questions", submit)
+            return {**first_range, "end_paragraph": 1, "end_anchor": "求函数的导数。",
+                    "basis": "复核小节重新起号，收窄章末为13页第一段。"}
+
+        sdk_model.on_tool("register_temporary_chapter", revise)
+        return first_range
+
+    def read(call):
+        if pages_read:
+            previous = question_strategy_state(call)
+            assert [row["paragraph"] for row in previous["paragraphs"]] == [pages_read[-1]]
+            assert previous["next_paragraph"] == pages_read[-1] + 1
+            if pages_read[-1] == 1:
+                assert previous["paragraphs"][0]["pages"] == [13]
+        start = len(pages_read) + 1
+        pages_read.append(start)
+        if start == 3:
+            sdk_model.on_tool("register_temporary_chapter", register)
+        return {"start_paragraph": start, "limit": 1}
+
+    sdk_model.on_tool("read_original_paragraphs", read)
+    prompts = []
+
+    def generate(call):
+        prompt = str(call.messages()[-1]["content"])
+        prompts.append(prompt)
+        stem = ("计算定积分 $\\int_0^1 x^{29}\\,dx$。" if "第五章 积分" in prompt
+                else "求函数 $f(x)=x^{17}$ 的导数。")
+        return json.dumps({"questions": [{"type": "compute", "stem": stem}]})
+
+    sdk_model.on_reply("考研数学命题专家", generate)
+    sdk_model.on_reply("duplicate_index", lambda _: '{"verdict":"distinct","duplicate_index":null}')
+
+    def partial(call):
+        state = question_strategy_state(call)
+        if state["approved"]:
+            return {"decision": {"action": "deliver"}}
+        group = state["groups"][0]
+        return {"decision": {"action": "generate", "chapter_id": group["chapter_id"],
+                             "kind": "compute", "difficulty": "中", "count": 1,
+                             "source_mode": "new"}}
+
+    sdk_model.on_tool("question_strategy_step", partial)
+    base = f"/api/chat/sessions/{session_id}"
+    first_id = str(uuid4())
+    approve = question_turn.approve_candidates
+
+    def interrupt(*args, **kwargs):
+        monkeypatch.setattr(question_turn, "approve_candidates", approve)
+        if resume_mode == "canceled":
+            canceled = client.post(f"{base}/cancel", headers=teacher,
+                                   params={"request_id": first_id})
+            assert canceled.status_code == 202, canceled.text
+            kwargs["cancel_check"]()
+        raise LLMError("fake model failure after the plan was accepted")
+
+    if resume_mode != "continue":
+        monkeypatch.setattr(question_turn, "approve_candidates", interrupt)
+    first = client.post(f"{base}/messages", headers=teacher, json={
+        "request_id": first_id, "mode": "generate",
+        "message": "整本教材每章出1道中等计算题，共2道，全部全新命题。",
+    })
+    assert first.status_code == 200, first.text
+    delivery = first.json()
+    if resume_mode == "canceled":
+        assert delivery["reply"] == chat_flow.PAUSED_REPLY, delivery
+    else:
+        assert delivery["delivery_status"] == (
+            "partial" if resume_mode == "continue" else "failed"
+        ), delivery
+    assert observed == ["read", "registered"]
+    if resume_mode == "continue":
+        assert delivery["questions"][0]["target_chapter"] == chapters[0]
+        assert "已定位范围出题，尚未确认全书覆盖" in delivery["reply"]
+    _assert_public(delivery)
+    with SessionLocal.begin() as db:
+        source = db.get(ChatRequest, (session_id, first_id))
+        assert source.status == ("done" if resume_mode == "continue" else resume_mode)
+        frozen = json.loads(source.input_json)
+        if resume_mode != "continue":
+            assert source.user_message_id
+        assert frozen["generation_plan"]["task_action"] == "new"
+        assert "question_plan" not in frozen["slot_state"]
+        saved = frozen["generation_plan"]["plan"]
+        assert saved["temporary_chapters"][0]["end_paragraph"] == 1
+        assert saved["original_version"] == "temporary-v1"
+        assert saved["requirements"]["all_chapters"] and not saved["catalog_complete"]
+        db.get(Document, doc.id).original_version = "temporary-v2"
+        newer = {"scope": "后来一轮的范围", "types": [{"type": "judge", "count": 3}]}
+        if resume_mode != "continue":
+            session = db.get(ChatSession, session_id)
+            session.slot_state_json = json.dumps(newer)
+            session.last_message_at = source.execution_finished_at + timedelta(seconds=1)
+            db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user",
+                               content="后来一轮的新要求", created_at=session.last_message_at))
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {"task_action": "continue"}})
+    _chapter_strategy(sdk_model)
+    retry_id = str(uuid4())
+    planning_calls = sum("request_questions" in call.tools for call in sdk_model.calls)
+    resumed = client.post(f"{base}/messages", headers=teacher, json=(
+        {"request_id": retry_id, "message": "继续补足已定位范围，其他要求不变。"}
+        if resume_mode == "continue" else {"request_id": retry_id, "retry_of": first_id}
+    ))
+    assert resumed.status_code == 200, resumed.text
+    result = resumed.json()
+    assert result["delivery_status"] == "complete", result
+    assert [item["target_chapter"] for item in result["questions"]] == (
+        chapters[1:] if resume_mode == "continue" else chapters
+    )
+    assert "已定位范围出题，尚未确认全书覆盖" in result["reply"]
+    assert all("这部分正文不属于" not in prompt for prompt in prompts)
+    with SessionLocal() as db:
+        stored = json.loads(db.get(ChatSession, session_id).slot_state_json)
+        again = json.loads(db.get(ChatRequest, (session_id, retry_id)).input_json)[
+            "generation_plan"
+        ]["plan"]
+        assert again["temporary_chapters"] == saved["temporary_chapters"]
+        assert again["original_version"] == "temporary-v1"
+        if resume_mode != "continue":
+            assert stored == newer
+            assert sum("request_questions" in call.tools for call in sdk_model.calls) == planning_calls
+            assert json.loads(db.get(ChatRequest, (session_id, retry_id)).input_json)[
+                "slot_state"
+            ] == frozen["slot_state"]
+    _assert_public(result)
+
+    if resume_mode == "continue":
+        with SessionLocal.begin() as db:
+            session = db.get(ChatSession, session_id)
+            state = json.loads(session.slot_state_json)
+            state["question_progress"]["active"] = True
+            state["types"] = [{"type": "compute", "count": 1}]
+            session.slot_state_json = json.dumps(state)
+
+        def new_task(call):
+            outputs = [item for item in call.input if item.get("type") == "function_call_output"]
+            if outputs:
+                feedback = question_strategy_state(call)
+                assert feedback["planning_material"]["original_version"] == "temporary-v2"
+                assert feedback["planning_material"]["temporary_chapters"] == []
+                return {"requirements": {
+                    "task_action": "new", "clarification": "当前版本尚无可核验正文。",
+                    "clarification_reason": "material_missing",
+                }}
+            return {"requirements": {"task_action": "new"}}
+
+        sdk_model.on_tool("request_questions", new_task)
+        fresh = client.post(f"{base}/messages", headers=teacher, json={
+            "request_id": str(uuid4()), "message": "重新开始一批，使用教材当前版本。",
+        })
+        assert fresh.status_code == 200, fresh.text
+        assert fresh.json()["questions"] == [] and not fresh.json()["done"]
+        with SessionLocal() as db:
+            assert "question_plan" not in json.loads(db.get(ChatSession, session_id).slot_state_json)
 
 
 def test_uploaded_parent_cannot_be_promoted_to_textbook_original_or_broaden_sources(

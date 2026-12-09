@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 from app.services import knowledge_simplify as simplify
 
 
@@ -154,3 +156,88 @@ def test_chapter_exercises_end_last_section_without_cutting_nested_content(monke
     assert "定理后续结论。" in markdown
     assert "### 习题" not in markdown
     assert set(ranges.values()) == {(2, 3), (4, 8), (14, 15)}
+
+
+@pytest.mark.parametrize("last_chapter_has_heading", [False, True])
+def test_recovered_chapter_starts_separate_repeated_sections_and_keep_source_ranges(
+    monkeypatch, last_chapter_has_heading,
+):
+    """缺章名且首节同名时，恢复边界隔开各章，清洗空段不改变回链编号。"""
+    chapters = ["第一章 多项式", "第二章 行列式", "第三章 线性方程组"]
+    title = "§ 1 引言"
+    facts = ["多项式有限幂和定义。", "行列式面积计算定义。", "线性方程组消元步骤。"]
+    paragraphs = [
+        "## 目录\n" + "\n".join(f"{chapter} …… 1\n{title} …… 1" for chapter in chapters),
+        "![](before-first.png)", f"## {title}", facts[0], f"## {title}", facts[1],
+        "![](before-third.png)",
+    ]
+    if last_chapter_has_heading:
+        paragraphs.append(f"## {chapters[2]}")
+    paragraphs.extend([f"## {title}", facts[2]])
+    source = "\n\n".join(paragraphs)
+    toc = {"chapters": [
+        {"title": chapter, "sections": [{"title": title}]} for chapter in chapters
+    ]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+
+    def summarize(messages, **kwargs):
+        prompt_body = messages[-1]["content"].split("\n\n正文：\n", 1)[1]
+        assert "……" not in prompt_body
+        present = [fact for fact in facts if fact in prompt_body]
+        assert len(present) == 1
+        return f"### {title}\n\n{present[0]}", {}
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    chapter_starts = {
+        3: " 第一章  多项式 ", 5: chapters[1],
+        0: chapters[0], len(paragraphs) + 1: chapters[2], True: chapters[0],
+        4: "不存在的章名",
+    }
+    if not last_chapter_has_heading:
+        chapter_starts[8] = chapters[2]
+    ranges: dict[int, tuple[int, int]] = {}
+    markdown, _ = simplify.build_simplified_markdown(
+        source, source_ranges=ranges, chapter_starts=chapter_starts,
+    )
+
+    output = simplify.markdown_paragraphs(markdown)
+    expected_ranges = [(3, 4), (5, 7), (len(paragraphs) - 1, len(paragraphs))]
+    for chapter, fact, bounds in zip(chapters, facts, expected_ranges):
+        assert f"## {chapter}\n\n### {title}\n\n{fact}" in markdown
+        assert ranges[output.index(fact) + 1] == bounds
+    assert len(ranges) == 3
+    assert simplify.markdown_paragraphs(source) == paragraphs
+
+
+def test_recovered_chapter_start_ignores_ambiguous_normalized_toc_title():
+    """标准化后重名的目录章不能用恢复章名猜测归属。"""
+    title = "§ 1 引言"
+    toc = {"chapters": [
+        {"title": chapter, "sections": [{"title": title}]}
+        for chapter in ("第一章 多项式", "第一章  多项式")
+    ]}
+    corpus = f"\n## {title}\n\n多项式定义。\n\n## {title}\n\n另一章定义。"
+
+    simplify._attach_section_slices(
+        toc, corpus, explicit_chapter_starts={1: "第一章 多项式"},
+    )
+
+    assert all(chapter["sections"][0]["_slice"] is None for chapter in toc["chapters"])
+
+
+@pytest.mark.parametrize("starts", [
+    {1: "第一章 多项式", 10: "第一章 多项式"},
+    {10: "第一章 多项式", 1: "第二章 行列式"},
+])
+def test_recovered_chapter_starts_reject_conflicting_boundaries(starts):
+    """同章多起点或反向章序均明确拒绝，避免生成错误跨章切片。"""
+    toc = {"chapters": [
+        {"title": chapter, "sections": [{"title": "§ 1 引言"}]}
+        for chapter in ("第一章 多项式", "第二章 行列式")
+    ]}
+
+    with pytest.raises(simplify.SimplifyContentError, match="explicit"):
+        simplify._attach_section_slices(
+            toc, "\n## § 1 引言\n\n多项式定义。\n\n## § 1 引言\n\n行列式定义。",
+            explicit_chapter_starts=starts,
+        )

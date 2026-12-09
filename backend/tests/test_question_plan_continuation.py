@@ -14,6 +14,7 @@ from app.schemas.question import (
     ChapterReference, ChapterSourceRequirement, GenerateParams, OriginalPartialItem, Question, QuestionAllocation,
     QuestionPlan, QuestionProvenance, QuestionRequirements, QuestionType, TypeCount,
     RequirementConstraint,
+    TemporaryChapterRange,
 )
 from app.services import generation, question_planning, question_review, question_turn
 from app.services.question_review import ReviewStats
@@ -326,6 +327,20 @@ def test_nonplan_content_signature_retains_legacy_source_and_directive_semantics
     else:
         directive = "变更命题指令"
     assert first != question_turn._content_signature(ctx, params, {}, directive, "")
+
+
+def test_temporary_range_change_invalidates_same_version_content_checkpoint(db):
+    params = _params()
+    chapter_range = TemporaryChapterRange(
+        bank_id="bank", document_id="doc", original_version="v1", title=CHAPTER.title,
+        start_paragraph=1, end_paragraph=3, start_anchor="第一章", end_anchor="章末正文",
+        basis="正文标题和章末段落",
+    )
+    params.question_plan.temporary_chapters = [chapter_range]
+    ctx = _context(db)
+    before = question_turn._content_signature(ctx, params, {}, "", "")
+    params.question_plan.temporary_chapters = [chapter_range.model_copy(update={"end_paragraph": 2})]
+    assert before != question_turn._content_signature(ctx, params, {}, "", "")
 
 
 @pytest.mark.parametrize("change", ["count", "constraint", "new-task", "completed"])

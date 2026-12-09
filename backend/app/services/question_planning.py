@@ -13,6 +13,7 @@ from app.schemas.question import (
     QuestionAllocation, QuestionPlan,
     QuestionRequirements, QuestionRequirementUpdate, QuestionType, RequirementConstraint,
     RequirementQuota, SourceMode, TypeCount,
+    TemporaryChapterRange,
 )
 from app.services.generation_cancellation import GenerationCanceled
 
@@ -93,8 +94,25 @@ def validate_plan(plan: QuestionPlan) -> QuestionPlan:
     chapters = [*req.chapters,
                 *(q.target_chapter for q in req.quotas if q.target_chapter is not None),
                 *(row.target_chapter for row in req.chapter_sources)]
-    if req.all_chapters and not (plan.catalog_complete and catalog and plan.original_version):
-        raise ValueError("完整教材目录尚未核验，请明确可核验章节后继续")
+    if req.all_chapters and not (catalog and plan.original_version and (
+        plan.catalog_complete or plan.unresolved_scope
+    )):
+        raise ValueError("完整教材目录尚未核验，请先定位可核验章节并说明待定位范围")
+    temporary_ids = set()
+    occupied: list[tuple[int, int]] = []
+    for chapter_range in plan.temporary_chapters:
+        if (chapter_range.original_version != plan.original_version
+                or catalog.get(chapter_range.reference.id) != chapter_range.reference):
+            raise ValueError("临时章节必须绑定计划的固定原文版本与章节标识")
+        if chapter_range.reference.id in temporary_ids or any(
+            chapter_range.start_paragraph <= end and start <= chapter_range.end_paragraph
+            for start, end in occupied
+        ):
+            raise ValueError("临时章节范围重复或重叠")
+        temporary_ids.add(chapter_range.reference.id)
+        occupied.append((chapter_range.start_paragraph, chapter_range.end_paragraph))
+    if plan.temporary_chapters and plan.catalog_complete:
+        raise ValueError("临时章节不能证明全书目录完整")
     if (chapters or any(row.target_chapter is not None for row in plan.allocations)) and (
         not catalog or not plan.original_version
     ):
@@ -280,8 +298,6 @@ def migrate_legacy_requirements(state: dict, facts: dict) -> dict:
     selectors = ([row["id"] for row in resolved] if resolved else legacy.get("chapters")) or []
     if not catalog or not facts.get("original_version"):
         raise ValueError("旧按章要求尚无可核验目录，请补充教材或明确可核验章节。")
-    if not selectors and not facts.get("catalog_complete"):
-        raise ValueError("旧要求覆盖全书，但完整目录尚未核验，请补充目录或明确章节。")
     selected_ids = set()
     for selector in selectors:
         matches = [chapter for chapter in catalog if chapter.id == selector
@@ -604,22 +620,42 @@ def prepare_planning_context(
     )
     if (pinned.bank_id, pinned.document_id) != (ctx.session.bank_id, ctx.session.document_id):
         raise ValueError("固定教材不属于当前会话")
+    saved = prepare_planning_state(ctx.slot_state).get("question_plan")
+    previous = QuestionPlan.model_validate(saved) if isinstance(saved, dict) else None
+    if previous is not None and any(
+        (item.bank_id, item.document_id) != (ctx.session.bank_id, ctx.session.document_id)
+        for item in previous.temporary_chapters
+    ):
+        previous = None
+    if previous is not None and previous.temporary_chapters and pinned_scope is None:
+        pinned = material_retrieval.MaterialScope(
+            pinned.bank_id, pinned.document_id, previous.original_version, previous.simplified_version,
+        )
     check()
     facts = {"catalog": [], "catalog_complete": False, "catalog_loaded": False,
+             "bank_id": pinned.bank_id, "document_id": pinned.document_id,
+             "temporary_chapters": [],
              "original_version": pinned.original_version,
              "simplified_version": pinned.simplified_version}
     requirements = requirements_from_state(ctx.slot_state)
     needs_catalog = (force_catalog or requirements.all_chapters or requirements.chapters
+                     or previous is not None and bool(previous.temporary_chapters)
                      or isinstance(ctx.slot_state.get("chapter_requirements"), dict)
                      or re.search(r"每章|各章|逐章|全书|整[本份部]教材|全部章节|所有章节|第.+章|chapter",
                                   ctx.message, re.IGNORECASE))
     if not needs_catalog:
         return facts
-    catalog, _materials = chapter_material.load_snapshot(pinned, check)
+    temporary = previous.temporary_chapters if previous is not None else []
+    catalog, _materials = (
+        chapter_material.load_snapshot(pinned, check, temporary_chapters=temporary)
+        if temporary else chapter_material.load_snapshot(pinned, check)
+    )
     return {
         "catalog": [{"id": chapter.id, "title": chapter.title} for chapter in catalog.chapters],
         "catalog_complete": catalog.complete, "catalog_loaded": True,
         "catalog_issues": list(catalog.issues),
+        "bank_id": pinned.bank_id, "document_id": pinned.document_id,
+        "temporary_chapters": [item.model_dump(mode="json") for item in temporary],
         "original_version": pinned.original_version,
         "simplified_version": pinned.simplified_version,
     }
@@ -631,6 +667,26 @@ def finalize_plan(
     """Bind model allocations to canonical requirements and server-owned material facts."""
     requirements = requirements_from_state(state)
     facts = context or {}
+    if proposed is not None:
+        from app.services.rag import chapter_material, material_retrieval
+
+        temporary = [TemporaryChapterRange.model_validate(row) for row in facts.get(
+            "temporary_chapters", proposed.temporary_chapters,
+        )]
+        if context is not None and any(item not in temporary for item in proposed.temporary_chapters):
+            raise ValueError("临时章节必须先通过定位工具注册")
+        if temporary:
+            first = temporary[0]
+            scope = material_retrieval.MaterialScope(
+                facts.get("bank_id", first.bank_id), facts.get("document_id", first.document_id),
+                facts.get("original_version", proposed.original_version),
+                facts.get("simplified_version", proposed.simplified_version),
+            )
+            catalog, _materials = chapter_material.load_snapshot(scope, temporary_chapters=temporary)
+            facts = {**facts, "catalog": [{"id": row.id, "title": row.title}
+                                          for row in catalog.chapters],
+                     "catalog_complete": False, "catalog_issues": list(catalog.issues),
+                     "temporary_chapters": [item.model_dump(mode="json") for item in temporary]}
     if isinstance(state.get("chapter_requirements"), dict):
         state = migrate_legacy_requirements(state, facts)
         requirements = requirements_from_state(state)
@@ -641,11 +697,21 @@ def finalize_plan(
     ):
         raise ValueError("；".join(conflicts))
     if proposed is not None:
+        complete = facts.get("catalog_complete", proposed.catalog_complete)
+        unresolved = []
+        reason = proposed.reason
+        if requirements.all_chapters and not complete:
+            unresolved = list(facts.get("catalog_issues") or proposed.unresolved_scope or [
+                "其余正文章节和段落尚待定位",
+            ])
+            notice = "已定位范围出题，尚未确认全书覆盖"
+            if notice not in reason:
+                reason = reason[:3950] + "。" + notice + "。"
         plan = QuestionPlan.model_validate({
             **proposed.model_dump(mode="json"),
-            "requirements": requirements,
+            "requirements": requirements, "reason": reason, "unresolved_scope": unresolved,
             **{key: facts[key] for key in ("catalog", "catalog_complete", "original_version",
-                                           "simplified_version") if key in facts},
+                                           "simplified_version", "temporary_chapters") if key in facts},
         })
         return validate_plan(plan)
     if requirements.all_chapters or requirements.chapters:
