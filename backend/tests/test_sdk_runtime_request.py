@@ -39,9 +39,17 @@ def wire(monkeypatch):
     return install
 
 
-def _completion(model, *, text=None, tool=None, call_id=None):
+def _completion(model, *, text=None, tool=None, tools=None, call_id=None):
     message = {"role": "assistant", "content": text}
-    if tool is not None:
+    if tools is not None:
+        message["tool_calls"] = [
+            {
+                "id": f"call_{name}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }
+            for name, arguments in tools
+        ]
+    elif tool is not None:
         name, arguments = tool
         message["tool_calls"] = [{
             "id": call_id or f"call_{name}", "type": "function",
@@ -50,7 +58,7 @@ def _completion(model, *, text=None, tool=None, call_id=None):
     return httpx.Response(200, json={
         "id": "fixture-completion", "object": "chat.completion", "created": 1, "model": model,
         "choices": [{"index": 0, "message": message,
-                     "finish_reason": "tool_calls" if tool is not None else "stop"}],
+                     "finish_reason": "tool_calls" if tool is not None or tools else "stop"}],
     })
 
 
@@ -335,7 +343,7 @@ def test_sdk_forces_the_first_tool_and_continues_only_for_json(wire, terminal):
 
     def handler(request, body):
         calls.append(body)
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         if len(calls) == 1:
             assert body["tool_choice"] == {"type": "function", "function": {"name": "verify"}}
             return _completion(body["model"], tool=("verify", {"value": 4}))
@@ -438,23 +446,61 @@ def test_auth_failure_after_observation_cannot_replay_business_action(wire, monk
         )
     assert len(runs) == 1
 
-def test_parallel_actions_from_noncompliant_provider_never_run(wire):
+def test_parallel_read_tools_from_provider_are_executed(wire):
+    actions = []
+    calls = 0
+
+    @function_tool(failure_error_function=None)
+    def read_catalog() -> str:
+        """Read the fixture catalog."""
+        actions.append("catalog")
+        return "catalog"
+
+    @function_tool(failure_error_function=None)
+    def read_sources() -> str:
+        """Read the fixture sources."""
+        actions.append("sources")
+        return "sources"
+
+    def handler(request, body):
+        nonlocal calls
+        calls += 1
+        assert body["parallel_tool_calls"] is True
+        if calls == 1:
+            return _completion(body["model"], tools=[("read_catalog", {}), ("read_sources", {})])
+        return _completion(body["model"], text="complete")
+
+    wire(handler)
+    result = sdk_runtime.run_agent(
+        "planner", "Read the catalog and sources", "Plan", _user_key(_OFFICIAL),
+        [read_catalog, read_sources],
+    )
+    assert sorted(actions) == ["catalog", "sources"]
+    assert result == "complete"
+
+
+def test_terminal_tool_is_rejected_with_other_parallel_calls_before_execution(wire):
     actions = []
 
     @function_tool(failure_error_function=None)
-    def change() -> str:
-        """Stage a fixture change."""
-        actions.append(1)
-        return "ok"
+    def deliver() -> str:
+        """Submit the fixture plan."""
+        actions.append("deliver")
+        return "delivered"
+
+    @function_tool(failure_error_function=None)
+    def read_catalog() -> str:
+        """Read the fixture catalog."""
+        actions.append("catalog")
+        return "catalog"
 
     def handler(request, body):
-        data = _completion(body["model"], tool=("change", {})).json()
-        calls = data["choices"][0]["message"]["tool_calls"]
-        calls.append({**calls[0], "id": "call_another"})
-        return httpx.Response(200, json=data)
+        return _completion(body["model"], tools=[("deliver", {}), ("read_catalog", {})])
 
     wire(handler)
     with pytest.raises(sdk_runtime.InvalidTermination):
-        sdk_runtime.run_agent("fixture", "Stage changes", "Go", _user_key(_OFFICIAL), [change],
-                              terminal_tools=["change"])
+        sdk_runtime.run_agent(
+            "fixture", "Read and deliver", "Go", _user_key(_OFFICIAL),
+            [deliver, read_catalog], terminal_tools=["deliver"],
+        )
     assert actions == []

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from agents import (
     Agent, AgentOutputSchemaBase, FunctionTool, FunctionToolResult, Handoff, Model, ModelResponse,
     ModelSettings, ModelTracing, RunConfig, RunContextWrapper, RunHooks, Runner, RunResult, Tool,
-    ToolsToFinalOutputResult,
+    ToolExecutionConfig, ToolsToFinalOutputResult,
 )
 from agents.exceptions import AgentsException, MaxTurnsExceeded, UserError
 from agents.items import ItemHelpers, TResponseInputItem
@@ -221,6 +221,7 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
         self.cancel_check: Callable[[], None] | None = None
         self.thinking: bool | None = None
         self.input_filter: _ModelInputFilter | None = None
+        self.exclusive_tool_names: frozenset[str] = frozenset()
 
     async def get_response(
         self, system_instructions: str | None, input: str | list[TResponseInputItem],
@@ -243,10 +244,14 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
                     previous_response_id=previous_response_id, conversation_id=conversation_id,
                     prompt=prompt,
                 )
-                if options.parallel_tool_calls is False and sum(
-                    item.type == "function_call" for item in response.output
-                ) > 1:
-                    raise InvalidTermination("模型未返回唯一的工具操作")
+                function_calls = [
+                    item for item in response.output if item.type == "function_call"
+                ]
+                if (
+                    len(function_calls) > 1
+                    and any(item.name in self.exclusive_tool_names for item in function_calls)
+                ):
+                    raise InvalidTermination("终止操作不能与其他工具调用并行")
                 if self.input_filter is not None:
                     self.input_filter.calibrate(response.usage.input_tokens)
                 return response
@@ -305,6 +310,7 @@ async def open_model(runtime: llm.LlmRuntime) -> AsyncIterator[Model]:
 
 
 _CANCEL_POLL_SECONDS = 0.25
+_MAX_FUNCTION_TOOL_CONCURRENCY = 20
 
 
 class _CancellationHooks(RunHooks):
@@ -379,6 +385,9 @@ async def _execute_turn(
         run_config=RunConfig(
             tracing_disabled=True, trace_include_sensitive_data=False,
             call_model_input_filter=input_filter,
+            tool_execution=ToolExecutionConfig(
+                max_function_tool_concurrency=_MAX_FUNCTION_TOOL_CONCURRENCY,
+            ),
         ),
     )
     if cancel_check is None:
@@ -434,10 +443,11 @@ def run_agent(
                 model.cancel_check = cancel_check
                 model.thinking = False if max_output_tokens is not None else None
                 model.input_filter = input_filter
+                model.exclusive_tool_names = terminal_names
             agent: Agent = Agent(
                 name=name, instructions=instructions, model=model, tools=list(tools),
                 model_settings=ModelSettings(
-                    parallel_tool_calls=False, max_tokens=max_output_tokens, tool_choice=first_tool,
+                    parallel_tool_calls=True, max_tokens=max_output_tokens, tool_choice=first_tool,
                     temperature=temperature,
                 ),
                 tool_use_behavior=finish_on_tool if terminal_names else "run_llm_again",
@@ -529,7 +539,7 @@ def run_json_agent(
             agent: Agent = Agent(
                 name=name, instructions=instructions, model=model, tools=offered_tools,
                 model_settings=ModelSettings(
-                    parallel_tool_calls=False, max_tokens=budget, temperature=temperature,
+                    parallel_tool_calls=True, max_tokens=budget, temperature=temperature,
                     extra_args={"response_format": {"type": "json_object"}},
                     tool_choice=first_tool,
                 ),
