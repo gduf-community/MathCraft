@@ -91,24 +91,27 @@ def test_history_orders_a_turn_when_message_timestamps_match(client, teacher, db
 
 
 @pytest.fixture
-def variant_session(client, teacher, monkeypatch):
+def variant_session(client, teacher, db, monkeypatch):
     """为连续出题提供同范围、可定位的计算题和选择题母题。"""
+    from app.models import Document
+    from app.models.bank import DocumentChunk
     from app.services.rag import question_gen
 
     bank, doc = _setup(client, teacher)
     doc_id = doc["document_id"]
 
-    def ordered_blocks(bank_id, document_id, *, source, source_version):
-        assert (bank_id, document_id, source) == (bank["id"], doc_id, "original")
-        return [{
-            "source": source, "source_version": source_version, "document_id": doc_id,
-            "chunk_id": "derivative-exercises", "page": 1,
-            "text": ("# 导数\n## 计算题\n1. 求函数 $f(x)=x^2$ 的导数。\n"
-                     "## 单项选择题\n2. 选择函数 $f(x)=x^2$ 的导数。\n"
-                     "A. $2x$ B. $x$ C. $2$ D. $0$"),
-        }]
-
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered_blocks)
+    version = "variant-exercises-v1"
+    db.get_one(Document, doc_id).original_version = version
+    text = ("# 导数\n## 计算题\n1. 求函数 $f(x)=x^2$ 的导数。\n"
+            "## 单项选择题\n2. 选择函数 $f(x)=x^2$ 的导数。\n"
+            "A. $2x$ B. $x$ C. $2$ D. $0$")
+    db.add(DocumentChunk(
+        id="derivative-exercises", bank_id=bank["id"], document_id=doc_id,
+        source_version=version, has_original=True, has_simplified=False,
+        chunk_index=0, chunk_type="question", section="导数", page=1, paragraph=1,
+        text=text, tokens="导数 计算题 单项选择题", char_count=len(text),
+    ))
+    db.commit()
     monkeypatch.setattr(question_gen, "is_source_variant", lambda q, parent, *_: q.type == parent.kind)
     response = client.post(
         "/api/chat/sessions", headers=teacher, json={"bank_id": bank["id"], "document_id": doc_id},

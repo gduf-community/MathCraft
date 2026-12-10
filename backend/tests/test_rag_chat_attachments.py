@@ -731,12 +731,14 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
     content = planner.messages()[-1]["content"]
     assert isinstance(content, str)
     image_keys = {"image_exercise", "image_note", "screenshot_scope"}
-    assert image_keys.isdisjoint(json.loads(content)["current_requirements"])
+    payload = json.loads(content)
+    assert [entry["kind"] for entry in payload["source_index"]] == ["textbook"]
+    assert image_keys.isdisjoint(payload["current_requirements"])
     assert image_keys.isdisjoint(continued.json()["slot_state"])
     assert image_keys.isdisjoint(_session_slots(base.rsplit("/", 1)[-1]))
     assert "pending_question_batch" not in continued.json()["slot_state"]
     assert all(marker not in content for marker in (stem, "截图里的加法题", "excluded-material"))
-    assert tool_reads == ["", ""]  # 需求模型和出题策略各读取一次。
+    assert tool_reads == [""]  # 出题策略的附件读取也必须为空。
     assert signature.call_args_list
     for recorded in signature.call_args_list:
         directive, material = recorded.args[-2:]

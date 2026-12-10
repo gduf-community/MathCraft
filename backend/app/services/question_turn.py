@@ -918,10 +918,13 @@ def prepare_question_turn(
     scope = material_retrieval.pin_material(
         ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
     )
-    plan = ctx.slot_state.get("question_plan")
-    if isinstance(plan, dict) and plan.get("original_version"):
+    chapter_plan = question_planning.continuing_chapter_plan(
+        ctx.slot_state, scope.bank_id, scope.document_id,
+    )
+    if chapter_plan is not None:
         scope = material_retrieval.MaterialScope(
-            scope.bank_id, scope.document_id, plan["original_version"], plan.get("simplified_version"),
+            scope.bank_id, scope.document_id, chapter_plan.original_version,
+            chapter_plan.simplified_version,
         )
     if ctx.restoring_pdf_evidence:
         scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)

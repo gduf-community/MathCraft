@@ -110,20 +110,38 @@ def test_pdf_declaration_survives_binding_and_uses_server_page_identity():
         QuestionRequest.model_validate({"pdf_corrections": [{**correction, "start_page": 8}]})
 
 
-def test_continuing_official_plan_after_new_material_is_published(monkeypatch):
+@pytest.mark.parametrize("binding", ["catalog_only", "official", "temporary"])
+def test_continuation_versions_after_material_is_republished(monkeypatch, binding):
     facts = _facts()
     old = {"requirements": {"scope": "多项式"}, "catalog": facts["catalog"],
            "original_version": "v1", "simplified_version": "s1", "reason": "一次练习",
            "allocations": [{"type": "compute", "count": 1, "difficulty": "中"}]}
+    ranges = []
+    if binding == "temporary":
+        declaration = _declaration()
+        declaration.pop("local_id")
+        chapter = TemporaryChapterRange(bank_id="b", document_id="d", original_version="v1",
+                                       **declaration)
+        ranges.append(chapter)
+        old["temporary_chapters"] = [chapter.model_dump()]
+        old["catalog"] = [*old["catalog"], chapter.reference.model_dump()]
+    if binding != "catalog_only":
+        ref = old["catalog"][-1]
+        old["requirements"]["chapters"] = [ref]
+        old["allocations"][0]["target_chapter"] = ref
     ctx = SimpleNamespace(session=SimpleNamespace(bank_id="b", document_id="d"),
                           slot_state={"question_plan": old}, message="继续",
                           user=SimpleNamespace(id="u"), check_access=lambda: None,
                           cancel_check=lambda: False)
     monkeypatch.setattr(material_retrieval, "pin_material", lambda *a, **kw:
                         material_retrieval.MaterialScope("b", "d", "v2", "s2"))
-    def snapshot(scope, check):
-        assert (scope.original_version, scope.simplified_version) == ("v1", "s1")
-        return _catalog(facts["catalog"]), {}
+    expected = ("v2", "s2") if binding == "catalog_only" else ("v1", "s1")
+
+    def snapshot(scope, check, *, temporary_chapters=()):
+        assert (scope.original_version, scope.simplified_version) == expected
+        assert list(temporary_chapters) == ranges
+        return _catalog(old["catalog"]), {}
 
     monkeypatch.setattr(chapter_material, "load_snapshot", snapshot)
-    assert prepare_planning_context(ctx, force_catalog=True)["original_version"] == "v1"
+    context = prepare_planning_context(ctx, force_catalog=True)
+    assert (context["original_version"], context["simplified_version"]) == expected

@@ -206,7 +206,19 @@ def test_labeled_images_and_partial_pdf_reach_first_model_and_retry(
         assert retry.json()["questions"] == [] and not retry.json()["done"]
     assert retry.json()["user_message"] == first.json()["user_message"]
     initial, resumed = attempts
-    assert initial == resumed
+    if mode == "generate":
+        def planning_prompt(part):
+            context = json.loads(part["text"])
+            # Each planner issues fresh handles for the same authorized sources on replay.
+            handles = [source.pop("reference_id") for source in context["source_index"]]
+            assert handles and all(isinstance(handle, str) and handle for handle in handles)
+            assert len(handles) == len(set(handles))
+            return {**part, "text": context}
+
+        assert planning_prompt(initial[0]) == planning_prompt(resumed[0])
+        assert initial[1:] == resumed[1:]
+    else:
+        assert initial == resumed
     prompt, left_label, left_image, right_label, right_image = initial
     assert all(token in prompt["text"] for token in (
         "混合.pdf", "first-page-marker", "共 2 页，第 2 页没有已提取的文字",

@@ -601,6 +601,26 @@ def params_from_plan(state: dict, bank_id: str, document_id: str) -> tuple[Gener
     return params, scope
 
 
+def continuing_chapter_plan(state: dict, bank_id: str, document_id: str) -> QuestionPlan | None:
+    """Return the active plan whose chapter references depend on a pinned material version."""
+    saved = prepare_planning_state(state).get("question_plan")
+    if not isinstance(saved, dict):
+        return None
+    plan = QuestionPlan.model_validate(saved)
+    if not plan.original_version or any(
+        (item.bank_id, item.document_id) != (bank_id, document_id)
+        for item in plan.temporary_chapters
+    ):
+        return None
+    req = plan.requirements
+    if (plan.temporary_chapters or req.all_chapters or req.chapters or req.chapter_sources
+            or req.minimum_per_chapter is not None
+            or any(quota.target_chapter is not None for quota in req.quotas)
+            or any(row.target_chapter is not None for row in plan.allocations)):
+        return plan
+    return None
+
+
 def prepare_planning_context(
     ctx: "ChatContext", *, force_catalog: bool = False, pinned_scope: "MaterialScope | None" = None,
 ) -> dict:
@@ -621,14 +641,8 @@ def prepare_planning_context(
     )
     if (pinned.bank_id, pinned.document_id) != (ctx.session.bank_id, ctx.session.document_id):
         raise ValueError("固定教材不属于当前会话")
-    saved = prepare_planning_state(ctx.slot_state).get("question_plan")
-    previous = QuestionPlan.model_validate(saved) if isinstance(saved, dict) else None
-    if previous is not None and any(
-        (item.bank_id, item.document_id) != (ctx.session.bank_id, ctx.session.document_id)
-        for item in previous.temporary_chapters
-    ):
-        previous = None
-    if previous is not None and previous.original_version and pinned_scope is None:
+    previous = continuing_chapter_plan(ctx.slot_state, pinned.bank_id, pinned.document_id)
+    if previous is not None and pinned_scope is None:
         pinned = material_retrieval.MaterialScope(
             pinned.bank_id, pinned.document_id, previous.original_version, previous.simplified_version,
         )
@@ -640,7 +654,7 @@ def prepare_planning_context(
              "simplified_version": pinned.simplified_version}
     requirements = requirements_from_state(ctx.slot_state)
     needs_catalog = (force_catalog or requirements.all_chapters or requirements.chapters
-                     or previous is not None and bool(previous.temporary_chapters)
+                     or previous is not None
                      or isinstance(ctx.slot_state.get("chapter_requirements"), dict)
                      or re.search(r"每章|各章|逐章|全书|整[本份部]教材|全部章节|所有章节|第.+章|chapter",
                                   ctx.message, re.IGNORECASE))

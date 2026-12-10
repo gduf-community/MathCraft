@@ -5,6 +5,7 @@ from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from threading import BoundedSemaphore, Event
 from time import monotonic
 from typing import TypeVar
@@ -76,11 +77,14 @@ def search_pinned(
     version = scope.original_version if source == "original" else scope.simplified_version
     if version is None:
         return MaterialHits(None, [])
-    if allowed_chunk_ids is not None and not allowed_chunk_ids:
-        return MaterialHits(version, [])
-    result = retrieval.hybrid_retrieve(
+    search = retrieval.hybrid_retrieve
+    if allowed_chunk_ids is not None:
+        if not allowed_chunk_ids:
+            return MaterialHits(version, [])
+        search = partial(search, chunk_ids=allowed_chunk_ids)
+    result = search(
         scope.bank_id, query, document_id=scope.document_id, source=source,
-        source_version=version, cancel_check=cancel_check, chunk_ids=allowed_chunk_ids,
+        source_version=version, cancel_check=cancel_check,
     )
     cancel_check()
     return MaterialHits(version, result["reranked"], result["recall_incomplete"])
