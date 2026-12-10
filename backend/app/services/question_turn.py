@@ -20,6 +20,7 @@ from app.schemas.question import (
     ChapterReference, ChapterSourceRequirement, GenerateParams, OriginalShortage, Question,
     QuestionRequirements,
 )
+from app.evaluation.question_trace import trace_stage
 from app.services import generation, question_planning, question_review
 from app.services.generation import GenerationEvents
 from app.services.generation_lifecycle import error_code
@@ -481,14 +482,18 @@ def approve_candidates(
 
     requested = (params.question_plan.total_count if params.question_plan is not None
                  else sum(item.count for item in params.types))
-    questions, stats, groups = review_with_refill(
-        candidates, params, requested, existing_stems, review, refill,
-        progress_cb=progress, cancel_check=cancel_check, initial_events=initial_events,
-        deduper=deduper, preapproved_originals=preapproved_originals,
-        preapproved_questions=preapproved_questions,
-        api_key=api_key, material_tools=tools,
-        published_questions=published_questions,
-    )
+    with trace_stage("delivery.workflow", count=requested) as details:
+        details["initial_candidates"] = len(candidates)
+        questions, stats, groups = review_with_refill(
+            candidates, params, requested, existing_stems, review, refill,
+            progress_cb=progress, cancel_check=cancel_check, initial_events=initial_events,
+            deduper=deduper, preapproved_originals=preapproved_originals,
+            preapproved_questions=preapproved_questions,
+            api_key=api_key, material_tools=tools,
+            published_questions=published_questions,
+        )
+        details.update(delivered_count=len(questions), group_count=len(groups),
+                       status=stats.delivery_status)
     return QuestionTurnResult(
         questions, stats, groups,
         params.question_plan.total_count if params.question_plan else requested,

@@ -2,8 +2,6 @@
 
 本文件由根目录 `openapi.json` 自动生成；运行时契约以 `/openapi.json` 和 `/docs` 为准。
 
-教材原 PDF 页核验属于内部 Agent 工具，复用现有对话入口，不新增 HTTP 页预览接口。物理页映射、模型视觉要求和异常边界见[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。
-
 后端入口为 `app.main:app`，示例地址 `http://127.0.0.1:8000`。除健康检查及公开认证流程外，受保护 HTTP 接口使用 `Authorization: Bearer <access_token>`；刷新要求 HttpOnly Cookie、可信 Origin 和 `X-CSRF-Token`；退出另外要求本标签的 `Authorization`，仅撤销该访问令牌绑定的会话，不清除其他会话的共享 Cookie。
 
 认证、资料字段、错误响应以 OpenAPI schema 为准，不再使用历史单用户设置接口。完整认证与迁移约定见 [用户系统实施规格](implementation/用户系统实施规格.md) 和[认证设计](requirements/用户系统功能规格.md)。
@@ -28,7 +26,7 @@
 
 运维 V2 提供管理员只读概览、运行列表及基本详情，响应 `schema_version` 为 `v2`。查询仅投影正式 SQL 台账，支持受理时间、账号、入口、状态及会话／任务／批次筛选，列表使用 `limit`/`offset`；未知与空值保留，不返回正文或质量结论。`from`/`to` 只接受带时区的 ISO 8601 字符串；数字时间戳、无效日期及 UTC 范围溢出返回 `422 VALIDATION_ERROR`。SQLAlchemy Enum 结果解码失败返回 `503 OPS_DATA_UNAVAILABLE`，不回显内部值或 SQL。`error_code` 仅展示已确认的 RunErrorCode 安全分类；未知值显示 `UNKNOWN`，无错误保留 `null`，旧分类和自由文本不直接透传。对话出题写入正式台账，历史参数化运行仍可查询。部署须先升级迁移。表缺失、契约不兼容或读取失败返回 `503 OPS_DATA_UNAVAILABLE`，不回退合成数据。前端 V2 适配及隔离页面联调已完成，合并后及部署仍需验收。完整字段、错误和交接边界见[运维查询 V2 接口与查询设计](design/运维查询V2接口与查询设计.md)，职责见[三人分工](implementation/运维后台三人实施分工方案.md)。依赖监测、告警、质量统计、复杂清理、自监控和正文审计不属于当前接口范围。
 
-出题执行的阶段元数据由 `app.services.run_events` 写入标准错误流。离线评估使用独立数据集及 `eval` extra。运维查询仍读取 SQL 台账。参见[运行事件与离线评估设计](design/运行事件与离线评估设计.md)。
+出题轨迹预约与读取接口按 `question-traces` 分组，需登录并校验归属。出题执行的阶段元数据由 `app.services.run_events` 写入标准错误流。离线评估使用独立数据集及 `eval` extra。运维查询仍读取 SQL 台账。参见[运行事件与离线评估设计](design/运行事件与离线评估设计.md)。
 
 ## admin
 
@@ -127,6 +125,13 @@
 | `POST` | `/api/chat/sessions/{session_id}/question-revision/discard` | Discard Question Revision |
 | `POST` | `/api/chat/sessions/{session_id}/question-revision/save` | Save Question Revision |
 | `GET` | `/api/chat/sessions/{session_id}/requests/{request_id}` | Read Chat Request |
+
+## question-traces
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/chat/sessions/{session_id}/question-traces` | 预约采集下一次出题轨迹 |
+| `GET` | `/api/question-traces/{trace_id}` | 读取本人出题轨迹 |
 
 ## export
 
@@ -239,4 +244,4 @@
 | `POST` | `/api/users/me/model-settings/test-mineru` | 测试 MinerU 连接与鉴权（不验证文件解析） |
 | `PUT` | `/api/users/me/user-no` | Change User No |
 
-共 124 个 HTTP 操作。WebSocket 契约与启动配置见根目录 README。
+共 126 个 HTTP 操作。WebSocket 契约与启动配置见根目录 README。

@@ -2,6 +2,7 @@
 import json
 import logging
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Literal
@@ -21,6 +22,7 @@ from app.db import SessionLocal, get_db
 from app.deps import get_current_user, require_teacher, resolve_bank_access
 from app.errors import AppError
 from app.evaluation.capture import capture_delivery, capture_enabled
+from app.evaluation.question_trace import active_question_trace, trace_stage
 from app.models import (
     Bank, ChatAttachment, ChatMessage, ChatRequest, ChatSession, Document, Favorite, OpsRun, User,
 )
@@ -40,6 +42,7 @@ from app.schemas.auth import ErrorResponse
 from app.schemas.question import GenerateParams, OptionItem, Question, QuestionPlan
 from app.services import auth, cache, chat_attachments, chat_question_revision
 from app.services import generation, question_turn, rag_settings
+from app.services.question_trace_store import claim_trace
 from app.services.generation import persist_batch
 from app.services.generation_cancellation import run_checked
 from app.services.generation_lifecycle import (
@@ -1493,42 +1496,69 @@ def _run_message(
         on_pdf_evidence=save_pdf_evidence,
         restoring_pdf_evidence=retry_input is not None,
     )
-    if product_mode(state.mode) == "generate":
-        prepared = question_turn.prepare_question_turn(
-            ctx, state.mode, execute=execute_generation, cancel_check=check_canceled,
-            review_progress=lambda _percent, stage: progress(last_progress, stage),
-            keep_slots_on_failure=confirms_parent or source_selection, prior_shortage=prior_shortage,
-        )
-        result = base_result(
-            reply=prepared.reply, slot_state=prepared.slots, done=prepared.done,
-            original_shortage=prepared.shortage, approved_originals=prepared.approved_originals,
-            delivery_status=prepared.delivery_status, delivery_reason=prepared.delivery_reason,
-            chapter_delivery=prepared.chapter_delivery,
-        )
-        params, questions, groups = prepared.params, prepared.questions, prepared.groups
-        failure_code = prepared.failure_code
-    else:
-        params, questions, groups = None, [], []
-        failure_code = None
+    generating = product_mode(state.mode) == "generate"
+    trace_id = None
+    if generating:
         try:
-            result = base_result(**get_skill(state.mode).run(ctx))
-        except LLMError as exc:
-            failure_code = error_code(exc)
-            result = base_result(reply=friendly_error(exc))
-        if result.get("generation_error") is not None:
-            failure_code = RunErrorCode(result["generation_error"])
-    if switch_prefix:
-        result["reply"] = switch_prefix + (result["reply"] or "")
-    candidate_ids = [question.id for question in questions] if capture_enabled() else None
-    response = _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
-                            state, result, params=params, hyde_text=hyde_text,
-                            questions=questions,
-                            run=run, failure_code=failure_code, user_message_id=user_message_id,
-                            checkpoint_message=checkpoint_message)
-    record_question_delivery(groups)
-    if candidate_ids is not None and response.batch_id is not None:
-        capture_delivery(candidate_ids, questions, groups=groups)
-    return response
+            trace_id = claim_trace(user_id, session_id, run_id)
+        except RedisError:
+            logger.warning("question_trace_claim_unavailable")
+    trace_context = active_question_trace(trace_id, user_id) if trace_id else nullcontext(None)
+    with trace_context as trace:
+        if generating:
+            prepared = question_turn.prepare_question_turn(
+                ctx, state.mode, execute=execute_generation, cancel_check=check_canceled,
+                review_progress=lambda _percent, stage: progress(last_progress, stage),
+                keep_slots_on_failure=confirms_parent or source_selection,
+                prior_shortage=prior_shortage,
+            )
+            result = base_result(
+                reply=prepared.reply, slot_state=prepared.slots, done=prepared.done,
+                original_shortage=prepared.shortage, approved_originals=prepared.approved_originals,
+                delivery_status=prepared.delivery_status, delivery_reason=prepared.delivery_reason,
+                chapter_delivery=prepared.chapter_delivery,
+            )
+            params, questions, groups = prepared.params, prepared.questions, prepared.groups
+            failure_code = prepared.failure_code
+        else:
+            params, questions, groups = None, [], []
+            failure_code = None
+            try:
+                result = base_result(**get_skill(state.mode).run(ctx))
+            except LLMError as exc:
+                failure_code = error_code(exc)
+                result = base_result(reply=friendly_error(exc))
+            if result.get("generation_error") is not None:
+                failure_code = RunErrorCode(result["generation_error"])
+        if switch_prefix:
+            result["reply"] = switch_prefix + (result["reply"] or "")
+        capture_sample = capture_enabled()
+        candidate_ids = [q.id for q in questions] if trace or capture_sample else None
+        with trace_stage("delivery.commit") as delivery:
+            response = _commit_turn(
+                db, session_id, user_id, bank_id, document_id, run_id, body, state, result,
+                params=params, hyde_text=hyde_text, questions=questions, run=run,
+                failure_code=failure_code, user_message_id=user_message_id,
+                checkpoint_message=checkpoint_message,
+            )
+            if trace is not None:
+                delivery.update(
+                    delivery_status=response.delivery_status, delivery_reason=response.delivery_reason,
+                    batch_id=response.batch_id, delivered=len(response.questions),
+                )
+                if response.error or response.delivery_status == "failed":
+                    trace.finish("failed")
+                if response.error:
+                    delivery["error_code"] = response.error.code
+                if response.batch_id and candidate_ids is not None:
+                    for candidate_id, question in zip(candidate_ids, questions):
+                        with trace_stage("delivery.question", candidate_id=candidate_id,
+                                         question_id=question.id):
+                            pass
+        record_question_delivery(groups)
+        if candidate_ids is not None and response.batch_id is not None and capture_sample:
+            capture_delivery(candidate_ids, questions, groups=groups)
+        return response
 
 
 def _run_question_revision(

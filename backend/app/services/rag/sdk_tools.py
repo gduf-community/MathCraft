@@ -10,6 +10,7 @@ from agents.items import TResponseInputItem
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.evaluation.question_trace import trace_stage
 from app.db import SessionLocal
 from app.schemas.question import QuestionRequest
 from app.services.generation import validate_resources
@@ -304,7 +305,8 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         payload = json.dumps(context, ensure_ascii=False)
         return [sdk_runtime.user_input(payload, ctx.images, image_filenames=ctx.image_filenames)]
 
-    with bind_conversation_input(mode, ctx.history, render) as items:
+    with (bind_conversation_input(mode, ctx.history, render) as items,
+          trace_stage("planning.request") as details):
         result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
                                        max_turns=100,
                                        terminal_tools=final, cancel_check=check,
@@ -312,6 +314,18 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                                            isinstance(output, dict)
                                            and "validation_errors" not in output
                                        ))
+        if isinstance(result, dict):
+            plan = result.get("question_plan")
+            if isinstance(plan, dict) and isinstance(plan.get("allocations"), list):
+                allocations = plan["allocations"]
+                counts: list[int] = []
+                for row in allocations:
+                    count = row.get("count") if isinstance(row, dict) else None
+                    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+                        break
+                    counts.append(count)
+                if len(counts) == len(allocations):
+                    details.update(count=sum(counts), allocation_count=len(counts))
     if not isinstance(result, dict):
         raise llm.LLMError("模型未返回有效的操作")
     if ctx.on_plan is not None:

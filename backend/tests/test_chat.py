@@ -1,4 +1,6 @@
 """对话出题会话测试。"""
+from time import monotonic, sleep
+
 import pytest
 
 from app.services.rag.question_gen import generate_questions as nominate_from_material
@@ -149,6 +151,43 @@ def test_chat_message_generates_questions(client, teacher, variant_session):
     assert len(persisted["items"]) == 2
     assert persisted["items"][0]["type"] == "single"
     assert persisted["items"][0]["knowledge_point"] == "导数"
+
+
+def test_external_trace_binds_next_generation_after_smalltalk(
+    client, teacher, variant_session, monkeypatch,
+):
+    """A watcher can read the delivered IDs across a real chat turn with stubbed models."""
+    pytest.importorskip("deepeval")
+    session = f"/api/chat/sessions/{variant_session}"
+    armed = client.post(f"{session}/question-traces", headers=teacher)
+    assert armed.status_code in (200, 201), armed.text
+    url = f"/api/question-traces/{armed.json()['trace_id']}"
+    with monkeypatch.context() as patch:
+        patch.setattr("app.api.chat.detect_intent", lambda *args, **kwargs: {
+            "intent": "smalltalk", "confidence": "high", "reply": "你好",
+        })
+        chat = client.post(f"{session}/messages", json={"message": "你好"}, headers=teacher)
+        assert chat.status_code == 200, chat.text
+    assert client.get(url, headers=teacher).json()["status"] == "armed"
+
+    response = client.post(
+        f"{session}/messages", headers=teacher,
+        json={"message": "帮我出 2 道选择题，范围是导数，改数据，中等难度"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result["questions"]) == 2
+    deadline = monotonic() + 5
+    snapshot = client.get(url, headers=teacher).json()
+    while snapshot["status"] == "running" and monotonic() < deadline:
+        sleep(0.02)
+        snapshot = client.get(url, headers=teacher).json()
+    assert snapshot["status"] == "completed" and snapshot["run_id"]
+    spans = snapshot["spans"]
+    commit = next(span for span in spans if span["name"] == "delivery.commit")
+    assert commit["details"]["batch_id"] == result["batch_id"]
+    assert {span["details"]["question_id"] for span in spans
+            if span["name"] == "delivery.question"} == {q["id"] for q in result["questions"]}
 
 
 def test_delivered_round_clears_type_slots_for_next_request(

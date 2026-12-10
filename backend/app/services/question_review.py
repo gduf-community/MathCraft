@@ -48,6 +48,7 @@ from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, verify_symbolic
 from app.services.rag.sdk_validation_tools import solve_with_symbolic_tool
 from app.services.rag_runtime import with_snapshot
+from app.evaluation.question_trace import trace_stage
 from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
 logger = logging.getLogger("app.review")
@@ -1743,11 +1744,15 @@ def _review_candidate(
             trace.question_decision("repair", "skipped", finding.reason, **fields)
             return _CandidateResult(reason=finding.reason)
         repair_mode = "explanation_only" if finding.explanation_only else "full"
-        with trace.question_stage("repair", repair_mode=repair_mode, **fields) as stage:
+        with (trace.question_stage("repair", repair_mode=repair_mode, **fields) as stage,
+              trace_stage("review.repair") as details):
+            details.update(candidate_id=question.id, mode=repair_mode,
+                           reason=trace._reason_code(finding.reason))
             fixed = _repair(
                 candidate, finding, question.difficulty, api_key, scope=scope, original=original,
                 detailed_analysis=params.detailed_analysis, **cancellation_kwargs(cancel_check),
             )
+            details["produced"] = fixed is not None
             if fixed is None:
                 stage.decision("rejected", finding.reason, prefer_failure=True)
                 return _CandidateResult(reason=finding.reason)
@@ -1759,14 +1764,18 @@ def _review_candidate(
                 stage.decision("rejected", "原题被改动")
                 return _CandidateResult(reason="原题被改动")
             stage.decision("passed", finding.reason)
-        with trace.question_stage("re_review", **fields) as stage:
+        with (trace.question_stage("re_review", **fields) as stage,
+              trace_stage("review.recheck") as details):
+            details["candidate_id"] = question.id
             finding = _check_candidate(
                 fixed, scope, api_key, cancel_check, repaired=True,
                 detailed_analysis=params.detailed_analysis,
             )
             if finding is not None:
+                details.update(accepted=False, reason=trace._reason_code(finding.reason))
                 stage.decision("rejected", finding.reason)
                 return _CandidateResult(reason=finding.reason, repaired=True)
+            details["accepted"] = True
             stage.decision("passed")
             return accepted(fixed, repaired=True)
     except GenerationCanceled:
@@ -1822,7 +1831,10 @@ def review_questions(
             stats.candidate_rejections[question.id] = reason
         if reason == "重复题目":
             stats.duplicates += 1
-        with trace.question_stage(stage, **_trace_fields(question, revision)) as observation:
+        with (trace.question_stage(stage, **_trace_fields(question, revision)) as observation,
+              trace_stage("review.rejection") as details):
+            details.update(candidate_id=question.id, stage=stage,
+                           reason=trace._reason_code(reason), revision=revision)
             if failure_code is not None:
                 _record_review_failure(failure_code)
             observation.decision("rejected", reason)
@@ -1846,14 +1858,20 @@ def review_questions(
                 pending.append(question)
 
     report(82, "正在独立求解与验收候选题")
-    with ThreadPoolExecutor(max_workers=_THINK_WORKERS, thread_name_prefix="review-candidate") as pool:
-        results = list(pool.map(
-            lambda question: _review_candidate(
+    def review_one(question: Question) -> _CandidateResult:
+        with trace_stage("review.candidate") as details:
+            details["candidate_id"] = question.id
+            result = _review_candidate(
                 question, params, api_key, cancel_check,
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
-            ),
-            pending,
-        ))
+            )
+            details.update(accepted=result.question is not None, repaired=result.repaired)
+            if result.question is None:
+                details["reason"] = trace._reason_code(result.reason)
+            return result
+
+    with ThreadPoolExecutor(max_workers=_THINK_WORKERS, thread_name_prefix="review-candidate") as pool:
+        results = list(pool.map(review_one, pending))
     check_cancellation(cancel_check)
     accepted: list[Question] = []
     repaired_candidates: set[int] = set()

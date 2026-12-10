@@ -6,6 +6,7 @@ import re
 
 from agents.items import TResponseInputItem
 
+from app.evaluation.question_trace import trace_stage
 from app.schemas.question import (
     LEGACY_HIGH_DIFFICULTY, Difficulty, GenerateParams, QuestionType, TypeCount,
     normalize_difficulty,
@@ -120,15 +121,26 @@ def extract_slots(message: str, history: list[dict], api_key: str | None = None,
         ]
     else:
         content = prompt
-    data = chat_json(
-        [
-            {"role": "system", "content": SLOT_EXTRACT_SYSTEM},
-            {"role": "user", "content": content},
-        ],
-        api_key=api_key,
-        thinking_off=True,
-    )
-    return data if isinstance(data, dict) else {}
+    with trace_stage("planning.extract_slots") as details:
+        data = chat_json(
+            [
+                {"role": "system", "content": SLOT_EXTRACT_SYSTEM},
+                {"role": "user", "content": content},
+            ],
+            api_key=api_key,
+            thinking_off=True,
+        )
+        if isinstance(data, dict):
+            count = _norm_count(data.get("count"))
+            types = data.get("types")
+            if count is not None:
+                details["count"] = count
+            elif isinstance(types, list) and types:
+                counts = [_norm_count(item.get("count")) for item in types
+                          if isinstance(item, dict)]
+                if len(counts) == len(types) and all(item is not None for item in counts):
+                    details["count"] = sum(item for item in counts if item is not None)
+        return data if isinstance(data, dict) else {}
 
 
 def _norm_count(raw: object) -> int | None:

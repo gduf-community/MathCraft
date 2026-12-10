@@ -141,6 +141,25 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 可选 `eval` extra 锁定 DeepEval 4.3.7。版本 1 数据集支持 `qa`、`generation`、`agent` 和 `conversation`；隔离采集可记录 Agent、模型和工具轨迹，以及多轮消息与运行的关联。标注工具调用可做确定性比较，语义指标通过显式指定的 OpenAI 裁判评分。采集标记不执行自动脱敏，裁判会收到评分内容。操作与报告边界见[运维后台运行手册](../docs/operations/运维后台运行手册.md#运行离线评估)。
 
+### 外部 AI 读取出题轨迹
+
+预约需要后端安装 `eval` 可选依赖。可在 `backend/` 执行 `uv sync --extra eval`，并使用该环境启动服务。将会话所有者登录 MathCraft 后取得的 `access_token` 和已有出题会话的 ID 分别放入环境变量 `MATHCRAFT_ACCESS_TOKEN` 和 `MATHCRAFT_SESSION_ID`，再运行以下 PowerShell 示例。
+
+```powershell
+$base = 'http://127.0.0.1:8000/api'
+$session = "$base/chat/sessions/$env:MATHCRAFT_SESSION_ID"
+$headers = @{ Authorization = "Bearer $env:MATHCRAFT_ACCESS_TOKEN" }
+$trace = Invoke-RestMethod -Method Post -Uri "$session/question-traces" -Headers $headers
+
+$requestId = [guid]::NewGuid().ToString()
+$body = @{ request_id = $requestId; mode = 'generate'; message = '请根据当前教材出一道计算题' } | ConvertTo-Json
+$reply = Invoke-RestMethod -Method Post -Uri "$session/messages" -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $body
+$snapshot = Invoke-RestMethod -Uri "$base/question-traces/$($trace.trace_id)" -Headers $headers
+$snapshot | Select-Object trace_id, run_id, status
+```
+
+保存 `trace_id` 以便再次读取。查询 `armed` 或 `running` 时可稍后重复 GET；聊天响应丢失时，可用原 `request_id` 查询 `GET /api/chat/sessions/{session_id}/requests/{request_id}`。需要跟踪下一轮时，在发送下一条出题消息前重新预约。过期、并发重试与阶段树重建见[出题轨迹设计](../docs/design/运行事件与离线评估设计.md#外部-ai-预约与回放)。
+
 ## 最小运行台账基础
 
 管理员可通过 `/api/admin/ops/overview`、`/api/admin/ops/runs` 和 `/api/admin/ops/runs/{run_id}` 查询概览、列表及详情。V2 查询支持 UTC 受理时间筛选和分页，台账不可读或结构不兼容时返回 `503 OPS_DATA_UNAVAILABLE`。[V2 接口设计](../docs/design/运维查询V2接口与查询设计.md)

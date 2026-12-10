@@ -43,6 +43,7 @@ from app.api import (
     notifications,
     papers,
     questions,
+    question_traces,
     spaces,
     urges,
     users,
@@ -118,6 +119,7 @@ app.include_router(banks.router)
 app.include_router(documents.router)
 app.include_router(generate.router)
 app.include_router(questions.router)
+app.include_router(question_traces.router)
 app.include_router(favorites.router)
 app.include_router(export.router)
 app.include_router(chat.router)

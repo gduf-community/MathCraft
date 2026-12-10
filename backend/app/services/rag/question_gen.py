@@ -19,6 +19,7 @@ import json_repair
 from agents.items import TResponseInputItem
 from pydantic import PrivateAttr, ValidationError
 
+from app.evaluation.question_trace import trace_stage
 from app.evaluation.capture import candidate_snapshot, capture_enabled, chunk_material, record
 from app.evaluation.schema import Material, Nomination, NominationOutcome
 from app.schemas.question import (
@@ -586,7 +587,7 @@ def _gen_batch(
             ]
         with trace.question_stage(
             "nomination", kind=tc.type.value, difficulty=difficulty.value,
-        ) as observation:
+        ) as observation, trace_stage("generation.nomination", count=tc.count) as details:
             try:
                 questions = run_checked(
                     cancel_check, _draft_questions, system_prompt, input_items, budget, api_key,
@@ -602,6 +603,7 @@ def _gen_batch(
                 capture_attempt(attempt, "model_error")
                 raise
 
+            details["parsed_count"] = len(questions)
             out: list[Question] = []
             parsed_ids: list[str] = []
             for q in questions:
@@ -657,6 +659,7 @@ def _gen_batch(
                 if params.requires_variant and q.classification != "variant":
                     continue
                 out.append(q)
+            details["produced_count"] = len(out)
             if out:
                 capture_attempt(attempt, "produced", out, parsed_ids)
                 observation.decision("passed")
@@ -828,11 +831,13 @@ def _gen_for_type(
     if report:
         report(0.06, f"正在规划「{type_label}」的考点分布")
     difficulty = (tc.difficulty or params.difficulty).value
-    with trace.question_stage("planning", kind=tc.type.value, difficulty=difficulty):
+    with (trace.question_stage("planning", kind=tc.type.value, difficulty=difficulty),
+          trace_stage("generation.planning", count=tc.count) as details):
         points = _plan_points(
             scope, type_label, difficulty, tc.count, planning_hits, api_key,
             attachment_context=attachment_context, **cancellation_kwargs(cancel_check),
         )
+        details["point_count"] = len(points)
 
     collected: list[Question] = []
     blocked = {normalize_stem(stem) for stem in existing_stems}
@@ -1214,7 +1219,7 @@ def generate_questions(
         difficulty = (tc.difficulty or params.difficulty).value
         with trace.question_stage(
             "generation", kind=tc.type.value, difficulty=difficulty,
-        ) as observation:
+        ) as observation, trace_stage("generation.type", count=tc.count) as details:
             result = _gen_for_type(
                 tc,
                 params,
@@ -1236,6 +1241,7 @@ def generate_questions(
                 **cancellation_kwargs(cancel_check),
             )
             candidates, failure = result
+            details.update(produced_count=len(candidates), failed=failure is not None)
             observation.generation_counts(tc.count, len(candidates))
             if failure is not None:
                 observation.decision(

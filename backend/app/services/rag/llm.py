@@ -18,6 +18,7 @@ from httpx import TimeoutException
 from openai import APIStatusError, APITimeoutError, OpenAI
 
 from app.config import settings
+from app.evaluation.question_trace import trace_stage
 from app.services import latex_utils
 from app.services.generation_cancellation import (
     GenerationCanceled,
@@ -341,6 +342,21 @@ class ThinkingProbe:
             self._cache[self._key] = index
 
 
+def _completion_request(client: OpenAI, kwargs: dict):
+    """Trace each non-streaming provider request without recording its content."""
+    if kwargs.get("stream"):
+        return client.chat.completions.create(**kwargs)
+    with trace_stage("llm.request") as details:
+        response = client.chat.completions.create(**kwargs)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            for name, field in (("usage_in", "prompt_tokens"), ("usage_out", "completion_tokens")):
+                value = getattr(usage, field, None)
+                if type(value) is int:
+                    details[name] = value
+        return response
+
+
 def _create_with_thinking(
     client: OpenAI, kwargs: dict, runtime: LlmRuntime,
     cancel_check: Callable[[], None] | None, *, enabled: bool,
@@ -353,10 +369,10 @@ def _create_with_thinking(
         request = {**kwargs, "extra_body": extra_body} if extra_body is not None else kwargs
         try:
             if model_slot_held:
-                response = client.chat.completions.create(**request)
+                response = _completion_request(client, request)
             else:
                 response = run_with_model_slot(
-                    lambda: client.chat.completions.create(**request), cancel_check,
+                    lambda: _completion_request(client, request), cancel_check,
                 )
         except APIStatusError as exc:
             if not probe.retry_after(index, exc):
@@ -382,9 +398,9 @@ def _create(
         )
     check_cancellation(cancel_check)
     if model_slot_held:
-        return client.chat.completions.create(**kwargs)
+        return _completion_request(client, kwargs)
     return run_with_model_slot(
-        lambda: client.chat.completions.create(**kwargs), cancel_check,
+        lambda: _completion_request(client, kwargs), cancel_check,
     )
 
 

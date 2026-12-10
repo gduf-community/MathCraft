@@ -16,6 +16,7 @@ from app.schemas.question import (
 from app.services import run_events as trace
 from app.services.generation_cancellation import GenerationCanceled, check_cancellation
 from app.services.question_dedup import QuestionDeduper, QuestionKey
+from app.evaluation.question_trace import trace_stage
 from app.services.question_review import ReviewStats
 from app.services.rag import llm, sdk_runtime
 from app.services.rag.original_source import (
@@ -376,7 +377,10 @@ def review_with_refill(
     def record_selection(
         question: Question, round_number: int, outcome: str, reason: str | None = None,
     ) -> None:
-        with trace.question_round(round_number):
+        with trace.question_round(round_number), trace_stage("delivery.selection") as details:
+            details.update(candidate_id=question.id, outcome=outcome, round=round_number)
+            if reason:
+                details["reason"] = trace._reason_code(reason)
             trace.question_decision(
                 "delivery", outcome, reason, candidate_id=question.id,
                 kind=question.type.value, difficulty=question.difficulty.value,
@@ -466,10 +470,14 @@ def review_with_refill(
                 review_params = round_params(types, chapter_id=chapter_id).model_copy(update={
                     "source_mode": review_mode,
                 })
-                passed, current = (
-                    review_fn(pending, review_params, list(exclusions))
-                    if pending else ([], ReviewStats())
-                )
+                with trace_stage("delivery.review", count=len(pending)) as details:
+                    details["round"] = round_no
+                    passed, current = (
+                        review_fn(pending, review_params, list(exclusions))
+                        if pending else ([], ReviewStats())
+                    )
+                    details.update(accepted_count=len(passed),
+                                   rejected_count=len(current.candidate_rejections))
             check_cancellation(cancel_check)
             stats.duplicates += current.duplicates
             stats.repaired += current.repaired
@@ -584,7 +592,8 @@ def review_with_refill(
         check_cancellation(cancel_check)
         with trace.question_round(round_number), trace.question_stage(
             "refill", kind=key[1].value, difficulty=key[2].value,
-        ) as observation:
+        ) as observation, trace_stage("delivery.refill", count=count) as details:
+            details["round"] = round_number
             failure: str | None = None
 
             def record_failure(kind: QuestionType, difficulty: Difficulty, reason: str) -> None:
@@ -637,6 +646,7 @@ def review_with_refill(
                     inventory = fresh
             pool.extend(fresh)
             fresh_count = len(fresh)
+            details["produced_count"] = fresh_count
             missing = item.count - fresh_count
             if missing > 0 and original_mode and not resuming and source == "original":
                 retry_keys = [
@@ -653,6 +663,7 @@ def review_with_refill(
             check_cancellation(cancel_check)
             stats.regenerated += fresh_count
             if failure:
+                details["reason"] = trace._reason_code(failure)
                 observation.decision("failed", failure)
             elif missing > 0:
                 events[key]["生成未返回候选题"] += 1

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import SessionLocal
 from app.evaluation.capture import capture_enabled, record
+from app.evaluation.question_trace import trace_stage
 from app.evaluation.schema import RerankOutcome, Retrieval
 from app.models.bank import LEGACY_SOURCE_VERSION, RetrievalSource
 from app.services.generation_cancellation import (
@@ -265,7 +266,7 @@ def hybrid_retrieve(
 
     eligible_ids = frozenset(chunk_ids) if chunk_ids is not None else None
     scope_kwargs: _CandidateScope = {"chunk_ids": eligible_ids} if eligible_ids is not None else {}
-    with question_stage("retrieval") as observation:
+    with question_stage("retrieval") as observation, trace_stage("retrieval.hybrid") as details:
         check_cancellation(cancel_check)
         # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
         dense_query = hyde_text or query
@@ -336,6 +337,10 @@ def hybrid_retrieve(
             observation.decision("skipped", "rerank_skipped")
         else:
             observation.decision("passed")
+        details.update(dense_count=len(dense_hits), sparse_count=len(sparse_hits),
+                       fused_count=len(fused), reranked_count=len(reranked),
+                       dense_failed=dense_failed, sparse_failed=sparse_failed,
+                       rerank=rerank_state, source=source)
         if capture_enabled():
             record(Retrieval(
                 source=source, source_version=version, used_hyde=bool(hyde_text),

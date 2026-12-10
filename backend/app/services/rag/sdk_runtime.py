@@ -6,7 +6,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import TypeVar, cast
 from urllib.parse import urlsplit
@@ -20,6 +20,7 @@ from agents.exceptions import AgentsException, MaxTurnsExceeded, UserError
 from agents.items import ItemHelpers, TResponseInputItem
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.run_config import CallModelData, ModelInputData
+from agents.tool_context import ToolContext
 from openai import APIStatusError, AsyncOpenAI, OpenAIError
 from openai.types.responses import (
     ResponseFunctionCallOutputItemListParam, ResponseInputImageParam,
@@ -28,6 +29,7 @@ from openai.types.responses import (
 
 from app.config import settings
 from app.evaluation.capture import capture_enabled, finish_span, span_parent, start_span
+from app.evaluation.question_trace import trace_active, trace_stage
 from app.services import latex_utils
 from app.services.generation_cancellation import check_cancellation
 from app.services.rag import context_budget, llm
@@ -349,20 +351,24 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
             async with llm.async_model_call_slot():
                 if self.cancel_check is not None:
                     await asyncio.to_thread(self.cancel_check)
-                try:
-                    response = await get_response(
-                        system_instructions, request_input, options, tools, output_schema,
-                        handoffs, tracing,
-                        previous_response_id=previous_response_id, conversation_id=conversation_id,
-                        prompt=prompt,
-                    )
-                except APIStatusError as exc:
-                    if _rejects_images(exc, request_input):
-                        raise llm.LLMError(llm.IMAGE_UNSUPPORTED) from None
-                    raise
-                function_calls = [
-                    item for item in response.output if item.type == "function_call"
-                ]
+                with trace_stage("sdk.llm", tool_count=len(tools)) as details:
+                    try:
+                        response = await get_response(
+                            system_instructions, request_input, options, tools, output_schema,
+                            handoffs, tracing,
+                            previous_response_id=previous_response_id, conversation_id=conversation_id,
+                            prompt=prompt,
+                        )
+                    except APIStatusError as exc:
+                        if _rejects_images(exc, request_input):
+                            raise llm.LLMError(llm.IMAGE_UNSUPPORTED) from None
+                        raise
+                    details["usage_in"] = response.usage.input_tokens
+                    details["usage_out"] = response.usage.output_tokens
+                    function_calls = [
+                        item for item in response.output if item.type == "function_call"
+                    ]
+                    details["tool_calls"] = len(function_calls)
                 if (
                     len(function_calls) > 1
                     and any(item.name in self.exclusive_tool_names for item in function_calls)
@@ -495,6 +501,21 @@ async def _execute_turn(
     cancel_check: Callable[[], None] | None, hooks: RunHooks | None = None, *,
     input_filter: _ModelInputFilter | None = None, max_turns: int = 5,
 ) -> RunResult:
+    def traced_tool(tool: FunctionTool) -> FunctionTool:
+        original = tool.on_invoke_tool
+
+        async def invoke(context: ToolContext, arguments: str) -> object:
+            with trace_stage("sdk.tool", tool=tool.name):
+                return await original(context, arguments)
+
+        wrapped = copy(tool)
+        wrapped.on_invoke_tool = invoke
+        return wrapped
+
+    if trace_active():
+        agent = agent.clone(tools=[
+            traced_tool(tool) if isinstance(tool, FunctionTool) else tool for tool in agent.tools
+        ])
     run = Runner.run(
         agent, input_items, max_turns=max_turns,
         hooks=hooks or (_CancellationHooks(cancel_check) if cancel_check is not None else None),

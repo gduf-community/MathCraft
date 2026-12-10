@@ -9,6 +9,7 @@ from hashlib import sha256
 import re
 from typing import TYPE_CHECKING
 
+from app.evaluation.question_trace import trace_stage
 from app.schemas.question import (
     ChapterReference, ChapterSourceRequirement, Difficulty, GenerateParams, Question,
     QuestionAllocation, QuestionPlan, QuestionRequest,
@@ -764,87 +765,92 @@ def finalize_plan(
     state: dict, proposed: QuestionPlan | None = None, context: dict | None = None,
 ) -> QuestionPlan:
     """Bind model allocations to canonical requirements and server-owned material facts."""
-    requirements = requirements_from_state(state)
-    facts = context or {}
-    if proposed is not None:
-        from app.services.rag import chapter_material, material_retrieval
-
-        temporary = [TemporaryChapterRange.model_validate(row) for row in facts.get(
-            "temporary_chapters", proposed.temporary_chapters,
-        )]
-        if context is not None and any(item not in temporary for item in proposed.temporary_chapters):
-            raise ValueError("临时章节必须先通过定位工具注册")
-        if temporary:
-            first = temporary[0]
-            scope = material_retrieval.MaterialScope(
-                facts.get("bank_id", first.bank_id), facts.get("document_id", first.document_id),
-                facts.get("original_version", proposed.original_version),
-                facts.get("simplified_version", proposed.simplified_version),
-            )
-            catalog, _materials = chapter_material.load_snapshot(scope, temporary_chapters=temporary)
-            facts = {**facts, "catalog": [{"id": row.id, "title": row.title}
-                                          for row in catalog.chapters],
-                     "catalog_complete": False, "catalog_issues": list(catalog.issues),
-                     "temporary_chapters": [item.model_dump(mode="json") for item in temporary]}
-    if isinstance(state.get("chapter_requirements"), dict):
-        state = migrate_legacy_requirements(state, facts)
+    with trace_stage("planning.finalize") as details:
         requirements = requirements_from_state(state)
-    if conflicts := requirement_conflicts(
-        requirements, [ChapterReference.model_validate(row) for row in facts.get(
-            "catalog", proposed.catalog if proposed is not None else [],
-        )],
-    ):
-        raise ValueError("；".join(conflicts))
-    if proposed is not None:
-        complete = facts.get("catalog_complete", proposed.catalog_complete)
-        unresolved = []
-        reason = proposed.reason
-        if requirements.all_chapters and not complete:
-            unresolved = list(facts.get("catalog_issues") or proposed.unresolved_scope or [
-                "其余正文章节和段落尚待定位",
-            ])
-            notice = "已定位范围出题，尚未确认全书覆盖"
-            if notice not in reason:
-                reason = reason[:3950] + "。" + notice + "。"
-        plan = QuestionPlan.model_validate({
-            **proposed.model_dump(mode="json"),
-            "requirements": requirements, "reason": reason, "unresolved_scope": unresolved,
+        facts = context or {}
+        if proposed is not None:
+            from app.services.rag import chapter_material, material_retrieval
+
+            temporary = [TemporaryChapterRange.model_validate(row) for row in facts.get(
+                "temporary_chapters", proposed.temporary_chapters,
+            )]
+            if context is not None and any(item not in temporary for item in proposed.temporary_chapters):
+                raise ValueError("临时章节必须先通过定位工具注册")
+            if temporary:
+                first = temporary[0]
+                scope = material_retrieval.MaterialScope(
+                    facts.get("bank_id", first.bank_id), facts.get("document_id", first.document_id),
+                    facts.get("original_version", proposed.original_version),
+                    facts.get("simplified_version", proposed.simplified_version),
+                )
+                catalog, _materials = chapter_material.load_snapshot(scope, temporary_chapters=temporary)
+                facts = {**facts, "catalog": [{"id": row.id, "title": row.title}
+                                              for row in catalog.chapters],
+                         "catalog_complete": False, "catalog_issues": list(catalog.issues),
+                         "temporary_chapters": [item.model_dump(mode="json") for item in temporary]}
+        if isinstance(state.get("chapter_requirements"), dict):
+            state = migrate_legacy_requirements(state, facts)
+            requirements = requirements_from_state(state)
+        if conflicts := requirement_conflicts(
+            requirements, [ChapterReference.model_validate(row) for row in facts.get(
+                "catalog", proposed.catalog if proposed is not None else [],
+            )],
+        ):
+            raise ValueError("；".join(conflicts))
+        if proposed is not None:
+            complete = facts.get("catalog_complete", proposed.catalog_complete)
+            unresolved = []
+            reason = proposed.reason
+            if requirements.all_chapters and not complete:
+                unresolved = list(facts.get("catalog_issues") or proposed.unresolved_scope or [
+                    "其余正文章节和段落尚待定位",
+                ])
+                notice = "已定位范围出题，尚未确认全书覆盖"
+                if notice not in reason:
+                    reason = reason[:3950] + "。" + notice + "。"
+            plan = QuestionPlan.model_validate({
+                **proposed.model_dump(mode="json"),
+                "requirements": requirements, "reason": reason, "unresolved_scope": unresolved,
+                **{key: facts[key] for key in ("catalog", "catalog_complete", "original_version",
+                                               "simplified_version", "temporary_chapters") if key in facts},
+            })
+            result = validate_plan(plan)
+            details.update(count=result.total_count, allocation_count=len(result.allocations))
+            return result
+        if requirements.all_chapters or requirements.chapters:
+            raise ValueError("需要根据已固定的真实目录形成逐章计划")
+        quotas = list(requirements.quotas)
+        if requirements.total_count is not None and len(quotas) == 1 and quotas[0].count is None:
+            quotas = [quotas[0].model_copy(update={"count": requirements.total_count})]
+        exact = [row for row in quotas if row.count is not None]
+        if len(exact) != len(quotas):
+            raise ValueError("请提交包含完整配额和安排理由的有限计划，未明确数量由规划模型安排")
+        if not (exact and all(row.type is not None and (row.difficulty or requirements.difficulties)
+                             for row in exact)):
+            raise ValueError("请提交包含明确题量、题型、难度和安排理由的有限计划；未明确条件由规划模型安排")
+        levels = requirements.difficulties or [row.difficulty for row in exact if row.difficulty]
+        total = requirements.total_count or sum(row.count or 0 for row in exact)
+        allocations = []
+        if requirements.difficulty_weights:
+            # Weighted partial requirements require an AI proposal to satisfy cross-cutting quotas.
+            raise ValueError("请提交按最大余数法满足难度比例的有限计划")
+        else:
+            for quota in exact:
+                quota_levels = [quota.difficulty] if quota.difficulty is not None else levels
+                shares = largest_remainder(quota.count or 0, [1] * len(quota_levels))
+                for level, count in zip(quota_levels, shares):
+                    if count and quota.type is not None:
+                        allocations.append(QuestionAllocation(
+                            type=quota.type, difficulty=level, count=count,
+                        ))
+        if sum(row.count for row in allocations) != total:
+            raise ValueError("明确总题量与各题型数量不一致，请修正计划")
+        plan = QuestionPlan(
+            requirements=requirements, allocations=allocations,
+            reason="保留明确要求，未指定的题型、难度与题量由教学目标自动安排。",
             **{key: facts[key] for key in ("catalog", "catalog_complete", "original_version",
-                                           "simplified_version", "temporary_chapters") if key in facts},
-        })
-        return validate_plan(plan)
-    if requirements.all_chapters or requirements.chapters:
-        raise ValueError("需要根据已固定的真实目录形成逐章计划")
-    quotas = list(requirements.quotas)
-    if requirements.total_count is not None and len(quotas) == 1 and quotas[0].count is None:
-        quotas = [quotas[0].model_copy(update={"count": requirements.total_count})]
-    exact = [row for row in quotas if row.count is not None]
-    if len(exact) != len(quotas):
-        raise ValueError("请提交包含完整配额和安排理由的有限计划，未明确数量由规划模型安排")
-    if not (exact and all(row.type is not None and (row.difficulty or requirements.difficulties)
-                         for row in exact)):
-        raise ValueError("请提交包含明确题量、题型、难度和安排理由的有限计划；未明确条件由规划模型安排")
-    levels = requirements.difficulties or [row.difficulty for row in exact if row.difficulty]
-    total = requirements.total_count or sum(row.count or 0 for row in exact)
-    allocations = []
-    if requirements.difficulty_weights:
-        # Weighted partial requirements require an AI proposal to satisfy cross-cutting quotas.
-        raise ValueError("请提交按最大余数法满足难度比例的有限计划")
-    else:
-        for quota in exact:
-            quota_levels = [quota.difficulty] if quota.difficulty is not None else levels
-            shares = largest_remainder(quota.count or 0, [1] * len(quota_levels))
-            for level, count in zip(quota_levels, shares):
-                if count and quota.type is not None:
-                    allocations.append(QuestionAllocation(
-                        type=quota.type, difficulty=level, count=count,
-                    ))
-    if sum(row.count for row in allocations) != total:
-        raise ValueError("明确总题量与各题型数量不一致，请修正计划")
-    plan = QuestionPlan(
-        requirements=requirements, allocations=allocations,
-        reason="保留明确要求，未指定的题型、难度与题量由教学目标自动安排。",
-        **{key: facts[key] for key in ("catalog", "catalog_complete", "original_version",
-                                      "simplified_version") if key in facts},
-    )
-    return validate_plan(plan)
+                                          "simplified_version") if key in facts},
+        )
+        result = validate_plan(plan)
+        details.update(count=result.total_count, allocation_count=len(result.allocations))
+        return result
