@@ -306,7 +306,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
 
     with bind_conversation_input(mode, ctx.history, render) as items:
         result = sdk_runtime.run_agent(mode, instruction, items, ctx.api_key, tools,
-                                       max_turns=20,
+                                       max_turns=100,
                                        terminal_tools=final, cancel_check=check,
                                        accept_terminal=lambda output: (
                                            isinstance(output, dict)
