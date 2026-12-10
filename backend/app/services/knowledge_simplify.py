@@ -79,9 +79,9 @@ def _add_usage(a: dict, b: dict | None) -> dict:
 
 
 @private_model_logs()
-def _chat_text(messages: list[dict], max_tokens: int = 8192, max_retries: int = 2,
+def _chat_text(messages: list[dict], max_tokens: int | None = None, max_retries: int = 2,
                json_mode: bool = False, *, api_key: str | None = None) -> tuple[str, dict]:
-    """DeepSeek 文本调用：低推理档位、显式 max_tokens/超时；返回 (内容, 用量)。"""
+    """调用模型并返回正文和用量，仅在调用方指定时设置输出预算。"""
     last: Exception | None = None
     usage = dict(_ZERO_USAGE)
     runtime = llm.resolve_llm_runtime(api_key)
@@ -89,7 +89,9 @@ def _chat_text(messages: list[dict], max_tokens: int = 8192, max_retries: int = 
     for attempt in range(max_retries + 1):
         try:
             kwargs: dict = {"model": runtime.model, "messages": messages,
-                            "max_tokens": max_tokens, "timeout": 600.0, "stream": False}
+                            "timeout": 600.0, "stream": False}
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             create = llm.get_client(api_key=resolved_key).chat.completions.create
@@ -228,7 +230,10 @@ _CHAPTER_PROMPT = (
     "4. 竖线只能出现在数学定界符内部（如绝对值 $|x|$）；"
     "不写书上的公式编号；不引用图片；不用 \\[ \\] \\( \\) 定界符。\n"
     "5. 严格排除题目类内容：例题、习题、练习、测试、解答一律不写，只写本节的知识内容。\n"
-    "6. 若某知识点在正文中没有对应内容，标题下写（本节未检索到原文片段），不要凭记忆编造。\n\n"
+    "6. 若某知识点在正文中没有对应内容，标题下写（本节未检索到原文片段），不要凭记忆编造。\n"
+    "7. 每个完整小节的讲解正文至少 300 个中文字，标题和公式不计入。用原文支持的条件、"
+    "推导和结论讲清知识点。长节分段时，按各段内容分配篇幅，300 字按全节合计。"
+    "若原文不足，只写有依据的内容，不重复凑字。\n\n"
     "目录结构：{toc_json}\n\n"
     "正文：\n{chapter_input}"
 )
@@ -628,7 +633,7 @@ def _attach_section_slices(
 
 # ---------------- 按章概括 ----------------
 
-# 单次调用的输入上限与节数上限：分批生成，避免输出被 max_tokens 截断而漏掉后半章
+# 按原文长度和节数分批概括。
 SECTION_BATCH = 4
 BATCH_INPUT_LIMIT = 64000
 # 并发概括的批次数：DeepSeek 侧限流由 _chat_text 的退避重试兜底
@@ -661,7 +666,10 @@ def _plan_batches(chapter: dict, corpus: str) -> list[list[dict]]:
     current: list[dict] = []
     used = 0
     for section in chapter.get("sections") or []:
-        for part in _section_parts(section, corpus):
+        parts = _section_parts(section, corpus)
+        for number, part in enumerate(parts, start=1):
+            if len(parts) > 1:
+                part["_part_label"] = f"本节第 {number}/{len(parts)} 段"
             start, end = part["_slice"]
             length = end - start
             if current and (
@@ -683,7 +691,9 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
     blocks = []
     for section in sections:
         start, end = section["_slice"]
-        blocks.append(f"## 节：{section['title']}\n\n{corpus[start:end]}")
+        label = section.get("_part_label")
+        part_hint = f"（{label}）\n\n" if label else ""
+        blocks.append(f"## 节：{section['title']}\n\n{part_hint}{corpus[start:end]}")
     batch_input = "\n\n".join(blocks)
     toc_json = json.dumps(
         {"title": chapter["title"],
@@ -694,7 +704,7 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
     prompt += ("\n\n注意：本次只写目录中列出的这几节，节标题逐个用 ### 输出，"
                "不要遗漏任何一节，也不要补写其他节。")
     md, usage = _chat_text(
-        [{"role": "user", "content": prompt}], max_tokens=8192, api_key=api_key,
+        [{"role": "user", "content": prompt}], api_key=api_key,
     )
     return sanitize_chapter(md), usage
 

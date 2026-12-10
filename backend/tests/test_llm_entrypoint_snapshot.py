@@ -113,3 +113,4 @@ def test_simplify_uses_snapshot_model_for_initial_request_and_parameter_retry(
     assert content == "ok"
     assert len(calls) == (2 if retry_effort else 1)
     assert all(call["model"] == "entry-model" for call in calls)
+    assert all("max_tokens" not in call for call in calls)
