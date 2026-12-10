@@ -289,10 +289,7 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
                            json={"message": "出5题，含选择题和2道判断题，难度你安排", "mode": mode})
     assert response.status_code == 200, response.text
     call = next(call for call in sdk_model.calls if "request_questions" in call.tools)
-    assert set(call.tools) == MATERIAL_TOOLS | {
-        "read_chapter_catalog", "read_original_paragraphs", "register_temporary_chapter",
-        "request_questions",
-    }
+    assert set(call.tools) == {"search_material", "read_source", "request_questions"}
     body = response.json()
     assert not body.get("error"), body
     assert body["questions"] == [] and body["done"] is False

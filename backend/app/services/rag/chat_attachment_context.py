@@ -452,6 +452,21 @@ def resolve_attachment_context(
     )
 
 
+def authorized_attachment_titles(
+    session_id: str, user_id: str, context: AttachmentContext,
+) -> dict[str, str]:
+    """List just the attachments selected for this turn and still owned by its user."""
+    ids = {row.attachment_id for row in (*context.fresh_reads, *context.carried_reads)}
+    if not ids:
+        return {}
+    with SessionLocal() as db:
+        return {row.id: row.filename for row in db.execute(
+            _scoped_attachments(session_id, user_id).with_only_columns(
+                ChatAttachment.id, ChatAttachment.filename,
+            ).where(ChatAttachment.id.in_(ids)).order_by(ChatAttachment.id)
+        )}
+
+
 def read_authorized_excerpt(
     session_id: str, user_id: str, context: AttachmentContext, attachment_id: str,
     start_block: int, count: int, start_offset: int = 0,

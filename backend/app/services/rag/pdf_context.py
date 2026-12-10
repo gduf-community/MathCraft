@@ -21,7 +21,7 @@ from app.schemas.question import QuestionProvenance
 from app.services.rag.material_retrieval import MaterialScope, run_bounded, run_bounded_sync
 
 _AGENTS = frozenset({
-    "generate", "creative", "qa", "question_batch_strategy", "question_draft",
+    "qa", "question_batch_strategy", "question_draft",
     "question_review", "source_variant",
 })
 _INSTRUCTION = """
@@ -60,6 +60,7 @@ class PdfMaterialContext:
     scope: MaterialScope
     user_id: str
     cancel_check: Callable[[], None] | None
+    epoch: int = 0
     enabled: bool = True
     on_change: Callable[[list[dict]], None] | None = None
     references: dict[str, dict] = field(default_factory=dict)
@@ -131,6 +132,7 @@ def set_scope(scope: MaterialScope) -> None:
         return
     with state.lock:
         if state.scope != scope:
+            state.epoch += 1
             state.references.clear()
             state.images.clear()
             state.evidence = [item for item in state.evidence if (
@@ -144,6 +146,7 @@ def reset_evidence() -> None:
     state = _active.get()
     if state is not None:
         with state.lock:
+            state.epoch += 1
             state.references.clear()
             state.evidence.clear()
             state.images.clear()
@@ -220,87 +223,134 @@ def focus_references(hits: list[dict]) -> None:
     _focus.set(tuple(identifiers))
 
 
+async def read_pages(
+    state: PdfMaterialContext, reference_id: str, start_page: int, page_count: int,
+) -> list[ToolOutputText | ToolOutputImage]:
+    """Read and checkpoint the physical pages backing a registered reference."""
+    from app.services.rag import pdf_pages
+
+    check_cancellation(state.cancel_check)
+    with state.lock:
+        known = reference_id in state.references or any(
+            item.reference_id == reference_id for item in state.evidence
+        )
+        scope = state.scope
+        epoch = state.epoch
+    if not known:
+        return [ToolOutputText(text='{"status":"unavailable","reason":"reference_not_read"}')]
+
+    def read(check: Callable[[], None]) -> dict:
+        return dict(pdf_pages.read_pdf_pages(
+            scope, reference_id, start_page, page_count, user_id=state.user_id,
+            cancel_check=check,
+        ))
+
+    try:
+        result = await run_bounded(read, timeout=30.0, cancel_check=state.cancel_check)
+    except TimeoutError:
+        return [ToolOutputText(text='{"status":"unavailable","reason":"timeout"}')]
+    images = result.pop("images", [])
+    if result.get("status") != "ok" or not images:
+        return [ToolOutputText(text=json.dumps(result, ensure_ascii=False))]
+    item = PdfEvidence.model_validate({
+        key: result[key] for key in PdfEvidence.model_fields if key in result
+    } | {"reference_id": reference_id, "simplified_version": scope.simplified_version})
+    with state.lock:
+        if state.scope != scope or state.epoch != epoch:
+            return [ToolOutputText(text='{"status":"unavailable","reason":"scope_changed"}')]
+        previous = next((row for row in state.evidence if (
+            row.reference_id == reference_id and row.start_page == start_page
+            and row.page_count == page_count
+        )), None)
+        if previous is not None and previous.pdf_sha256 == item.pdf_sha256:
+            item.corrected_text = previous.corrected_text
+            item.correction_original = previous.correction_original
+            item.reason = previous.reason
+        state.evidence = [row for row in state.evidence if row is not previous]
+        state.evidence.append(item)
+        state.evidence[:] = state.evidence[-16:]
+        state.images[_image_key(item)] = images
+        keys = {_image_key(row) for row in state.evidence}
+        state.images = {key: value for key, value in state.images.items() if key in keys}
+    state.save()
+    result["reference_id"] = reference_id
+    return [ToolOutputText(text=json.dumps(result, ensure_ascii=False)), *[
+        ToolOutputImage(image_url=value, detail="high") for value in images
+    ]]
+
+
+def current_material() -> PdfMaterialContext | None:
+    """Return the authenticated PDF context for this turn."""
+    return _active.get()
+
+
+def apply_corrections(
+    state: PdfMaterialContext, corrections: list[dict], *, expected_scope: MaterialScope,
+) -> None:
+    """Validate every viewed-page correction before saving a single checkpoint."""
+    if not corrections:
+        return
+    with state.lock:
+        check_cancellation(state.cancel_check)
+        if state.scope != expected_scope:
+            raise ValueError("scope_changed")
+        staged = list(state.evidence)
+        changed: set[int] = set()
+        for correction in corrections:
+            index = next((i for i in reversed(range(len(staged))) if (
+                staged[i].reference_id == correction.get("reference_id")
+                and state.images.get(_image_key(staged[i]))
+                and ("start_page" not in correction
+                     or staged[i].start_page == correction["start_page"])
+                and ("page_count" not in correction
+                     or staged[i].page_count == correction["page_count"])
+                and ("pdf_sha256" not in correction
+                     or staged[i].pdf_sha256 == correction["pdf_sha256"])
+            )), None)
+            if index is None:
+                raise ValueError("page_not_viewed")
+            if index in changed:
+                raise ValueError("duplicate_page_correction")
+            item = staged[index]
+            original = correction.get("original_text")
+            corrected = correction.get("corrected_text")
+            reason = correction.get("reason")
+            if (not isinstance(original, str) or not original.strip() or len(original) > 12000
+                    or " ".join(original.split()) not in " ".join(item.original_text.split())):
+                raise ValueError("original_text_mismatch")
+            if (not isinstance(corrected, str) or not corrected.strip() or len(corrected) > 12000
+                    or not isinstance(reason, str) or not reason.strip() or len(reason) > 1000):
+                raise ValueError("invalid_correction")
+            changed.add(index)
+            staged[index] = item.model_copy(update={
+                "correction_original": original, "corrected_text": corrected, "reason": reason,
+            })
+        if state.on_change is not None:
+            state.on_change([row.model_dump(mode="json") for row in staged[-16:]])
+        state.evidence = staged
+
+
 def tools_for(state: PdfMaterialContext) -> list[FunctionTool]:
     """Build authorized read and proposal tools for one material context."""
-    from app.services.rag import pdf_pages
 
     @function_tool(failure_error_function=None)
     async def read_original_pdf_pages(
         reference_id: str, start_page: int, page_count: int = 1,
     ) -> list[ToolOutputText | ToolOutputImage]:
         """查看已读教材引用对应的 PDF 物理页或紧邻页，每次一到两页，返回真实页面图像。"""
-        check_cancellation(state.cancel_check)
-        with state.lock:
-            known = reference_id in state.references or any(
-                item.reference_id == reference_id for item in state.evidence
-            )
-            scope = state.scope
-        if not known:
-            return [ToolOutputText(text='{"status":"unavailable","reason":"reference_not_read"}')]
-
-        def read(check: Callable[[], None]) -> dict:
-            return dict(pdf_pages.read_pdf_pages(
-                scope, reference_id, start_page, page_count, user_id=state.user_id,
-                cancel_check=check,
-            ))
-
-        try:
-            result = await run_bounded(read, timeout=30.0, cancel_check=state.cancel_check)
-        except TimeoutError:
-            return [ToolOutputText(text='{"status":"unavailable","reason":"timeout"}')]
-        images = result.pop("images", [])
-        if result.get("status") != "ok" or not images:
-            return [ToolOutputText(text=json.dumps(result, ensure_ascii=False))]
-        item = PdfEvidence.model_validate({
-            key: result[key] for key in PdfEvidence.model_fields if key in result
-        } | {"reference_id": reference_id, "simplified_version": scope.simplified_version})
-        with state.lock:
-            if state.scope != scope:
-                return [ToolOutputText(text='{"status":"unavailable","reason":"scope_changed"}')]
-            previous = next((row for row in state.evidence if (
-                row.reference_id == reference_id and row.start_page == start_page
-                and row.page_count == page_count
-            )), None)
-            if previous is not None and previous.pdf_sha256 == item.pdf_sha256:
-                item.corrected_text = previous.corrected_text
-                item.correction_original = previous.correction_original
-                item.reason = previous.reason
-            state.evidence = [row for row in state.evidence if row is not previous]
-            state.evidence.append(item)
-            state.evidence[:] = state.evidence[-16:]
-            state.images[_image_key(item)] = images
-            keys = {_image_key(row) for row in state.evidence}
-            state.images = {key: value for key, value in state.images.items() if key in keys}
-        state.save()
-        result["reference_id"] = reference_id
-        return [ToolOutputText(text=json.dumps(result, ensure_ascii=False)), *[
-            ToolOutputImage(image_url=value, detail="high") for value in images
-        ]]
+        return await read_pages(state, reference_id, start_page, page_count)
 
     @function_tool(failure_error_function=None)
     def record_pdf_correction(
         reference_id: str, original_text: str, corrected_text: str, reason: str,
     ) -> dict:
         """对已经看过原页的 OCR 内容提出本轮转录修正，保留原文和依据，不改知识库。"""
-        check_cancellation(state.cancel_check)
-        with state.lock:
-            item = next((row for row in reversed(state.evidence)
-                         if row.reference_id == reference_id
-                         and _image_key(row) in state.images), None)
-            if item is None:
-                return {"status": "unavailable", "reason": "page_not_viewed"}
-            original = " ".join(original_text.split())
-            if (not original or len(original_text) > 12000
-                    or original not in " ".join(item.original_text.split())):
-                return {"status": "unavailable", "reason": "original_text_mismatch"}
-            if not corrected_text.strip() or not reason.strip() or (
-                len(corrected_text) > 12000 or len(reason) > 1000
-            ):
-                return {"status": "unavailable", "reason": "invalid_correction"}
-            item.corrected_text = corrected_text
-            item.correction_original = original_text
-            item.reason = reason
-        state.save()
+        try:
+            apply_corrections(state, [{"reference_id": reference_id, "original_text": original_text,
+                                       "corrected_text": corrected_text, "reason": reason}],
+                              expected_scope=state.scope)
+        except ValueError as exc:
+            return {"status": "unavailable", "reason": str(exc)}
         return {"status": "proposed", "reference_id": reference_id,
                 "notice": "仅本轮转录修正提议，命题和独立审核仍需结合原页核对，不自动认定原题。"}
 

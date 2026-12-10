@@ -1,7 +1,8 @@
 """Canonical requirements and finite plans behind the conversation planning seam."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from copy import deepcopy
 from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from app.schemas.question import (
     ChapterReference, ChapterSourceRequirement, Difficulty, GenerateParams, Question,
-    QuestionAllocation, QuestionPlan,
+    QuestionAllocation, QuestionPlan, QuestionRequest,
     QuestionRequirements, QuestionRequirementUpdate, QuestionType, RequirementConstraint,
     RequirementQuota, SourceMode, TypeCount,
     TemporaryChapterRange,
@@ -627,7 +628,7 @@ def prepare_planning_context(
         for item in previous.temporary_chapters
     ):
         previous = None
-    if previous is not None and previous.temporary_chapters and pinned_scope is None:
+    if previous is not None and previous.original_version and pinned_scope is None:
         pinned = material_retrieval.MaterialScope(
             pinned.bank_id, pinned.document_id, previous.original_version, previous.simplified_version,
         )
@@ -659,6 +660,90 @@ def prepare_planning_context(
         "original_version": pinned.original_version,
         "simplified_version": pinned.simplified_version,
     }
+
+
+def _submission_chapters(payload: dict) -> Iterator[dict]:
+    """Yield every structured chapter reference in plans and requirement edits."""
+    plan = payload.get("question_plan") or {}
+    yield from plan.get("catalog") or []
+    for allocation in plan.get("allocations", []):
+        if chapter := allocation.get("target_chapter"):
+            yield chapter
+    edits = [update.get("requirements", {}) for update in payload.get("requirement_updates") or []]
+    for requirements in [plan.get("requirements", {}), *edits]:
+        yield from requirements.get("chapters") or []
+        for field in ("quotas", "chapter_sources"):
+            for row in requirements.get(field) or []:
+                if chapter := row.get("target_chapter"):
+                    yield chapter
+
+
+def bind_planning_submission(
+    requirements: QuestionRequest, facts: dict, check: Callable[[], None],
+) -> tuple[QuestionRequest, dict]:
+    """Resolve one submission against the pinned catalog before merging any requirements."""
+    from app.services.rag import chapter_material, material_retrieval
+
+    check()
+    derived = deepcopy(facts)
+    payload = requirements.model_dump(exclude_unset=True, exclude={"chapter_proposals"})
+    references = list(_submission_chapters(payload))
+    proposals = requirements.chapter_proposals or []
+    plan = requirements.question_plan
+    inherited = [TemporaryChapterRange.model_validate(row)
+                 for row in facts.get("temporary_chapters", [])]
+    if plan and any(item not in inherited for item in plan.temporary_chapters):
+        raise ValueError("临时章节必须由本次提案绑定或沿用已冻结章界")
+    needs_catalog = bool(references or proposals or plan and plan.requirements.all_chapters
+                         or any(edit.requirements.all_chapters
+                                for edit in requirements.requirement_updates or []))
+    if not needs_catalog:
+        return QuestionRequest.model_validate(payload), derived
+
+    scope = material_retrieval.MaterialScope(
+        facts.get("bank_id", ""), facts.get("document_id", ""),
+        facts.get("original_version"), facts.get("simplified_version"),
+    )
+    if not facts.get("catalog_loaded", bool(facts.get("catalog"))):
+        base, _ = chapter_material.load_snapshot(scope, check, temporary_chapters=inherited)
+        derived.update(catalog=[{"id": row.id, "title": row.title} for row in base.chapters],
+                       catalog_complete=base.complete, catalog_issues=list(base.issues),
+                       catalog_loaded=True)
+    catalog = {row["id"]: ChapterReference.model_validate(row) for row in derived["catalog"]}
+    aliases: dict[str, ChapterReference] = {}
+    temporary = list(inherited)
+    for proposal in proposals:
+        check()
+        if proposal.local_id in aliases or proposal.local_id in catalog:
+            raise ValueError(f"重复章节标识：{proposal.local_id}")
+        if any(chapter_material.matches_chapter_selector(ref.title, proposal.title)
+               or chapter_material.matches_chapter_selector(proposal.title, ref.title)
+               for ref in (*catalog.values(), *aliases.values())):
+            raise ValueError(f"提案不能遮蔽已有章节：{proposal.title}")
+        item = TemporaryChapterRange.model_validate({
+            **proposal.model_dump(exclude={"local_id"}), "bank_id": scope.bank_id,
+            "document_id": scope.document_id, "original_version": scope.original_version,
+        })
+        aliases[proposal.local_id] = item.reference
+        temporary.append(item)
+    if proposals:
+        snapshot, _ = chapter_material.load_snapshot(scope, check, temporary_chapters=temporary)
+        verified = {row.id: ChapterReference(id=row.id, title=row.title)
+                    for row in snapshot.chapters}
+        if any(verified.get(ref.id) != ref for ref in (*catalog.values(), *aliases.values())):
+            raise ValueError("提案未能保留已核验章节或绑定全部临时章节")
+        catalog = verified
+        derived.update(catalog=[row.model_dump() for row in catalog.values()],
+                       catalog_complete=False, catalog_issues=list(snapshot.issues),
+                       temporary_chapters=[row.model_dump() for row in temporary],
+                       catalog_loaded=True)
+    for reference in references:
+        resolved = aliases.get(reference["id"]) or catalog.get(reference["id"])
+        if resolved is None or resolved.title != reference["title"]:
+            raise ValueError(f"章节标识与名称未匹配当前目录或本次提案：{reference['id']}")
+        reference.update(resolved.model_dump())
+    check()
+    return QuestionRequest.model_validate(payload), derived
 
 
 def finalize_plan(

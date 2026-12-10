@@ -511,14 +511,14 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
 
 
 @pytest.mark.parametrize("resume_mode", ["continue", "failed", "canceled"])
-def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_original(
+def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_original(
     client, teacher, chat_context, sdk_model, monkeypatch, resume_mode,
 ) -> None:
-    """Actual SDK reads and registration survive publication, reload and a newer source."""
+    """Bind a missing chapter on submission and reuse that version on continuation or retry."""
     bank, doc, session_id, _ = chat_context
     texts = [
-        ("第一章 导数", "## 第一章 导数\n导数表示瞬时变化率。\n1. 求函数的导数。"),
-        ("第一章 导数", "### 2.1 尚未定位的小节\n这部分正文不属于已定位的第一章。"),
+        ("1.1 导数", "### 1.1 导数\n导数表示瞬时变化率。\n1. 求函数的导数。"),
+        ("2.1 尚未定位的小节", "### 2.1 尚未定位的小节\n这部分正文不属于已定位的第一章。"),
         ("第五章 积分", "## 第五章 积分\n定积分用于计算面积。\n1. 计算定积分。"),
     ]
     with SessionLocal.begin() as db:
@@ -532,17 +532,30 @@ def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_ori
                 page=index + 13, paragraph=index + 1, chunk_index=index, chunk_type="text",
                 section=section, text=text, tokens="", char_count=len(text),
             ))
-    observed = []
-    chapters = []
     pages_read = []
+    root_reference = ""
+    official = {}
+    local = {"id": "local_1", "title": "第一章 导数"}
+    submitted_anchors = []
 
     def submit(call):
-        registered = question_strategy_state(call)
-        assert "validation_errors" not in registered, registered
-        chapters.extend(registered["catalog"])
-        observed.append("registered")
+        feedback = question_strategy_state(call)
+        if not submitted_anchors:
+            assert [row["paragraph"] for row in feedback["paragraphs"]] == [3]
+            assert feedback["next_paragraph"] is None
+            end_anchor = "不存在的章末"
+        else:
+            assert feedback["validation_errors"], feedback
+            end_anchor = "求函数的导数。"
+        submitted_anchors.append(end_anchor)
         return {"requirements": {
             "task_action": "new",
+            "chapter_proposals": [{
+                "local_id": local["id"], "title": local["title"],
+                "start_paragraph": 1, "end_paragraph": 1,
+                "start_anchor": "1.1 导数", "end_anchor": end_anchor,
+                "basis": "第13页的导数小节在下一段小节重新起号前结束。",
+            }],
             "requirement_updates": [{"action": "set", "requirements": {
                 "scope": "整本教材", "all_chapters": True, "total_count": 2,
                 "minimum_per_chapter": 1, "allowed_sources": ["new"],
@@ -551,44 +564,31 @@ def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_ori
             "question_plan": {"requirements": {}, "reason": "先按已定位的两个章节安排练习。",
                               "allocations": [
                                   {"target_chapter": chapter, "type": "compute",
-                                   "difficulty": "中", "count": 1} for chapter in chapters
+                                   "difficulty": "中", "count": 1} for chapter in (local, official)
                               ]},
         }}
 
-    def register(call):
-        ordered = question_strategy_state(call)
-        assert pages_read == [1, 2, 3]
-        assert [row["paragraph"] for row in ordered["paragraphs"]] == [3]
-        assert ordered["next_paragraph"] is None
-        observed.append("read")
-        first_range = {"title": "第一章 导数", "start_paragraph": 1, "end_paragraph": 2,
-                       "start_anchor": "第一章 导数", "end_anchor": "尚未定位的小节",
-                       "basis": "初次读取，以第五章之前的正文作为暂定章末。"}
-
-        def revise(next_call):
-            registered = question_strategy_state(next_call)
-            assert "validation_errors" not in registered, registered
-            sdk_model.on_tool("request_questions", submit)
-            return {**first_range, "end_paragraph": 1, "end_anchor": "求函数的导数。",
-                    "basis": "复核小节重新起号，收窄章末为13页第一段。"}
-
-        sdk_model.on_tool("register_temporary_chapter", revise)
-        return first_range
-
     def read(call):
-        if pages_read:
-            previous = question_strategy_state(call)
-            assert [row["paragraph"] for row in previous["paragraphs"]] == [pages_read[-1]]
-            assert previous["next_paragraph"] == pages_read[-1] + 1
+        nonlocal root_reference, official
+        feedback = question_strategy_state(call)
+        if not pages_read:
+            assert set(call.tools) == {"search_material", "read_source", "request_questions"}
+            official, = feedback["planning_material"]["catalog"]
+            assert official["title"] == "第五章 积分"
+            root_reference, = (row["reference_id"] for row in feedback["source_index"]
+                               if row["kind"] == "textbook")
+            start = 1
+        else:
+            assert [row["paragraph"] for row in feedback["paragraphs"]] == [pages_read[-1]]
             if pages_read[-1] == 1:
-                assert previous["paragraphs"][0]["pages"] == [13]
-        start = len(pages_read) + 1
+                assert feedback["paragraphs"][0]["pages"] == [13]
+            start = feedback["next_paragraph"]
         pages_read.append(start)
         if start == 3:
-            sdk_model.on_tool("register_temporary_chapter", register)
-        return {"start_paragraph": start, "limit": 1}
+            sdk_model.on_tool("request_questions", submit)
+        return {"reference_id": root_reference, "mode": "text", "start_paragraph": start, "limit": 1}
 
-    sdk_model.on_tool("read_original_paragraphs", read)
+    sdk_model.on_tool("read_source", read)
     prompts = []
 
     def generate(call):
@@ -638,9 +638,9 @@ def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_ori
         assert delivery["delivery_status"] == (
             "partial" if resume_mode == "continue" else "failed"
         ), delivery
-    assert observed == ["read", "registered"]
+    assert pages_read == [1, 2, 3]
+    assert submitted_anchors == ["不存在的章末", "求函数的导数。"]
     if resume_mode == "continue":
-        assert delivery["questions"][0]["target_chapter"] == chapters[0]
         assert "已定位范围出题，尚未确认全书覆盖" in delivery["reply"]
     _assert_public(delivery)
     with SessionLocal.begin() as db:
@@ -653,6 +653,11 @@ def test_sdk_temporary_chapter_registration_executes_and_continues_on_pinned_ori
         assert "question_plan" not in frozen["slot_state"]
         saved = frozen["generation_plan"]["plan"]
         assert saved["temporary_chapters"][0]["end_paragraph"] == 1
+        chapters = [row["target_chapter"] for row in saved["allocations"]]
+        assert chapters[0]["title"] == local["title"] and chapters[0]["id"] != local["id"]
+        assert chapters[1] == official
+        if resume_mode == "continue":
+            assert delivery["questions"][0]["target_chapter"] == chapters[0]
         assert saved["original_version"] == "temporary-v1"
         assert saved["requirements"]["all_chapters"] and not saved["catalog_complete"]
         db.get(Document, doc.id).original_version = "temporary-v2"

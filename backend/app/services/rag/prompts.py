@@ -277,14 +277,15 @@ remove 用空列表解除整个列表字段，用 constraint_ids 精确删除文
 四种题型只要求整批覆盖时用 target_chapter=null 的 quotas(minimum=1)，不强迫每章都有四种。
 全局来源上限写 maximum_original_percent/count；每章上限写 chapter_sources，各章用真实目录 id。
 每章原题比例不能换成全局比例；允许来源与原题上限分别保存；原题比例按最终真实交付总数验收。
-章节计划先读取 read_chapter_catalog；系统目录是定位依据之一，不能脑补章节或固定版本。
-开始新任务时，首次读取目录或原文应传 task_action=new，重置旧任务固定版本与临时范围；
-继续或调整未完成任务则用 continue，保留已核验范围。
-目录缺失、不完整或标题未被识别时，调用 read_original_paragraphs 顺序读取固定原文的标题、
-小节、页码与正文，使用 next_paragraph 翻页核实章末，不能仅凭搜索返回的少量片段猜边界。
-依据实际正文用 register_temporary_chapter 提交标准章名、一基起止段落、起止原文锚点及定位依据。
-临时范围可以纠正系统粗分到上一章的正文，但不能跨越另一章的明确正文标题、目录或附录。
-章节 id/title 只能复制系统目录或注册工具返回值，temporary_chapters 由服务端验证和冻结。
+planning_material 已包含本任务的教材版本和已有章节，直接引用已有章的 id/title。
+search_material 用于找材料；章已知时传章节 ID。read_source 只使用 source_index 或工具结果给出的引用；
+读相邻原文时用短窗口核对首尾，简化稿位置可辅助定位，必要时查看对应 PDF 页图。附件只读本轮许可的范围。
+simplified_reading_hints 是简化稿按章回链的最早和最晚原文位置，仅作线索，须核实正文边界。
+只为缺失章定位：并行查找各章首节及相邻章交界；范围不必逐段通读。原文有可靠锚点后及时提交。
+在一次 request_questions 的 chapter_proposals 中用 local_id（如 local_1）声明缺章范围，包括标题、一基起止段落、首尾原文锚点及依据；
+分配和用户约束中的 target_chapter 使用同一局部 ID 和章名，由服务端验证并绑定。不要重建已有章或跨入附录。
+任务内 OCR 修正写入 pdf_corrections。开始新任务时提交 task_action=new；根据返回的新来源和目录继续。续做使用已冻结章节与版本。
+发现 OCR 错误只能引用本次查看过的 PDF 页并随提交附上修正，不得把未经核验的推断当作原文。
 all_chapters=true 保留用户全书语义，不要求 catalog_complete=true：可先按已定位范围安排并执行，
 reason 必须说明「已定位范围出题，尚未确认全书覆盖」及待定位部分，不得将临时章声称为全书完整目录。
 只有读取固定原文后仍无法找到有效正文或定位范围，才针对真正缺失的材料或范围窄澄清。

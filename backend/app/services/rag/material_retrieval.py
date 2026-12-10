@@ -1,7 +1,7 @@
 """Bounded retrieval of published material for conversation prefetch and SDK tools."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -69,15 +69,18 @@ def pin_material(
 def search_pinned(
     scope: MaterialScope, query: str, *, source: RetrievalSource,
     cancel_check: Callable[[], None],
+    allowed_chunk_ids: Collection[str] | None = None,
 ) -> MaterialHits:
-    """Search a pinned source, without substituting a newly published version."""
+    """Rank eligible chunks from the pinned version. An empty scope has no candidates."""
     cancel_check()
     version = scope.original_version if source == "original" else scope.simplified_version
     if version is None:
         return MaterialHits(None, [])
+    if allowed_chunk_ids is not None and not allowed_chunk_ids:
+        return MaterialHits(version, [])
     result = retrieval.hybrid_retrieve(
         scope.bank_id, query, document_id=scope.document_id, source=source,
-        source_version=version, cancel_check=cancel_check,
+        source_version=version, cancel_check=cancel_check, chunk_ids=allowed_chunk_ids,
     )
     cancel_check()
     return MaterialHits(version, result["reranked"], result["recall_incomplete"])

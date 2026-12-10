@@ -119,12 +119,9 @@ class ChapterReference(BaseModel):
     title: str
 
 
-class TemporaryChapterRange(BaseModel):
-    """A provisional chapter located in one authorized, pinned original source."""
+class _ChapterRangeEvidence(BaseModel):
+    """Paragraph boundaries and evidence for a proposed chapter."""
 
-    bank_id: str = Field(min_length=1)
-    document_id: str = Field(min_length=1)
-    original_version: str = Field(min_length=1)
     title: str = Field(min_length=1, max_length=200)
     start_paragraph: int = Field(ge=1, strict=True)
     end_paragraph: int = Field(ge=1, strict=True)
@@ -133,7 +130,7 @@ class TemporaryChapterRange(BaseModel):
     basis: str = Field(min_length=1, max_length=2000)
 
     @model_validator(mode="after")
-    def validate_range(self) -> "TemporaryChapterRange":
+    def validate_range(self) -> "_ChapterRangeEvidence":
         """Keep coordinates ordered and require meaningful locating evidence."""
         if self.end_paragraph < self.start_paragraph:
             raise ValueError("临时章节结束段落不能早于起始段落")
@@ -142,6 +139,29 @@ class TemporaryChapterRange(BaseModel):
         )):
             raise ValueError("临时章节名称、锚点和范围依据不能为空")
         return self
+
+
+class ChapterProposal(_ChapterRangeEvidence, extra="forbid"):
+    """A missing chapter named locally within a single planning submission."""
+
+    local_id: str = Field(pattern=r"^local_[A-Za-z0-9_-]+$", max_length=80)
+
+
+class PdfCorrectionDeclaration(BaseModel, extra="forbid"):
+    """A transcription proposal for evidence already viewed by the planner."""
+
+    reference_id: str = Field(min_length=1, max_length=100)
+    original_text: str = Field(min_length=1, max_length=12000)
+    corrected_text: str = Field(min_length=1, max_length=12000)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class TemporaryChapterRange(_ChapterRangeEvidence):
+    """A provisional chapter located in one authorized, pinned original source."""
+
+    bank_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    original_version: str = Field(min_length=1)
 
     @property
     def reference(self) -> ChapterReference:
@@ -425,6 +445,8 @@ class QuestionRequest(BaseModel):
     detailed_analysis: bool | None = None
     constraints: list[str] | None = None
     requirement_updates: list[QuestionRequirementUpdate] | None = None
+    chapter_proposals: list[ChapterProposal] | None = Field(default=None, max_length=100)
+    pdf_corrections: list[PdfCorrectionDeclaration] | None = Field(default=None, max_length=16)
     question_plan: QuestionPlan | None = None
     clarification: str | None = None
     clarification_reason: Literal[

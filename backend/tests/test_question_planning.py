@@ -24,7 +24,7 @@ def test_planning_retry_uses_page_evidence_versions_before_plan_exists(monkeypat
     import json
     from app.models import ChatSession, User
     from app.services import question_planning
-    from app.services.rag import material_retrieval, pdf_context, sdk_tools
+    from app.services.rag import chapter_material, material_retrieval, pdf_context, sdk_tools
     from app.services.rag.skills import ChatContext
 
     latest = material_retrieval.MaterialScope("bank", "doc", "original-v2", "simplified-v2")
@@ -46,13 +46,20 @@ def test_planning_retry_uses_page_evidence_versions_before_plan_exists(monkeypat
         return {"original_version": pinned_scope.original_version,
                 "simplified_version": pinned_scope.simplified_version}
 
+    hint = {"title": "第二章 积分", "first_linked_paragraph": 13, "last_linked_paragraph": 21}
+
+    def reading_hints(scope, known_titles):
+        assert scope == frozen and known_titles == set()
+        return [hint]
+
     def run(mode, instructions, items, key, tools, **kwargs):
         payload = json.loads(items[-1]["content"])
         assert payload["planning_material"]["original_version"] == "original-v1"
+        assert payload["planning_material"]["simplified_reading_hints"] == [hint]
         return {"clarification": "继续确认范围"}
 
     monkeypatch.setattr(question_planning, "prepare_planning_context", facts)
-    monkeypatch.setattr(sdk_tools, "material_tools", lambda *a, **kw: [])
+    monkeypatch.setattr(chapter_material, "chapter_reading_hints", reading_hints)
     monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", run)
     assert sdk_tools.plan_turn(ctx, "generate") == {"clarification": "继续确认范围"}
 
@@ -513,7 +520,6 @@ def test_real_sdk_terminal_tool_clarifies_hard_conflicts_but_retries_missing_ai_
     facts = {"catalog": [_chapter(1).model_dump()], "catalog_complete": True,
              "catalog_loaded": True, "original_version": "original-v1"}
     monkeypatch.setattr(question_planning, "prepare_planning_context", lambda *a, **kw: facts)
-    monkeypatch.setattr(sdk_tools, "material_tools", lambda *a, **kw: [])
     ctx = ChatContext(db=None, user=User(id="user"),
                       session=ChatSession(bank_id="bank", document_id="doc"),
                       doc_name="教材", message="按明确要求出题", history=[],

@@ -263,7 +263,8 @@ def hybrid_retrieve(
     fused_k = fused_top_k or settings.fused_top_k
     rerank_k = rerank_top_k or settings.rerank_top_k
 
-    scope_kwargs: _CandidateScope = {"chunk_ids": chunk_ids} if chunk_ids is not None else {}
+    eligible_ids = frozenset(chunk_ids) if chunk_ids is not None else None
+    scope_kwargs: _CandidateScope = {"chunk_ids": eligible_ids} if eligible_ids is not None else {}
     with question_stage("retrieval") as observation:
         check_cancellation(cancel_check)
         # 稠密：HyDE 假设段落优先（v2 6.4），无 HyDE 用原始查询
@@ -271,7 +272,7 @@ def hybrid_retrieve(
         dense_hits: list[dict] = []
         dense_failed = False
         try:
-            if chunk_ids is None or chunk_ids:
+            if eligible_ids is None or eligible_ids:
                 vec = embeddings.embed_one(dense_query)
                 check_cancellation(cancel_check)
                 dense_hits = dense_search(

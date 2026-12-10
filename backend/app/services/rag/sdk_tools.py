@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Literal, TypedDict
 
 from agents import FunctionTool, function_tool
@@ -124,11 +125,12 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             raise ChatCanceled()
 
     from app.services.question_planning import (
-        finalize_plan, migrate_legacy_requirements, prepare_planning_context,
+        bind_planning_submission, finalize_plan, migrate_legacy_requirements, prepare_planning_context,
         prepare_planning_state, requirement_conflicts, requirements_from_state,
     )
-    from app.schemas.question import ChapterReference, TemporaryChapterRange
+    from app.schemas.question import ChapterReference
     from app.services.rag import chapter_material
+    from app.services.rag.planning_sources import PlanningSources
     from app.services.rag.chat_flow import _with_document_scope
     from app.services.rag.slots import merge_slots
 
@@ -137,8 +139,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         retry_scope = pdf_context.restored_scope(material_retrieval.pin_material(
             ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
         ), ctx.pdf_evidence)
-    facts = prepare_planning_context(ctx, pinned_scope=retry_scope)
-    from dataclasses import replace
+    facts = prepare_planning_context(ctx, force_catalog=True, pinned_scope=retry_scope)
 
     migration_error = None
     had_legacy = isinstance(ctx.slot_state.get("chapter_requirements"), dict)
@@ -152,101 +153,49 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     )
     restoring_previous = isinstance(prepare_planning_state(ctx.slot_state).get("question_plan"), dict)
 
+    sources = PlanningSources(ctx, pinned, facts)
+    started_new = False
+
+    def material_context() -> dict:
+        if facts.get("catalog_complete"):
+            return facts
+        titles = {row["title"] for row in facts.get("catalog", [])}
+        hints = chapter_material.chapter_reading_hints(pinned, titles)
+        return {**facts, "simplified_reading_hints": hints} if hints else facts
+
     def select_task(action: str | None) -> bool:
-        nonlocal pinned, restoring_previous
+        nonlocal ctx, pinned, restoring_previous, started_new
         if action != "new" or not restoring_previous:
             return False
-        pdf_context.reset_evidence()
-        fresh = replace(ctx, slot_state=prepare_planning_state(ctx.slot_state, new_task=True))
+        ctx = replace(ctx, slot_state=prepare_planning_state(ctx.slot_state, new_task=True))
         facts.clear()
-        facts.update(prepare_planning_context(fresh, force_catalog=True))
+        facts.update(prepare_planning_context(ctx, force_catalog=True))
         pinned = material_retrieval.MaterialScope(
             ctx.session.bank_id, ctx.session.document_id,
             facts.get("original_version"), facts.get("simplified_version"),
         )
-        pdf_context.set_scope(pinned)
+        sources.reset(pinned, facts)
         restoring_previous = False
+        started_new = True
         return True
-
-    @function_tool(failure_error_function=None)
-    def read_chapter_catalog(task_action: Literal["continue", "new"] | None = None) -> dict:
-        """读取当前授权教材真实目录、完整性问题和本轮固定版本，章节计划必须使用这些标识。"""
-        check()
-        select_task(task_action)
-        if not facts.get("catalog_loaded"):
-            facts.update(prepare_planning_context(ctx, force_catalog=True, pinned_scope=pinned))
-        return facts
-
-    def check_material_access() -> None:
-        check()
-        with SessionLocal() as db:
-            validate_resources(db, ctx.user.id, pinned.bank_id, pinned.document_id)
-
-    @function_tool(failure_error_function=None)
-    def read_original_paragraphs(
-        start_paragraph: int, limit: int, task_action: Literal["continue", "new"] | None = None,
-    ) -> dict:
-        """按一基段落顺序读取固定原文标题、小节、页码和正文，每次最多80段，可翻页确认章末。"""
-        check_material_access()
-        select_task(task_action)
-        try:
-            return chapter_material.read_original_paragraphs(pinned, start_paragraph, limit, check)
-        except ValueError as exc:
-            return {"validation_errors": [str(exc)]}
-
-    @function_tool(failure_error_function=None)
-    def register_temporary_chapter(
-        title: str, start_paragraph: int, end_paragraph: int,
-        start_anchor: str, end_anchor: str, basis: str,
-    ) -> dict:
-        """根据已读原文注册临时章名与一基闭区间，提供真实起止锚点及定位依据，不证明全书完整。"""
-        check_material_access()
-        try:
-            if not facts.get("catalog_loaded"):
-                facts.update(prepare_planning_context(ctx, force_catalog=True, pinned_scope=pinned))
-            item = TemporaryChapterRange(
-                bank_id=pinned.bank_id, document_id=pinned.document_id,
-                original_version=pinned.original_version or "", title=title,
-                start_paragraph=start_paragraph, end_paragraph=end_paragraph,
-                start_anchor=start_anchor, end_anchor=end_anchor, basis=basis,
-            )
-            temporary = [TemporaryChapterRange.model_validate(row)
-                         for row in facts.get("temporary_chapters", [])]
-            temporary = [row for row in temporary if not (
-                chapter_material.matches_chapter_selector(row.title, item.title)
-                and chapter_material.matches_chapter_selector(item.title, row.title)
-            )]
-            temporary.append(item)
-            catalog, _materials = chapter_material.load_snapshot(
-                pinned, check, temporary_chapters=temporary,
-            )
-            facts.update({
-                "temporary_chapters": [row.model_dump(mode="json") for row in temporary],
-                "catalog": [{"id": chapter.id, "title": chapter.title}
-                            for chapter in catalog.chapters],
-                "catalog_complete": False, "catalog_issues": list(catalog.issues),
-                "catalog_loaded": True,
-            })
-            return {"chapter": item.reference.model_dump(),
-                    "temporary_chapters": facts["temporary_chapters"],
-                    "catalog": facts["catalog"], "catalog_complete": False,
-                    "notice": "已定位范围出题，尚未确认全书覆盖"}
-        except ValueError as exc:
-            return {"validation_errors": [str(exc)]}
 
     @function_tool(failure_error_function=None)
     async def request_questions(requirements: QuestionRequest) -> dict:
         """提交明确要求变更与有限计划；配额不符时返回反馈供当前规划 Agent 修正。"""
         check()
-        payload = requirements.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         try:
-            if select_task(payload.get("task_action")):
+            if select_task(requirements.task_action):
                 return {"validation_errors": ["新任务已重新固定当前教材，旧临时范围不会继承。"],
-                        "planning_material": facts,
-                        "instruction": "使用当前目录；如需临时章节，请重新读取原文并注册后再提交。"}
+                        "planning_material": material_context(), "source_index": sources.index(),
+                        "instruction": "使用新任务的目录和来源引用提交计划。"}
+            requirements, submission_facts = bind_planning_submission(requirements, facts, check)
+            payload = requirements.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+            if started_new:
+                payload["task_action"] = "new"
+            corrections = payload.pop("pdf_corrections", [])
             state = merge_slots(ctx.slot_state, payload)
             try:
-                state = migrate_legacy_requirements(state, facts)
+                state = migrate_legacy_requirements(state, submission_facts)
             except ValueError as exc:
                 payload.pop("question_plan", None)
                 payload["clarification"] = str(exc)
@@ -264,14 +213,10 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 canonical = canonical.model_copy(update={"scope": scoped["scope"]})
             state["question_requirements"] = canonical.model_dump(mode="json")
             payload["_canonical_requirements"] = state["question_requirements"]
-            payload["_planning_context"] = facts
+            payload["_planning_context"] = submission_facts
             chapter_request = canonical.all_chapters or bool(canonical.chapters)
-            if (chapter_request or requirements.question_plan is not None and any(
-                row.target_chapter is not None for row in requirements.question_plan.allocations
-            )) and not facts.get("catalog_loaded"):
-                facts.update(prepare_planning_context(ctx, force_catalog=True, pinned_scope=pinned))
             conflicts = requirement_conflicts(canonical, [
-                ChapterReference.model_validate(row) for row in facts.get("catalog", [])
+                ChapterReference.model_validate(row) for row in submission_facts.get("catalog", [])
             ])
             if conflicts:
                 payload.pop("question_plan", None)
@@ -297,7 +242,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 }
             if requirements.clarification and (
                 not canonical.scope and not chapter_request
-                or chapter_request and not facts.get("catalog")
+                or chapter_request and not submission_facts.get("catalog")
                 or payload.get("source_mode") == "conflict"
             ):
                 payload.pop("question_plan", None)
@@ -309,7 +254,8 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 prior_plan = state.get("question_plan") or ctx.slot_state.get("question_plan")
                 if isinstance(prior_plan, dict):
                     proposal = QuestionPlan.model_validate(prior_plan)
-            plan = finalize_plan(state, proposal, facts)
+            plan = finalize_plan(state, proposal, submission_facts)
+            sources.apply_corrections(corrections)
             payload["question_plan"] = plan.model_dump(mode="json")
             payload.pop("clarification", None)
             payload.pop("clarification_reason", None)
@@ -320,8 +266,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                     "instruction": "保留用户硬要求，仅修正自动计划后再次提交。"}
 
     instruction = QUESTION_PLANNING_SYSTEM
-    tools = [*material_tools(ctx, scope_provider=lambda: pinned), read_chapter_catalog,
-             read_original_paragraphs, register_temporary_chapter, request_questions]
+    tools = [*sources.tools(), request_questions]
     final = [request_questions.name]
 
     from app.services.rag.memory import ConversationHistory, bind_conversation_input
@@ -351,7 +296,8 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         context["task_state"] = "continuing" if (
             isinstance(progress, dict) and progress.get("active") is True
         ) else "new"
-        context["planning_material"] = facts
+        context["planning_material"] = material_context()
+        context["source_index"] = sources.index()
         if migration_error:
             context["legacy_chapter_requirements"] = ctx.slot_state.get("chapter_requirements")
             context["catalog_clarification"] = migration_error

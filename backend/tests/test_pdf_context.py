@@ -196,6 +196,9 @@ def test_non_pdf_and_unrelated_agents_do_not_receive_page_tools(pdf_turn, db):
     scope, owner, _ = pdf_turn
     with pdf_context.use_material(scope, owner, None):
         assert pdf_context.prepare_agent("question_dedup", "查重", "题目", []) == ("查重", "题目", [])
+        for planner in ("generate", "creative"):
+            _, _, tools = pdf_context.prepare_agent(planner, "规划", "题目", [])
+            assert tools == []
     document = db.get(Document, scope.document_id)
     document.format = "MD"
     db.commit()

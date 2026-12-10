@@ -12,7 +12,7 @@ from typing import TypedDict
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models.bank import Document, RetrievalSource
+from app.models.bank import Document, DocumentChunk, RetrievalSource
 from app.schemas.question import TemporaryChapterRange
 from app.services.generation_cancellation import check_cancellation
 from app.services.knowledge_simplify import has_effective_content, is_contents_title
@@ -563,6 +563,39 @@ def load_snapshot(
         )
     chapters = tuple(material.chapter for material in materials.values())
     return ChapterCatalog(chapters, tuple(issues)), materials
+
+
+def chapter_reading_hints(scope: MaterialScope, known_titles: set[str]) -> list[dict]:
+    """Locate promising original paragraphs using version-matched simplified section paths."""
+    if not (scope.document_id and scope.original_version and scope.simplified_version):
+        return []
+    chunk = DocumentChunk
+    statement = select(
+        chunk.section, chunk.original_paragraph_start, chunk.original_paragraph_end,
+    ).where(
+        chunk.bank_id == scope.bank_id, chunk.document_id == scope.document_id,
+        chunk.source_version == scope.simplified_version, chunk.has_simplified.is_(True),
+        chunk.original_source_version == scope.original_version,
+        chunk.original_paragraph_start > 0,
+        chunk.original_paragraph_end >= chunk.original_paragraph_start,
+    ).distinct()
+    bounds: dict[str, tuple[int, int]] = {}
+    with SessionLocal() as db:
+        for section, first, last in db.execute(statement):
+            if first is None or last is None:
+                continue
+            for part in _PATH_SEPARATOR.split(section or ""):
+                heading = _chapter_heading(part)
+                if heading:
+                    title = heading[1]
+                    if title not in known_titles:
+                        low, high = bounds.get(title, (first, last))
+                        bounds[title] = min(low, first), max(high, last)
+                    break
+    return [
+        {"title": title, "first_linked_paragraph": low, "last_linked_paragraph": high}
+        for title, (low, high) in sorted(bounds.items(), key=lambda entry: entry[1])
+    ]
 
 
 def _paragraphs(rows: list[dict]) -> dict[int, list[dict]]:
