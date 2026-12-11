@@ -678,7 +678,11 @@ def prepare_planning_context(
               for n in chapter_material.explicit_chapter_numbers(ref.title)),
             *requested,
         ]))
-    if requested and not re.search(r"(?:按|覆盖|依据)(?:全书|全部章节|整本教材)", ctx.message):
+    whole_book = re.search(
+        r"(?:按|覆盖|依据)(?:(?:当前|所选|选定的?)?(?:文档|资料|教材)的?)?"
+        r"(?:全书|全部章节|所有章节|整本教材)", ctx.message,
+    )
+    if requested and not whole_book:
         facts["requested_chapter_numbers"] = requested
     needs_catalog = (force_catalog or requirements.all_chapters or requirements.chapters
                      or previous is not None

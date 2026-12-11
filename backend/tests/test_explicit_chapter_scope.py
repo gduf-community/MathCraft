@@ -72,3 +72,8 @@ class ExplicitChapterTests(unittest.TestCase):
         self.assertEqual(self.context(reply, dict(state, _planning_context=facts))[
             "requested_chapter_numbers"], [2, 3, 4])
         self.assertEqual(self.context("请按第2至4章出题", {})["requested_chapter_numbers"], [2, 3, 4])
+
+    def test_parenthesized_chapter_list_does_not_narrow_whole_book(self):
+        message = "依据当前文档的全部章节（第二章行列式、第三章线性方程组、第四章矩阵），每章至少一题。"
+        self.assertEqual(material.explicit_chapter_numbers(message), [2, 3, 4])
+        self.assertNotIn("requested_chapter_numbers", self.context(message, {}))

@@ -197,7 +197,9 @@ def explicit_chapter_numbers(message: str) -> list[int]:
         for match in _SCOPE_CHAPTER.finditer(clause):
             before = clause[:match.start()].rstrip()
             after = clause[match.end():].lstrip()
-            scope = re.search(r"(?:^|请|按|按照|依据|针对|范围为|范围是|覆盖|选取|从|[、，,和与及])$", before)
+            scope = re.search(
+                r"(?:^|请|按|按照|依据|针对|范围为|范围是|覆盖|选取|从|[、，,和与及]|章节[（(])$", before,
+            )
             quota = re.match(r"(?:各|共|出)?\s*\d+\s*[道题]", after)
             if not (scope or quota) or re.search(r"(?:不|别|不要)(?:按|包括|覆盖|选取)?$", before):
                 continue
