@@ -705,11 +705,11 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   }
 
   await providerCase('switching banks while a clear chunk is in flight never sends the remaining IDs', async page => {
-    await seed(page)
+    await prepare(page)
     await page.evaluate(async () => {
       const h = window.mergeHarness
       h.backend.sendChatMessage = () => h.chatReply({batch_id:'large-batch', questions:
-        Array.from({length:200}, (_, i) => ({id:`large-${i}`}))})
+        Array.from({length:201}, (_, i) => ({id:`large-${i}`}))})
       await window.mergeApp.sendChat('合成大批题目')
     })
     await page.waitForFunction(() => window.mergeApp.questions.length === 201)
@@ -733,7 +733,7 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       await h.clearing
     })
     assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c => c.name === 'batchDeleteQuestions').map(c => c.args[0])),
-      [['preview-result', ...Array.from({length:199}, (_, i) => `large-${i}`)]])
+      [Array.from({length:200}, (_, i) => `large-${i}`)])
     assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), ['bank-b-question'])
   })
 
