@@ -41,7 +41,7 @@ def completion(message):
     ("answer", None, 200, None),
     ("provider_error", "model_rate_limit", 429, "HTTP_ERROR"),
     ("timeout", "model_timeout", None, "TIMEOUT"),
-    ("invalid_tool", "model_error", 200, None),
+    ("invalid_tool", "invalid_termination", 200, None),
 ])
 def test_runner_logs_only_safe_metadata(logs, monkeypatch, outcome, error_code, status, stage_error):
     calls = []
@@ -90,7 +90,12 @@ def test_runner_logs_only_safe_metadata(logs, monkeypatch, outcome, error_code, 
         else:
             with pytest.raises(llm.LLMError) as error:
                 run()
-            assert llm.model_error_trace_code(str(error.value)) == error_code
+            if outcome == "invalid_tool":
+                assert isinstance(error.value, sdk_runtime.InvalidTermination)
+                assert error.value.diagnostic.kind == error_code
+                assert _PRIVATE not in error.value.diagnostic.model_dump_json()
+            else:
+                assert llm.model_error_trace_code(str(error.value)) == error_code
             assert not executed
     finally:
         run_events.shutdown()

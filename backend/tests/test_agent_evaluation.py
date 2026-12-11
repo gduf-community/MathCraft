@@ -143,7 +143,7 @@ def test_failed_tool_retains_failure_without_exception_text(wire):
 
     wire(lambda request, body: _completion(body["model"], tool=("fail", {})))
     with capture_case(approved_data="redacted") as capture:
-        with pytest.raises(llm.LLMError):
+        with pytest.raises(ValueError, match="private-provider-detail"):
             sdk_runtime.run_json_agent("failure", "Fail", "Fail", _user_key(_COMPATIBLE), tools=[fail])
     case = capture.case("failed", "agent", "Fail", actual_output="Run failed")
     assert case.trajectory[0].status == "error"
@@ -160,7 +160,7 @@ def test_business_tool_cancellation_is_not_a_model_error(wire, cancel_type):
 
     wire(lambda request, body: _completion(body["model"], tool=("cancel", {})))
     with capture_case(approved_data="public") as capture:
-        with pytest.raises(llm.LLMError):
+        with pytest.raises(cancel_type):
             sdk_runtime.run_json_agent("cancel", "Cancel", "Cancel", _user_key(_COMPATIBLE), tools=[cancel])
     case = capture.case("cancel-tool", "agent", "Cancel", actual_output="Canceled")
     assert case.trajectory[0].status == "canceled"
