@@ -57,6 +57,7 @@ Word 公式以 `$...$`、`$$...$$` 识别，经 `latex2mathml` 转 MathML，再�
 转为 Word OMML。跨行展示公式在按换行拆正文段落前先压为一行，公式内部换行替换为空格。
 转换失败保留带定界符的公式文本，继续导出，不能承诺所有 LaTeX 环境均可转换。
 请求题目先通过现有 `Question` 规范化常见反斜杠定界符与代码栅栏。
+正文中的字面序列 `\u3000` 在此处还原为全角空格（U+3000），公式沿用既有 LaTeX 处理。
 
 依赖由根目录和 `backend/` 各自的 `pyproject.toml`、`uv.lock` 管理：`python-docx`
 负责文档，`latex2mathml`、`mathml2omml` 负责公式；`json-repair` 供生成和审核链路修复 JSON。
