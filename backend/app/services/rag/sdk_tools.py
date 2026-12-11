@@ -266,6 +266,14 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 payload.pop("question_plan", None)
                 return payload
             proposal = requirements.question_plan
+            if proposal is not None:
+                proposed_sources = proposal.requirements.allowed_sources
+                if proposed_sources and set(proposed_sources) != set(canonical.allowed_sources or []):
+                    return {
+                        "validation_errors": ["计划声明的来源与规范需求中的允许来源不一致。"],
+                        "instruction": "对照用户原话：明确指定的来源写入 requirement_updates；"
+                                       "若只是规划建议，移除计划中的来源限制。混合许可保留全部来源。",
+                    }
             if proposal is None and payload.get("task_action") != "new":
                 from app.schemas.question import QuestionPlan
 

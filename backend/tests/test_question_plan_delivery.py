@@ -94,17 +94,21 @@ DELIVER = ("question_strategy_step", {"decision": {"action": "deliver"}})
 
 
 @pytest.mark.parametrize("reject_first", [False, True])
-def test_invalid_strategy_stop_resumes_only_missing_new_slots(sdk_model, monkeypatch, reject_first):
-    params = _params([_allocation(FIRST), _allocation(SECOND, kind="single")])
-    params.question_plan.requirements.allowed_sources = ["new"]
-    sdk_model.on_tool("question_strategy_step", lambda _: _generate(FIRST)[1])
-    respond = sdk_model.get_response
+def test_fixed_new_chapters_run_only_missing_slots(sdk_model, reject_first):
+    from app.services.rag import chat_flow
 
-    async def stop_after_first_action(system_instructions, input, model_settings, tools, **kwargs):
-        return await respond(system_instructions, input, model_settings,
-                             [] if sdk_model.calls else tools, **kwargs)
-
-    monkeypatch.setattr(sdk_model, "get_response", stop_after_first_action)
+    plan = _params([_allocation(FIRST), _allocation(SECOND, kind="single")]).question_plan
+    plan.requirements.allowed_sources = None
+    turn = chat_flow.handle_chat(
+        "bank", "doc", "教材", "这两章各原创一道练习。", [],
+        {"question_requirements": plan.requirements.model_dump(mode="json")},
+        extracted_slots={"question_plan": plan.model_dump(mode="json"),
+                         "requirement_updates": [
+                             {"action": "set", "requirements": {"allowed_sources": ["new"]}},
+                         ]},
+    )
+    params = turn["generation_params"]
+    assert params.question_plan.requirements.allowed_sources == ["new"]
     chapters = []
 
     def generate(pending, *_):
@@ -121,7 +125,7 @@ def test_invalid_strategy_stop_resumes_only_missing_new_slots(sdk_model, monkeyp
         return _accept(pool)
 
     questions, stats, groups = review_with_refill([], params, 2, [], review, generate)
-    assert len(sdk_model.calls) == 2
+    assert sdk_model.calls == []
     assert chapters.count(FIRST) == (3 if reject_first else 1)
     assert chapters.count(SECOND) == 1
     assert [g.missing for g in groups] == [int(reject_first), 0]
@@ -159,17 +163,21 @@ def test_invalid_strategy_stop_completes_authorized_mixed_groups(monkeypatch):
     assert stats.delivery_status == "complete" and [g.missing for g in groups] == [0, 0]
 
 
-def test_invalid_strategy_stop_without_explicit_grant_keeps_failure(monkeypatch):
+def test_invalid_strategy_stop_without_explicit_grant_asks_for_sources(monkeypatch):
     params = _params([_allocation(FIRST), _allocation(SECOND)])
 
     params.question_plan.requirements.allowed_sources = None
+    params.question_plan.reason = "建议本套优先全新命题"
 
     def invalid(*args, **kwargs):
         raise sdk_runtime.InvalidTermination("fixture")
 
     monkeypatch.setattr(sdk_runtime, "run_agent", invalid)
-    with pytest.raises(sdk_runtime.InvalidTermination):
-        review_with_refill([], params, 2, [], _accept, lambda *_: pytest.fail("来源有歧义"))
+    questions, stats, groups = review_with_refill(
+        [], params, 2, [], _accept, lambda *_: pytest.fail("来源有歧义"),
+    )
+    assert not questions and [group.missing for group in groups] == [1, 1]
+    assert stats.delivery_status == "waiting_input" and "来源" in stats.clarification
 
 
 def test_chapters_share_strategy_but_count_only_actual_tagged_candidates(sdk_model, monkeypatch):

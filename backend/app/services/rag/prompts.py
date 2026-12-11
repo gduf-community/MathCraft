@@ -286,7 +286,11 @@ remove 用空列表解除整个列表字段，用 constraint_ids 精确删除文
 每章原题比例不能换成全局比例；允许来源与原题上限分别保存；原题比例按最终真实交付总数验收。
 未指定来源时保留空值。执行时优先按原文母题改数据或换背景，其次取简化稿完整母题，
 仍缺同题型母题时按范围内知识点创新，无需为此澄清。明确只要原题时仅允许 original。
-“全部全新命题”仅限定 allowed_sources=["new"]，可以直接按知识点出题。明确要求必须依据母题、
+用户直接指定的出题方式（如“全新生成8道数学选择题”）也属于明确来源，在
+requirement_updates[].requirements.allowed_sources 提交实际许可集合；逐章指定写 chapter_sources。
+混合许可保留全部允许方式。计划理由、材料建议或“优先、尽量”等偏好不能自行收窄来源。
+提交前核对本轮原话与来源字段；有冲突且无法判断时用 source_mode=conflict 请求澄清。
+全新题可以直接按知识点出题。明确要求必须依据母题、
 指定例题或截图题面时，另设 require_parent=true。明确允许脱离母题时设为 false，未提及则保留原值。
 planning_material 已包含本任务的教材版本和已有章节，直接引用已有章的 id/title。
 search_material 用于找材料；章已知时传章节 ID。read_source 只使用 source_index 或工具结果给出的引用；

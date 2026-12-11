@@ -517,6 +517,11 @@ def test_catalog_chapter_quota_without_explicit_selection_remains_unrestricted()
     (QuestionRequirements(scope="导数", allowed_sources=["original"],
                           maximum_original_percent=30), True, {}),
     (QuestionRequirements(scope="导数"), False, {}),
+    (QuestionRequirements(scope="导数", allowed_sources=["original", "new"]), False, {
+        "question_plan": {"requirements": {"allowed_sources": ["new"]},
+                          "allocations": [{"type": "compute", "difficulty": "中", "count": 1}],
+                          "reason": "建议采用全新题"},
+    }),
     (QuestionRequirements(scope="导数", constraints=[
         RequirementConstraint(id="integer", text="答案必须为整数"),
         RequirementConstraint(id="irrational", text="答案必须为无理数"),
@@ -579,6 +584,8 @@ def test_real_sdk_terminal_tool_clarifies_hard_conflicts_but_retries_missing_ai_
         assert result["_canonical_requirements"] == req.model_dump(mode="json")
     else:
         assert "validation_errors" in result and "clarification" not in result
+        if "question_plan" in request_kwargs:
+            assert "来源" in result["validation_errors"][0]
 
 
 def _mixed_chapter_source_plan() -> QuestionPlan:

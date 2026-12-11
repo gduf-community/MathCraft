@@ -913,6 +913,34 @@ def review_with_refill(
             )
         return snapshot()
 
+    def execute_allocations() -> bool:
+        """Run authorized allocations within the remaining generation budgets."""
+        assert plan is not None
+        while not delivery_feedback()["terminal"]:
+            before = action_number
+            deficits = remaining()
+            for key in sorted(deficits, key=attempts.__getitem__):
+                chapter_id, kind, difficulty = key
+                sources = sources_for(chapter_id)
+                if (not sources or attempts[key] >= budgets[key]
+                        or (plan.requirements.allowed_sources is None
+                            and chapter_id not in chapter_permissions)):
+                    continue
+                source = min(sources, key=lambda mode: (
+                    generation_attempts[key, mode], mode != params.source_mode,
+                ))
+                result = apply_decision(StrategyDecision(
+                    action="generate", chapter_id=chapter_id, kind=kind,
+                    difficulty=difficulty, count=min(100, deficits[key]), source_mode=source,
+                ))
+                if result["terminal"]:
+                    return True
+                if action_number >= total_budget:
+                    break
+            if action_number == before:
+                return False
+        return True
+
     def run_strategy(initial: dict[str, object]) -> None:
         try:
             sdk_runtime.run_agent(
@@ -948,40 +976,36 @@ def review_with_refill(
                 raise
             if stats.delivery_status == "waiting_input":
                 return
-            while not delivery_feedback()["terminal"]:
-                before = action_number
-                deficits = remaining()
-                for key in sorted(deficits, key=attempts.__getitem__):
-                    chapter_id, kind, difficulty = key
-                    sources = sources_for(chapter_id)
-                    if (not sources or attempts[key] >= budgets[key]
-                            or (plan.requirements.allowed_sources is None
-                                and chapter_id not in chapter_permissions)):
-                        continue
-                    source = min(sources, key=lambda mode: (
-                        generation_attempts[key, mode], mode != params.source_mode,
+            if not execute_allocations():
+                enforce_original_share()
+                if any(
+                    plan.requirements.allowed_sources is None and key[0] not in chapter_permissions
+                    and attempts[key] < budgets[key] for key in remaining()
+                ):
+                    apply_decision(StrategyDecision(
+                        action="clarify", question="剩余分组允许使用哪些题目来源？"
+                        "可指定全新命题、改编或原题，也可逐章指定或允许混用。",
                     ))
-                    result = apply_decision(StrategyDecision(
-                        action="generate", chapter_id=chapter_id, kind=kind,
-                        difficulty=difficulty, count=min(100, deficits[key]), source_mode=source,
-                    ))
-                    if result["terminal"]:
-                        return
-                    if action_number >= total_budget:
-                        break
-                if action_number == before:
-                    enforce_original_share()
-                    if not accepted or not remaining():
-                        raise
-                    stats.delivery_status = "partial"
-                    stats.delivery_reason = "invalid_termination"
                     return
+                if not accepted or not remaining():
+                    raise
+                stats.delivery_status = "partial"
+                stats.delivery_reason = "invalid_termination"
+                return
 
     try:
         review_pool(pool, 0)
         initial = snapshot() if remaining() else delivery_feedback()
         if not initial["terminal"]:
-            run_strategy(initial)
+            fixed_new_chapters = plan is not None and all(
+                key[0] is not None and sources_for(key[0]) == ["new"]
+                and (plan.requirements.allowed_sources is not None or key[0] in chapter_permissions)
+                for key in quota
+            )
+            if not fixed_new_chapters:
+                run_strategy(initial)
+            elif not execute_allocations():
+                run_strategy(snapshot())
     except ParentRequired as exc:
         exc.approved_questions = [q for q in accepted if q.id not in published_ids]
         raise
