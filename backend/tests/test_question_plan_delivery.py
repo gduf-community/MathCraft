@@ -1,6 +1,8 @@
 """Chapter delivery invariants exercised with offline SDK tools and in-memory Redis."""
 
 import json
+from collections import Counter
+from threading import Barrier, Event, Lock, get_ident
 
 import pytest
 
@@ -91,6 +93,69 @@ def _generate(chapter=FIRST, *, count=1, source="new", kind="blank"):
 
 
 DELIVER = ("question_strategy_step", {"decision": {"action": "deliver"}})
+
+
+def test_legacy_revise_preserves_rejection_and_budget_then_generates_replacement(monkeypatch):
+    import asyncio
+
+    from agents.tool_context import ToolContext
+
+    params = GenerateParams(
+        kb_id="fake-bank", doc_id="fake-document", source_mode="new", allowed_sources=["new"],
+        types=[TypeCount(type="blank", count=1)],
+    )
+    rejected = _question("rejected", None)
+    replacement = _question("replacement", None)
+    reviewed = []
+    generated = []
+
+    def review(pool, *_):
+        reviewed.extend(q.id for q in pool)
+        if pool[0].id == rejected.id:
+            return [], ReviewStats(candidate_rejections={rejected.id: "题设不足"})
+        return _accept(pool)
+
+    def generate(pending, *_):
+        generated.append(pending)
+        return [replacement]
+
+    def strategy(_name, _instructions, messages, _key, tools, **_kwargs):
+        initial = json.loads(messages[0]["content"])
+        step = next(tool for tool in tools if tool.name == "question_strategy_step")
+
+        async def invoke(decision):
+            arguments = json.dumps({"decision": decision})
+            return await step.on_invoke_tool(
+                ToolContext(context=None, tool_name=step.name, tool_call_id="offline-step",
+                            tool_arguments=arguments), arguments,
+            )
+
+        for candidate_id in (rejected.id, "unknown-candidate"):
+            feedback = asyncio.run(invoke({
+                "action": "revise", "candidate_id": candidate_id,
+                "revision": {
+                    "stem": "改写后的题干", "options": [], "answer": "6", "analysis": "修订解析",
+                },
+            }))
+            assert not feedback["terminal"] and "generate" in feedback["error"]
+            for field in ("groups", "missing", "approved", "candidate_rejections",
+                          "rejected_candidates"):
+                assert feedback[field] == initial[field]
+            assert reviewed == [rejected.id] and generated == []
+
+        feedback = asyncio.run(invoke({
+            "action": "generate", "kind": "blank", "difficulty": "中", "source_mode": "new",
+        }))
+        assert feedback["terminal"] and feedback["status"] == "complete"
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", strategy)
+    questions, stats, groups = review_with_refill(
+        [rejected], params, 1, [], review, generate,
+    )
+    assert reviewed == [rejected.id, replacement.id] and len(generated) == 1
+    assert [q.id for q in questions] == [replacement.id]
+    assert stats.delivery_status == "complete" and groups[0].missing == 0
+    assert rejected.answer == "5" and rejected.stem != "改写后的题干"
 
 
 def test_fixed_new_chapters_review_groups_together_and_refill_only_rejection():
@@ -670,3 +735,194 @@ def test_confirmed_planned_original_shortage_can_complete_with_approved_variant(
     assert {q.id for q in resumed} == {original.id, variant.id}
     assert resumed_stats.delivery_status == "complete"
     assert validate_actual(restored.question_plan, resumed) == []
+
+
+def test_mixed_book_three_candidate_pipeline_keeps_selection_on_owner_thread():
+    chapters = [ChapterReference(id=f"chapter-{i}", title=f"第{i + 1}章") for i in range(4)]
+    params = _params([_allocation(chapter, count=2) for chapter in chapters],
+                     maximum_original_count=1, all_chapters=True)
+    params.question_plan.catalog = chapters
+    params.question_plan.requirements.chapters = chapters
+    owner = get_ident()
+    lock = Lock()
+    rendezvous = Barrier(3, timeout=10)
+    active = peak = reviewed = 0
+    attempts = Counter()
+    modes = []
+    progress = []
+
+    class OwnerDeduper(QuestionDeduper):
+        def check_exact(self, question):
+            assert get_ident() == owner
+            return super().check_exact(question)
+
+        def check(self, question):
+            assert get_ident() == owner
+            return super().check(question)
+
+        def remember(self, question):
+            assert get_ident() == owner
+            return super().remember(question)
+
+    deduper = OwnerDeduper(None, "fixture-user", "fake-bank", embedding=lambda _: [])
+
+    def generate(pending, *_):
+        nonlocal active, peak
+        assert get_ident() == owner
+        assert pending.types[0].count == 1
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            assert active <= 3
+        chapter = pending.target_chapter
+        attempts[chapter.id] += 1
+        mode = pending.source_mode
+        modes.append(mode)
+        q = _question(f"{chapter.id}-{attempts[chapter.id]}", chapter,
+                      original=mode == "original")
+        if chapter in chapters[1:3] and attempts[chapter.id] == 1:
+            q.stem = "同一道待去重题"
+        with lock:
+            active -= 1
+        return [q]
+
+    def review(pool, pending, *_):
+        nonlocal active, peak, reviewed
+        assert get_ident() != owner and len(pool) == 1
+        assert pool[0].target_chapter == pending.target_chapter
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            reviewed += 1
+            first_wave = reviewed <= 3
+            assert active <= 3
+        try:
+            if first_wave:
+                rendezvous.wait()
+            return _accept(pool)
+        finally:
+            with lock:
+                active -= 1
+
+    def report(percent, _stage):
+        assert get_ident() == owner
+        progress.append(percent)
+
+    questions, stats, groups = review_with_refill(
+        [], params, 8, [], review, generate, progress_cb=report, deduper=deduper,
+    )
+    assert peak == 3 and active == 0
+    assert len(questions) == 8 and all(group.missing == 0 for group in groups)
+    assert stats.delivery_status == "complete" and stats.duplicates >= 1
+    assert modes.count("original") == 1
+    assert all(count <= 12 for count in attempts.values())
+    assert progress == sorted(progress)
+    assert not validate_actual(params.question_plan, questions)
+
+
+def test_mixed_book_cancellation_drains_running_reviews_without_more_generation():
+    from app.services.generation_cancellation import GenerationCanceled
+
+    chapters = [ChapterReference(id=f"cancel-{i}", title=f"第{i + 1}章") for i in range(4)]
+    params = _params([_allocation(chapter) for chapter in chapters],
+                     maximum_original_count=0, all_chapters=True)
+    params.question_plan.catalog = chapters
+    params.question_plan.requirements.chapters = chapters
+    rendezvous = Barrier(3, timeout=10)
+    canceled = Event()
+    generated = []
+
+    def check():
+        if canceled.is_set():
+            raise GenerationCanceled()
+
+    def generate(pending, *_):
+        generated.append(pending.target_chapter)
+        return [_question(pending.target_chapter.id, pending.target_chapter)]
+
+    def review(pool, *_):
+        rendezvous.wait()
+        canceled.set()
+        return _accept(pool)
+
+    with pytest.raises(GenerationCanceled):
+        review_with_refill([], params, 4, [], review, generate, cancel_check=check)
+    assert len(generated) == 3
+
+
+def test_mixed_book_provider_block_keeps_successful_in_flight_review():
+    from app.services.rag import llm
+
+    params = _params([_allocation(FIRST), _allocation(SECOND)],
+                     maximum_original_count=0, all_chapters=True)
+    generated = []
+    rendezvous = Barrier(2, timeout=10)
+
+    def generate(pending, *_):
+        generated.append(pending.target_chapter)
+        return [_question(pending.target_chapter.id, pending.target_chapter)]
+
+    def review(pool, *_):
+        rendezvous.wait()
+        if pool[0].target_chapter == FIRST:
+            raise llm.LLMError(llm._BALANCE_ERROR)
+        return _accept(pool)
+
+    questions, stats, groups = review_with_refill([], params, 2, [], review, generate)
+    assert generated == [FIRST, SECOND]
+    assert [q.target_chapter for q in questions] == [SECOND]
+    assert stats.delivery_status == "partial" and stats.delivery_reason == "model_balance"
+    assert stats.provider_message and [group.missing for group in groups] == [1, 0]
+
+
+def test_turn_review_callback_uses_worker_owned_clean_sessions(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.models import ChatSession, User
+    from app.services import question_turn
+    from app.services.rag.skills import ChatContext
+
+    engine = create_engine("sqlite://")
+    owner_thread = get_ident()
+    rendezvous = Barrier(3, timeout=10)
+    sessions = []
+    with Session(engine) as owner:
+        ctx = ChatContext(
+            db=owner, user=User(id="fixture-user"), session=ChatSession(id="fixture-chat"),
+            doc_name="教材", message="", history=[], slot_state={}, existing_stems=[],
+            api_key=None, hyde_text=None, images=None,
+            progress_cb=lambda *_: None, cancel_check=lambda: False,
+        )
+
+        def review(db, _user, pool, *_args, **_kwargs):
+            assert get_ident() != owner_thread and db is not owner
+            assert not db.in_transaction() and not (db.new or db.dirty or db.deleted)
+            sessions.append(db)
+            rendezvous.wait()
+            return _accept(pool)
+
+        def deliver(_pool, params, _count, _stems, reviewer, *_args, **_kwargs):
+            assert get_ident() == owner_thread
+            scoped = params.model_copy(update={"target_chapter": None})
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                futures = [workers.submit(reviewer, [_question(str(i))], scoped, [])
+                           for i in range(3)]
+                assert all(future.result()[0] for future in futures)
+            return [], ReviewStats(), []
+
+        monkeypatch.setattr(question_turn.sdk_tools, "material_tools", lambda *_a, **_k: [])
+        monkeypatch.setattr(question_turn.question_review, "review_questions", review)
+        monkeypatch.setattr(question_turn, "review_with_refill", deliver)
+        question_turn.approve_candidates(
+            owner, "fixture-user", [], _params([_allocation(FIRST)]),
+            doc_name="教材", api_key=None, existing_stems=[], directive="",
+            attachment_context="", difficulty_note="", mixed_difficulty=False,
+            cancel_check=lambda: None, progress=lambda *_: None,
+            review_progress=lambda *_: None, initial_events={},
+            chapter_evidence=question_turn._ChapterEvidence({}), ctx=ctx,
+        )
+    assert len({id(session) for session in sessions}) == 3
+    engine.dispose()

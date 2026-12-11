@@ -204,6 +204,21 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
     """JSON 调用桩：解题分两步，求解只给答案，讲解给解析与干扰项。"""
     system = (messages or [{}])[0].get("content", "") if messages else ""
     user = messages[-1].get("content", "") if messages else ""
+    if system.startswith("你是数学审题人"):
+        return {"passed": True, "evidence": "已核对测试题的条件与所求。"}
+    if system.startswith("独立求解学生看到的最终数学题"):
+        payload = json.loads(user)
+        options = payload["options"]
+        answer = payload["toolAnswer"] or "$18$"
+        if payload["type"] in {"single", "multiple", "judge"}:
+            if not options:
+                texts = ["正确", "错误"] if payload["type"] == "judge" else [
+                    "$18$", "$-18$", "$81$", "$8.1$",
+                ]
+                options = [{"label": label, "text": text} for label, text in zip("ABCD", texts)]
+            answer = "AB" if payload["type"] == "multiple" else "A"
+        return {"status": "solved", "answer": answer, "options": options,
+                "evidence": "按测试题条件求解。", "analysis": "关键步骤：按题设列式得到结论。"}
     m = re.search(r"【题型】(\S+?题)", user)
     qtype_cn = m.group(1) if m else "单选题"
     if "数学解题专家" in system:
@@ -274,7 +289,8 @@ def fake_models(monkeypatch):
     def review_json(messages, api_key=None, **options):
         if messages and messages[0].get("content") == question_review.BLIND_DIFFICULTY_PROMPT:
             return {"tier": "低", "evidence": "测试题可直接按定义求解。"}
-        if options.get("temperature") != 0.2:
+        if (options.get("temperature") != 0.2
+                or messages[0]["content"].startswith("你是数学审题人")):
             return llm.chat_json(messages, api_key=api_key, **options)
         from app.services import latex_utils
 
@@ -292,20 +308,6 @@ def fake_models(monkeypatch):
     monkeypatch.setattr(question_review, "_review_json", review_json)
     monkeypatch.setattr(llm, "chat_stream", fake_question_chat_stream)
     monkeypatch.setattr(slots, "chat_json", fake_slot_chat_json)
-    def review_with_fake_solver(
-        db, user_id, questions, params, doc_name, api_key=None,
-        hyde_text=None, progress=None, cancel_check=None, *, deduplicate=True,
-        chapter_original_blocks_fn=None,
-    ):
-        """接口用例跳过质量评审，新命题仍由既有假 solver 补齐答案。"""
-        stats = question_review.ReviewStats()
-        question_review._solve_all(
-            [question for question in questions if not question.answer],
-            api_key, stats, cancel_check=cancel_check,
-        )
-        return questions, stats
-
-    monkeypatch.setattr(question_review, "review_questions", review_with_fake_solver)
     yield
 
 

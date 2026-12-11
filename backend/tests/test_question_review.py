@@ -30,28 +30,19 @@ def test_five_option_repair_reenters_choice_count_gate(monkeypatch, source, cons
     fixed = question.model_copy(update={"options": options})
     params = _candidate_params((question.type, question.difficulty), source_mode=source)
     params.constraints = constraints
-    solved = question_review._SolveResult(
-        question_review.SolveStatus.SOLVED,
-        answer=question_review._MULTI_SEP.join(o.text for o in options if o.label in "ABE"),
-    )
-    responses = [solved]
-    if source != "original":
-        responses.insert(0, question_review._SolveResult(question_review.SolveStatus.INSUFFICIENT,
-                                                        "题干未给出必要条件"))
-    monkeypatch.setattr(question_review, "_ask_answer", lambda *a, **kw: responses.pop(0))
-    monkeypatch.setattr(question_review, "_repair", lambda *a, **kw: fixed)
-    monkeypatch.setattr(question_review, "evaluate", lambda *a, **kw: {
-        "total": 4, "unknown": False, "passed": True, "tier": "高",
-    })
+    failure = {"status": "insufficient_conditions", "evidence": "没有给出待判断的命题"}
+    calls = _model_replies(monkeypatch, solve=failure, repair=fixed.model_dump())
     result = question_review._review_candidate(question, params, None, None)
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert failure["evidence"] in calls[-1][1]
     if expected_count == 4:
-        assert result.question is None and result.reason == "选项不合格" and result.repaired
+        assert result.question is None and result.reason == "选项不合格"
     else:
-        assert result.question is not None and result.question.options == options
-        assert result.question.answer == "ABE"
+        assert result.question.options == options and result.question.answer == "ABE"
 
 
-def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monkeypatch):
+@pytest.fixture
+def seat_problem():
     stem = "各排座位数构成等差数列，第3排有26个座位，第8排有51个座位。第几排有71个座位？"
     question = Question(
         type=QuestionType.single, stem=stem, answer="A", analysis="生成器声称选 A",
@@ -68,6 +59,13 @@ def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monk
         "target": {"kind": "index_of_term", "value": 71, "quote": "第几排有71个座位"},
     }
 
+    return question, conditions
+
+
+def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monkeypatch, seat_problem):
+    question, conditions = seat_problem
+    stem = question.stem
+
     def extract(messages, **kwargs):
         assert json.loads(messages[-1]["content"]) == {"stem": stem}
         return conditions
@@ -83,6 +81,50 @@ def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monk
     question.options[3].text = "12.0"
     rejected = question_review._accept_candidate(question, result, "", None, None)
     assert rejected is not None and rejected.reason == "选项不合格"
+
+
+@pytest.mark.parametrize("repair_answer, changed_stem, expected_method", [
+    ("C", False, "tool_verified"), ("A", False, None), ("A", True, "ai_solved"),
+])
+def test_seat_problem_checks_repaired_answer_against_same_stem(
+    monkeypatch, seat_problem, repair_answer, changed_stem, expected_method,
+):
+    question, conditions = seat_problem
+    repaired = question.model_copy(update={"answer": repair_answer, "analysis": "按等差关系计算。"})
+    if changed_stem:
+        repaired.stem = question.stem.replace("有71个座位", "有66个座位")
+    calls = _model_replies(monkeypatch, conditions=conditions, solve=_solution("A", "选第11排。"),
+                           repair=repaired.model_dump())
+    result = question_review._review_candidate(question, _candidate_params(
+        (question.type, question.difficulty)), None, None)
+    assert [kind for kind, _ in calls] == ["judge", "conditions", "solve", "repair"]
+    assert calls[1][1] == {"stem": question.stem} and calls[2][1]["toolAnswer"] == "12"
+    assert "答案不成立" in calls[-1][1]
+    if expected_method is None:
+        assert result.question is None and result.reason == "答案不成立"
+    else:
+        assert result.question.answer == repair_answer
+        assert result.question.selfCheck["verificationMethod"] == expected_method
+
+
+def test_unknown_final_comparison_keeps_ai_verification_label(monkeypatch):
+    question = _q("计算 $1+2$。", QuestionType.compute)
+    compared = []
+    monkeypatch.setattr(question_review, "solve_candidate_symbolically",
+                        lambda *a, **kw: question_review.SymbolicResult("solved", answer="3"))
+
+    def verify(symbolic, answer, options, cancel_check):
+        compared.append(answer)
+        return question_review.SymbolicResult("unsupported", answer_matches=None)
+
+    monkeypatch.setattr(question_review, "verify_symbolic", verify)
+    calls = _model_replies(monkeypatch, solve=_solution("三", "一加二得三。"))
+    result = question_review._review_candidate(question, _candidate_params(
+        (question.type, question.difficulty)), None, None)
+    assert [kind for kind, _ in calls] == ["judge", "solve"]
+    assert set(compared) == {"三"}
+    assert result.question.answer == "三"
+    assert result.question.selfCheck["verificationMethod"] == "ai_solved"
 
 
 def _vec(text: str) -> list[float]:
@@ -133,45 +175,37 @@ GOOD_SCORES = {"knowledge": 4, "steps": 4, "abstraction": 4, "computation": 3, "
 LOW_SCORES = {"knowledge": 3, "steps": 2, "abstraction": 2, "computation": 2, "trap": 1, "unique": 5}
 
 
-class FakeLLM:
-    """按 prompt 类型分派：盲评、修补与独立解题均返回对应的 JSON 契约。"""
+def _model_replies(monkeypatch, *, solve, repair=None, judgment=None, conditions=None):
+    """Drive only the JSON model boundary and retain the ordered business inputs."""
+    calls = []
 
-    def __init__(self, reviews: list[str], repair_items: list[dict] | None = None,
-                 solve_payload: dict | None = None):
-        self.reviews = reviews
-        self.repair_items = repair_items or []
-        self.solve_payload = solve_payload
-        self.eval_calls = 0
-        self.solve_calls = 0
-        self.explain_calls = 0
-        self.repair_calls = 0
-        self._lock = threading.Lock()
-
-    def __call__(self, messages, api_key=None, temperature=0.7, max_tokens=None,
-                 thinking_off=False, thinking=None, response_format=None):
-        prompt = messages[-1]["content"]
+    def reply(messages, api_key=None, **kwargs):
         system = messages[0]["content"]
-        with self._lock:
-            if "独立数学审题人" in system:
-                idx = min(self.eval_calls, len(self.reviews) - 1)
-                self.eval_calls += 1
-                report = json.loads(self.reviews[idx])
-                report["analysisChecks"] = _passing_analysis_checks(messages)
-                return json.dumps(report)
-            if prompt.startswith("下面这道题没有通过"):
-                self.repair_calls += 1
-                item = self.repair_items[min(self.repair_calls - 1, len(self.repair_items) - 1)]
-                return json.dumps(item, ensure_ascii=False)
-            # 解题分两步：先只求解，再依该答案写解析与干扰项
-            if "数学解题专家" in system:
-                self.solve_calls += 1
-                if self.solve_payload is not None:
-                    return self.solve_payload
-                return {"answer": "$18$", "confidence": "high",
-                        "status": "solved", "evidence": "求导后代入得 18"}
-            self.explain_calls += 1
-            return {"analysis": "由定义可得 $y'=3x^2$。",
-                    "distractors": ["$-18$", "$81$", "$8.1$"], "confidence": "high"}
+        if conditions is not None and system == question_review.CONDITIONS_PROMPT:
+            calls.append(("conditions", json.loads(messages[-1]["content"])))
+            return conditions
+        if system.startswith("你是数学审题人"):
+            payload = json.loads(messages[-1]["content"])
+            calls.append(("judge", payload))
+            return judgment if judgment is not None else {"passed": True, "evidence": "条件充分"}
+        if system.startswith("独立求解学生看到的最终数学题"):
+            payload = json.loads(messages[-1]["content"])
+            calls.append(("solve", payload))
+            return solve(payload) if callable(solve) else solve
+        if "下面这道题没有通过" in system:
+            calls.append(("repair", system))
+            if repair is None:
+                pytest.fail("意外的题目修复调用")
+            return repair
+        pytest.fail(f"意外的评审调用 {system[:24]}")
+
+    monkeypatch.setattr(question_review, "_review_json", reply)
+    return calls
+
+
+def _solution(answer, analysis, options=()):
+    return {"status": "solved", "answer": answer, "analysis": analysis,
+            "options": list(options), "evidence": analysis}
 
 
 @pytest.fixture
@@ -291,71 +325,32 @@ def test_trial_difficulty_only_sees_exam_content_and_cannot_reject(db, monkeypat
 
     monkeypatch.setattr(question_review, "_chat_json_low", blind_reply)
 
-    monkeypatch.setattr(question_review, "_ask_answer", lambda *_a, **_k: independent)
-    params = _candidate_params((question.type, question.difficulty))
-    accepted, _ = real_review(
-        db, "u", [question], params, "doc.md", None, deduplicate=False, difficulty_shadow=True,
+    finding = question_review._accept_candidate(
+        question, independent, "导数", None, None, difficulty_shadow=True,
     )
-    reviewed, = accepted
-    assert inputs == [
-        {"type": "essay", "stem": question.stem, "options": [], "scope": params.scope},
-    ]
-    assert reviewed.difficultyScore == 3.57
-    assert reviewed.difficultyReview["shadow"]["tier"] == shadow_tier
+    assert finding is None
+    assert inputs == [{"type": "essay", "stem": question.stem, "options": [], "scope": "导数"}]
+    assert question.difficultyScore == 3.57
+    assert question.difficultyReview["shadow"]["tier"] == shadow_tier
 
 
-def test_repair_then_accept(db, monkeypatch):
-    """首轮评审不通过 → 按缺陷修补 → 复审通过。"""
-    fake = FakeLLM(
-        reviews=[_review_json(LOW_SCORES, defects=["S"], suggestion="步骤从 2 增到 4"),
-                 _review_json(LOW_SCORES, defects=["S"], suggestion="步骤从 2 增到 4"),
-                 _review_json(GOOD_SCORES),
-                 _review_json(GOOD_SCORES)],
-        repair_items=[{
-            "type": "single", "score": 5, "difficulty": "高", "knowledgePoint": "导数",
-            "stem": "修补后的题干：求 $y=x^3$ 在 $x=1$ 处的导数。",
-            "options": [{"label": "A", "text": "1"}, {"label": "B", "text": "3"}],
-            "answer": "B", "analysis": "求导得 $3x^2$，代入得 3。",
-            "blueprint": {"steps": 3}, "scoringPoints": ["求导"], "selfCheck": {"passed": True},
-        }],
+def test_judgment_optimization_solves_only_the_revised_stem(monkeypatch):
+    q = _q("说明该集合的基数。", QuestionType.essay)
+    revised = "说明空集的基数。"
+    calls = _model_replies(
+        monkeypatch, judgment={"passed": False, "evidence": "原题没有指定集合"},
+        repair=q.model_copy(update={"stem": revised}).model_dump(),
+        solve=_solution("零", "空集没有元素，所以基数为零。"),
     )
-    monkeypatch.setattr(question_review.llm, "chat_text", fake)
-
-    def solve(messages, **kwargs):
-        result = fake(messages, **kwargs)
-        answer = "3" if "修补后的题干" in messages[-1]["content"] else "2"
-        return {**result, "answer": answer, "evidence": f"求导后代入得 {answer}。"}
-
-    monkeypatch.setattr(question_review.llm, "chat_json", solve)
-
-    params = GenerateParams(
-        kb_id="bank_test", doc_id="doc_test",
-        types=[TypeCount(type=QuestionType.single, count=1)],
-        difficulty=Difficulty.high, scope="导数",
-    )
-    original = _q("原题：求 $y=x^2$ 在 $x=1$ 处的导数。")
-    original.answer = "B"
-    original.analysis = "求导得 $2x$，代入得 2。"
-    result, stats = real_review(db, "u_test", [original], params, "doc.md", "sk-test")
-
-    assert stats.repaired == 1
-    assert len(result) == 1
-    assert result[0].stem.startswith("修补后的题干")
-    assert result[0].difficultyScore > 3
-    assert result[0].answer == "B"
-    assert "代入得 3" in result[0].analysis
-    assert stats.solved == 1
-    assert not stats.rejections
-    assert fake.solve_calls == 2 and fake.repair_calls == 1
+    result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
+    assert [kind for kind, _ in calls] == ["judge", "repair", "solve"]
+    assert "原题没有指定集合" in calls[1][1] and calls[2][1]["stem"] == revised
+    assert result.repaired and result.question.stem == revised and result.question.answer == "零"
+    assert q.stem != revised
 
 
 def test_duplicate_shortfall_is_left_for_caller(db, monkeypatch):
-    fake = FakeLLM(
-        reviews=[_review_json(GOOD_SCORES)],
-        solve_payload={"status": "solved", "answer": "3", "evidence": "在 $x=1$ 代入得 3。"},
-    )
-    monkeypatch.setattr(question_review.llm, "chat_text", fake)
-    monkeypatch.setattr(question_review.llm, "chat_json", fake)
+    _model_replies(monkeypatch, solve=_solution("A", "代入得 3。"))
     monkeypatch.setattr(question_review, "load_corpus", lambda *_a, **_k: ["求 $y=x^2$ 的导数。"])
 
     def unexpected_regen(*args, **kwargs):
@@ -383,14 +378,7 @@ def test_duplicate_shortfall_is_left_for_caller(db, monkeypatch):
 
 def test_solver_failure_drops_question(db, monkeypatch):
     """解题输出无效时题目无答案，审核链路将其剔除（宁可少给不出半成品）。"""
-    class NoSolveChatJson:
-        def __call__(self, messages, api_key=None, **kwargs):
-            system = messages[0]["content"]
-            if "独立数学审题人" in system:
-                return json.loads(_review_json(GOOD_SCORES))
-            return {"analysis": "解析", "confidence": "high"}  # 缺 answer
-
-    monkeypatch.setattr(question_review.llm, "chat_json", NoSolveChatJson())
+    calls = _model_replies(monkeypatch, solve={"status": "solved"}, repair={})
 
     params = GenerateParams(
         kb_id="bank_test", doc_id="doc_test",
@@ -404,6 +392,27 @@ def test_solver_failure_drops_question(db, monkeypatch):
 
     assert result == []
     assert stats.solved == 0
+    assert [kind for kind, _ in calls][:3] == ["judge", "solve", "repair"]
+
+
+@pytest.mark.parametrize("failure", ["invalid_status", "model_error"])
+def test_solver_failure_diagnostics_reach_the_single_repair(monkeypatch, failure):
+    q = _q("说明空集为何是有限集。", QuestionType.essay)
+    diagnostic = question_review.llm.ModelDiagnostic(kind="http", http_status=503)
+
+    def solve(payload):
+        assert payload["toolAnswer"] is None
+        if failure == "model_error":
+            raise question_review.llm.LLMError("测试服务暂不可用", diagnostic=diagnostic)
+        return {"status": ["unverifiable"], "evidence": "无法辨认集合条件"}
+
+    fixed = q.model_copy(update={"answer": "空集是有限集。", "analysis": "它的基数为零。"})
+    calls = _model_replies(monkeypatch, solve=solve, repair=fixed.model_dump())
+    result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    expected = "503" if failure == "model_error" else "无法辨认集合条件"
+    assert expected in calls[-1][1]
+    assert result.repaired and result.question.analysis == fixed.analysis
 
 
 def test_math_delimiters_are_normalized():
@@ -541,8 +550,7 @@ def test_solver_transport_failure_rejects_even_with_existing_answer(db, monkeypa
     def fail(*args, **kwargs):
         raise question_review.llm.LLMError("模型调用失败，请稍后重试")
 
-    monkeypatch.setattr(question_review.llm, "chat_json", fail)
-    monkeypatch.setattr(question_review, "evaluate", lambda *a, **k: {"unknown": True})
+    _model_replies(monkeypatch, solve=fail, repair={})
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-document",
         types=[TypeCount(type=QuestionType.single, count=1)], difficulty=Difficulty.high,
@@ -618,7 +626,8 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
 
     monkeypatch.setattr(question_gen.llm, "chat_stream", stream)
     monkeypatch.setattr(question_review.llm, "chat_json", chat_json)
-    monkeypatch.setattr(question_review, "evaluate", lambda *a, **k: {"unknown": True})
+    calls = _model_replies(monkeypatch, solve={"status": "unverifiable",
+                                               "evidence": "无法独立求解"}, repair={})
     tc = TypeCount(type=qtype, count=1)
     params = GenerateParams(kb_id="fake-bank", doc_id="fake-doc", types=[tc],
                             source_mode=source_mode)
@@ -649,12 +658,11 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     assert stats.solved == 0
     assert stats.rejections == {(qtype, params.difficulty): {"无法验证": 1}}
     assert stream_calls == ([] if source_mode == "original" else [1])
-    assert len(solve_calls) == 2
-    for prompt in solve_calls:
-        assert candidate.stem in prompt
-        if qtype == QuestionType.multiple and source_mode == "new":
-            assert json.dumps(payload["options"], ensure_ascii=False) in prompt
-        assert "材料原有答案" not in prompt and "快速模型解析" not in prompt
+    assert [kind for kind, _ in calls][:3] == ["judge", "solve", "repair"]
+    solve_input = calls[1][1]
+    assert solve_input["stem"] == candidate.stem
+    assert solve_input["options"] == [o.model_dump() for o in expected]
+    assert "材料原有答案" not in str(solve_input) and "快速模型解析" not in str(solve_input)
     assert candidate.answer == candidate.analysis == ""
     assert candidate.options == expected
 
@@ -663,8 +671,7 @@ def test_original_existing_question_is_rejected_after_failed_solve(db, monkeypat
     """原题需要通过独立求解，审核失败时原始内容也不能被改写。"""
     question = _q("题库直接提取的有效原题：求函数的导数。")
     before = question.model_dump()
-    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: {})
-    monkeypatch.setattr(question_review, "evaluate", lambda *a, **k: {"unknown": True})
+    _model_replies(monkeypatch, solve={"status": "unverifiable", "evidence": "无法独立求解"}, repair={})
     params = GenerateParams(kb_id="fake-bank", doc_id="fake-doc", source_mode="original",
                             types=[TypeCount(type=QuestionType.single, count=1)],
                             difficulty=Difficulty.high)
@@ -741,16 +748,12 @@ def test_review_releases_read_transaction_before_models_and_progress(db, monkeyp
             "status": "solved", "evidence": "导数恒为 1。",
         }
 
-    def judge(messages, **kwargs):
-        checks.append(not db.in_transaction())
-        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5}, messages=messages)
-
     def progress(percent, stage):
         checks.append(not db.in_transaction())
         phases.append(percent)
 
     monkeypatch.setattr(question_review.llm, "chat_json", model)
-    monkeypatch.setattr(question_review.llm, "chat_text", judge)
+    _model_replies(monkeypatch, solve=lambda payload: model(payload))
     question = Question(type=QuestionType.blank, stem="求导")
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-document",
@@ -892,76 +895,30 @@ def _candidate_params(*items, source_mode="new", existing_stems=None):
     )
 
 
-@pytest.mark.parametrize("outcome", ["pass", "duplicate", "bad_analysis", "changed_original"])
-def test_counterexample_repair_restarts_complete_review(db, monkeypatch, outcome):
-    original = outcome == "changed_original"
-    question = Question(
-        type=QuestionType.essay, difficulty=Difficulty.low,
-        stem="证明对所有实数 $x$，都有 $x^2>x$。",
-    )
-    repaired = question.model_copy(update={
-        "stem": "证明对所有实数 $x$，都有 $x^2\u2265 0$。",
-        "answer": "成立",
-        "analysis": "实数的平方非负，因此不等式恒成立。",
-    })
-    counterexample = "$x=0$ 时两边相等，严格不等式不成立。"
-    repair_calls, solve_calls, joint_calls = [], [], []
-
-    def solve(messages, **_):
-        prompt = messages[-1]["content"]
-        solve_calls.append(prompt)
-        if original:
-            return {"status": "solved", "answer": "不成立", "evidence": counterexample}
-        if question.stem in prompt:
-            return {"status": "false_proposition", "evidence": counterexample}
-        assert repaired.stem in prompt
-        return {"status": "solved", "answer": "成立", "evidence": "实数平方非负。"}
-
-    def verify_or_repair(messages, **_):
-        prompt = messages[-1]["content"]
-        if prompt.startswith("下面这道题没有通过"):
-            repair_calls.append(prompt)
-            assert counterexample in prompt
-            return repaired.model_dump_json()
-        joint_calls.append(prompt)
-        report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}, messages=messages))
-        if original:
-            report.update(
-                scopeValid=False, explanationScopeOnly=False, passed=False, evidence=counterexample,
-            )
-        else:
-            assert repaired.stem in prompt and repaired.analysis in prompt
-            if outcome == "bad_analysis":
-                report.update(analysisValid=False, passed=False, evidence="解析未覆盖小问。")
-                report["analysisChecks"][0].update(status="missing_step", reason=report["evidence"])
-        return json.dumps(report, ensure_ascii=False)
-
-    if original:
-        question.answer = "不成立"
-        question.analysis = "引用范围之外的定理判定。"
-    monkeypatch.setattr(question_review.llm, "chat_json", solve)
-    monkeypatch.setattr(question_review.llm, "chat_text", verify_or_repair)
+@pytest.mark.parametrize("outcome", ["pass", "duplicate", "empty_analysis", "changed_original"])
+def test_solve_failure_passes_counterexample_to_repair_once(db, monkeypatch, outcome):
+    q = _q("说明任意两个非空集合的交集非空。", QuestionType.essay)
+    fixed = q.model_copy(update={"stem": "说明两个相同单元素集合的交集非空。",
+                                 "answer": "成立", "analysis": "唯一元素属于两个集合。"})
+    if outcome == "empty_analysis":
+        fixed.analysis = ""
+    evidence = "单元素集合 {1} 和 {2} 的交集为空。"
+    calls = _model_replies(monkeypatch, solve={"status": "false_proposition", "evidence": evidence},
+                           repair=fixed.model_dump())
     params = _candidate_params(
-        (QuestionType.essay, Difficulty.low),
-        source_mode="original" if original else "new",
-        existing_stems=[repaired.stem] if outcome == "duplicate" else [],
+        (q.type, q.difficulty), source_mode="original" if outcome == "changed_original" else "new",
+        existing_stems=[fixed.stem] if outcome == "duplicate" else [],
     )
-    result, stats = real_review(db, "u", [question], params, "doc.md", None)
-
-    assert len(repair_calls) == 1
-    assert len(solve_calls) == (1 if original else 2)
-    assert len(joint_calls) == 2
-    assert question.stem != repaired.stem
+    result, stats = real_review(db, "u", [q], params, "doc.md", None)
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert evidence in calls[-1][1] and q.stem in calls[-1][1]
     if outcome == "pass":
-        assert result[0].stem == repaired.stem
-        assert stats.rejections == {}
+        assert result[0].stem == fixed.stem and result[0].analysis == fixed.analysis
+        assert stats.solved == stats.repaired == 1
     else:
-        reason = {
-            "duplicate": "重复题目", "bad_analysis": "解析不成立",
-            "changed_original": "原题被改动",
-        }[outcome]
-        assert not result
-        assert stats.rejections == {(question.type, question.difficulty): {reason: 1}}
+        reason = {"empty_analysis": "题面缺陷", "duplicate": "重复题目",
+                  "changed_original": "原题被改动"}[outcome]
+        assert not result and stats.rejections == {(q.type, q.difficulty): {reason: 1}}
 
 
 @pytest.mark.parametrize("solve_status, reason", [
@@ -974,28 +931,16 @@ def test_missing_or_invalid_multiple_choice_is_never_delivered(db, monkeypatch, 
     qtype = QuestionType.multiple
     eligible = Question(type=qtype, difficulty=Difficulty.low, stem="以下正确的说法有哪些？")
     other_tier = eligible.model_copy(update={"difficulty": Difficulty.high, "stem": "不在本组配额"})
-    progress = []
-
-    def solve(messages, **_):
-        prompt = messages[-1]["content"]
-        assert eligible.stem in prompt and other_tier.stem not in prompt
-        progress.append("solve")
-        return {"status": solve_status, "evidence": "缺少供判断的数学命题。"}
-
-    def repair(messages, **_):
-        assert "缺少供判断的数学命题" in messages[0]["content"]
-        progress.append("repair")
-        return "{}"
-
-    monkeypatch.setattr(question_review.llm, "chat_json", solve)
-    monkeypatch.setattr(question_review.llm, "chat_text", repair)
+    evidence = "缺少供判断的数学命题。"
+    calls = _model_replies(monkeypatch, solve={"status": solve_status, "evidence": evidence},
+                           repair={"type": "multiple", "stem": eligible.stem})
     result, stats = real_review(
-        db, "u", [eligible, other_tier], _candidate_params((qtype, Difficulty.low)), "doc.md", None,
+        db, "u", [eligible, other_tier], _candidate_params((qtype, Difficulty.low)), "doc", None,
     )
-    assert not result
-    assert stats.rejections == {(qtype, Difficulty.low): {reason: 1}}
-    assert progress == (["solve", "repair", "repair"] if reason != "无法验证" else
-                        ["solve"] if solve_status else ["solve", "solve"])
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert calls[1][1]["stem"] == eligible.stem and evidence in calls[-1][1]
+    assert not result and stats.rejections == {(qtype, Difficulty.low): {"题面缺陷": 1}}
+    assert reason in calls[-1][1]
 
 
 def _option_verdicts(options, true_labels, *, select_true=True):
@@ -1010,7 +955,7 @@ def _option_verdicts(options, true_labels, *, select_true=True):
 
 
 @pytest.mark.parametrize("outcome", ["verified", "undefined_option", "missing_evidence", "wrong_tier", "partial_labels"])
-def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
+def test_edit_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
     question = Question(
         type=QuestionType.multiple, difficulty=Difficulty.mid,
         stem="在实数范围内选出成立的陈述。",
@@ -1047,20 +992,14 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
         return json.dumps(report, ensure_ascii=False)
 
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
-    result, stats = real_review(
-        db, "u", [question], _candidate_params((question.type, question.difficulty),
-                                              source_mode="original"), "doc.md", None,
-    )
+    solved = question_review._SolveResult(question_review.SolveStatus.SOLVED,
+                                          "逐项验算", "AB", by_label=True)
+    finding = question_review._accept_candidate(question, solved, "", None, None)
     if outcome == "verified":
-        assert result[0].options == question.options
-        assert stats.rejections == {}
+        assert finding is None
     else:
-        reason = {
-            "undefined_option": "选项不合格", "missing_evidence": "无法验证",
-            "wrong_tier": "难度偏高", "partial_labels": "无法验证",
-        }[outcome]
-        assert not result
-        assert stats.rejections == {(question.type, question.difficulty): {reason: 1}}
+        assert finding.reason == {"undefined_option": "选项不合格", "missing_evidence": "无法验证",
+                                  "wrong_tier": "难度偏高", "partial_labels": "无法验证"}[outcome]
 
 
 @pytest.mark.parametrize("conclusion, completed", [
@@ -1127,24 +1066,13 @@ def test_false_judgment_is_a_valid_solution(db, monkeypatch):
         stem="判断命题：所有实数的平方都严格大于零。",
     )
 
-    def solve(messages, **_):
-        if messages[0]["content"].startswith(question_review.SOLVE_ANSWER_SYSTEM):
-            return {"status": "solved", "answer": "错误", "evidence": "$0^2=0$。"}
-        return {"analysis": "取 $x=0$，平方等于零。", "conclusion": "错误"}
-
-    def verify(messages, **_):
-        payload = messages[-1]["content"]
-        assert '"answer": "B"' in payload
-        assert '平方等于零' in payload
-        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}, messages=messages)
-
-    monkeypatch.setattr(question_review.llm, "chat_json", solve)
-    monkeypatch.setattr(question_review.llm, "chat_text", verify)
-    result, stats = real_review(
-        db, "u", [question], _candidate_params((question.type, question.difficulty)), "doc.md", None,
-    )
-    assert result[0].answer == "B"
-    assert stats.solved == 1 and not stats.rejections
+    calls = _model_replies(monkeypatch, solve=_solution("B", "取零即得反例。",
+                           [{"label": "A", "text": "正确"}, {"label": "B", "text": "错误"}]))
+    result = question_review._review_candidate(question, _candidate_params(
+        (question.type, question.difficulty)), None, None)
+    assert result.question.answer == "B" and result.question.analysis == "取零即得反例。"
+    assert [kind for kind, _ in calls] == ["judge", "solve"]
+    assert calls[1][1]["toolAnswer"] is None
 
 
 @pytest.mark.parametrize("qtype, solved, texts, answer, accepted", [
@@ -1156,7 +1084,7 @@ def test_false_judgment_is_a_valid_solution(db, monkeypatch):
     (QuestionType.judge, "错误", ["正确", "错误"], "A", False),
     (QuestionType.judge, "错误", ["错误", "正确"], "B", False),
 ])
-def test_candidate_requires_exact_selected_answer_texts(
+def test_edit_acceptance_requires_exact_selected_answer_texts(
     db, monkeypatch, qtype, solved, texts, answer, accepted,
 ):
     question = Question(
@@ -1164,32 +1092,18 @@ def test_candidate_requires_exact_selected_answer_texts(
         options=[OptionItem(label=label, text=item) for label, item in zip("ABCD", texts)],
         answer=answer, analysis="根据条件逐项判断。",
     )
-    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: (
-        _option_verdicts(question.options, "AB") if qtype == QuestionType.multiple
-        else {"status": "solved", "answer": solved, "evidence": "计算得到独立结果。"}
-    ))
-    repair_prompts = []
-    scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
-
-    def judge_or_repair(messages, **_):
-        prompt = messages[-1]["content"]
-        if prompt.startswith("下面这道题没有通过"):
-            repair_prompts.append(prompt)
-            return question.model_dump_json()
-        report = json.loads(_review_json(scores, messages=messages))
-        report["independentAnswer"] = "AB" if qtype == QuestionType.multiple else solved
-        return json.dumps(report)
-
-    monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
-    result, stats = real_review(
-        db, "u", [question], _candidate_params((qtype, Difficulty.low)), "doc.md", None,
+    independent = question_review._SolveResult(
+        question_review.SolveStatus.SOLVED, "计算得到独立结果。",
+        "AB" if qtype == QuestionType.multiple else solved, by_label=qtype == QuestionType.multiple,
     )
-    assert bool(result) is accepted
+    monkeypatch.setattr(question_review, "evaluate", lambda *a, **k: {
+        "total": 1, "passed": True, "unknown": False, "tier": "低",
+    })
+    finding = question_review._accept_candidate(question, independent, "", None, None)
     if accepted:
-        assert not repair_prompts and not stats.rejections
+        assert finding is None
     else:
-        assert len(repair_prompts) == 1 and "独立求解" in repair_prompts[0]
-        assert stats.rejections == {(qtype, Difficulty.low): {"答案不成立": 1}}
+        assert finding.reason == "答案不成立"
 
 
 def test_original_choice_without_source_options_is_rejected_before_solving(db, monkeypatch):
@@ -1250,19 +1164,18 @@ def test_explanation_only_repair_keeps_original_content_and_rechecks(
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
     params = _candidate_params(key, source_mode="original")
     params.scope = "只使用递推式"
-    result, stats = real_review(db, "u", [question], params, "doc.md", None)
-
+    finding = question_review._Finding("解析方法超出范围", "生成函数越界，可直接代入递推式。",
+                                       explanation_only=True)
+    fixed = question_review._repair(question, finding, question.difficulty, None,
+                                     scope=params.scope, original=True)
     assert len(repair_calls) == 1
-    assert len(solve_calls) == (1 if outcome == "changed_answer" else 2)
-    assert len(revision_judgments) == (0 if outcome == "changed_answer" else 2)
-    assert question.analysis == "用生成函数求得 1。"
-    if outcome == "accepted":
-        fixed, = result
-        changed = {"analysis", "difficultyReview", "difficultyScore"}
-        assert fixed.model_dump(exclude=changed) == question.model_dump(exclude=changed)
-        assert fixed.analysis == revised_analysis and not stats.rejections
+    if outcome == "changed_answer":
+        assert fixed is None
     else:
-        assert not result and stats.rejections == {key: {"解析方法超出范围": 1}}
+        assert fixed.analysis == revised_analysis and fixed.answer == question.answer
+        independent = question_review._SolveResult(question_review.SolveStatus.SOLVED, "代入", "1")
+        review = question_review._accept_candidate(fixed, independent, params.scope, None, None)
+        assert (review is None) == (outcome == "accepted")
 
 
 def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
@@ -1274,10 +1187,7 @@ def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
 
     monkeypatch.setattr(question_review, "load_corpus", unexpected_dedup)
     monkeypatch.setattr(question_review, "_drop_duplicates", unexpected_dedup)
-    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: {
-        "status": "solved", "answer": "1", "evidence": "计算结果为 1。",
-    })
-    monkeypatch.setattr(question_review.llm, "chat_text", lambda messages, **k: _review_json(GOOD_SCORES, messages=messages))
+    _model_replies(monkeypatch, solve=_solution("A", "计算结果为 1。"))
     result, stats = real_review(
         db, "u", [question, question], _candidate_params(key, existing_stems=[question.stem]),
         "doc.md", None, deduplicate=False,
@@ -1286,107 +1196,37 @@ def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
     assert stats.solved == 2 and stats.duplicates == 0 and not stats.rejections
 
 
-@pytest.mark.parametrize(("conclusion", "reason"), [
-    ("成立", None), ("不成立", "补全结论与答案冲突"), (None, "解析补全失败"),
-])
-def test_missing_answer_attempts_completion_before_acceptance(db, monkeypatch, conclusion, reason):
-    question = Question(
-        type="essay", difficulty="低", stem="证明两个正数的积为正数。", answer="",
-    )
-    key = (question.type, question.difficulty)
-    completions = []
-
-    def solve_or_explain(messages, **_):
-        prompt = messages[-1]["content"]
-        if "【待核验的候选答案】" in prompt:
-            completions.append(prompt)
-            if conclusion == "不成立":
-                return {"analysis": "乘积为零。", "conclusion": "0"}
-            return {"analysis": "根据乘法符号法则，乘积大于零。", "conclusion": conclusion}
-        return {"status": "solved", "answer": "成立", "evidence": "正数乘法符号法则。"}
-
-    monkeypatch.setattr(question_review.llm, "chat_json", solve_or_explain)
-    scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
-    monkeypatch.setattr(question_review.llm, "chat_text", lambda messages, **k: _review_json(scores, messages=messages))
-    result, stats = real_review(
-        db, "u", [question], _candidate_params(key), "doc.md", None, deduplicate=False,
-    )
-    assert completions and question.answer == ""
-    if reason:
-        assert not result and stats.rejections == {key: {reason: 1}}
-    else:
-        accepted, = result
-        assert accepted.answer == "成立" and "乘积大于零" in accepted.analysis
+@pytest.mark.parametrize("field", ["answer", "analysis"])
+def test_incomplete_ai_solution_cannot_publish_after_empty_repair(monkeypatch, field):
+    q = _q("说明空集的基数。", QuestionType.essay)
+    data = _solution("零", "空集没有元素。")
+    data[field] = ""
+    calls = _model_replies(monkeypatch, solve=data, repair=q.model_copy(update={field: ""}).model_dump())
+    result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert result.question is None and result.reason == "题面缺陷"
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "conflict", "invalid_review"])
-def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
-    question = Question(
-        type=QuestionType.essay, difficulty=Difficulty.low,
-        stem=r"用分数除法法则说明 $1\div23$ 的结果。",
-    )
-    key = (question.type, question.difficulty)
-    confirmed_answer = r"$\frac{1}{23}$"
-    revised_analysis = r"除以 $23$ 等于乘它的倒数，所以结果为 $\frac{1}{23}$。"
-    events = []
-    scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
+@pytest.mark.parametrize("cancel_at", ["judge", "solve", "repair"])
+def test_candidate_cancellation_propagates_before_next_action(monkeypatch, cancel_at):
+    q = _q("说明有限集合的基数。", QuestionType.essay)
+    seen = []
 
-    def solve_or_explain(messages, **_):
-        prompt = messages[-1]["content"]
-        if "【待核验的候选答案】" not in prompt:
-            return {"status": "solved", "answer": confirmed_answer, "evidence": "分数除法法则。"}
-        if "【定向修订】" in prompt:
-            events.append("repair")
-            assert "补齐解析和必要步骤" in prompt
-            assert f"【待核验的候选答案】\n{confirmed_answer}" in prompt
-            if outcome == "accepted":
-                assert _["retries"] == _["budget_escalations"] == 0
-                if events.count("repair") == 1:
-                    return {"analysis": revised_analysis, "conclusion": []}
-                assert "上次返回格式不合格" in prompt
-            conclusion = r"$\frac{12}{3}$" if outcome == "conflict" else confirmed_answer
-            return {"analysis": revised_analysis, "conclusion": conclusion}
-        events.append("empty_completion")
-        return {"analysis": "", "conclusion": confirmed_answer}
+    def reply(messages, api_key=None, **kwargs):
+        step = ["judge", "solve", "repair"][len(seen)]
+        seen.append(step)
+        if step == cancel_at:
+            raise GenerationCanceled
+        return {"passed": True} if step == "judge" else {"status": "unverifiable", "evidence": "缺条件"}
 
-    def judge(messages, **_):
-        events.append("acceptance")
-        prompt = messages[0]["content"]
-        payload = json.loads(prompt[prompt.rfind('{"type":'):])
-        assert payload["analysis"] == revised_analysis
-        assert payload["answer"] == confirmed_answer
-        report = json.loads(_review_json(scores, messages=messages))
-        retry = len(messages) > 1
-        if retry:
-            assert "answerValid" in messages[-1]["content"]
-        if not retry or outcome == "invalid_review":
-            del report["answerValid"]
-        return json.dumps(report, ensure_ascii=False)
-
-    monkeypatch.setattr(question_review.llm, "chat_json", solve_or_explain)
-    monkeypatch.setattr(question_review.llm, "chat_text", judge)
-    result, stats = real_review(db, "u", [question], _candidate_params(key), "doc.md", None)
-
-    assert events.count("repair") == (2 if outcome == "accepted" else 1)
-    assert events[0] == "empty_completion"
-    if outcome == "conflict":
-        assert not result and "acceptance" not in events
-        return
-    assert events[-5:] == ["repair"] + ["acceptance"] * 4
-    if outcome == "invalid_review":
-        assert not result and stats.rejections == {key: {"无法验证": 1}}
-        return
-    accepted, = result
-    assert (accepted.stem, accepted.answer, accepted.analysis) == (
-        question.stem, confirmed_answer, revised_analysis,
-    )
-    assert question.answer == question.analysis == ""
-    assert stats.solved == stats.repaired == 1
-    assert not stats.rejections
+    monkeypatch.setattr(question_review, "_review_json", reply)
+    with pytest.raises(GenerationCanceled):
+        question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
+    assert seen[-1] == cancel_at and q.analysis == "旧解析"
 
 
 @pytest.mark.usefixtures("symbolic_result_budget")
-def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_options(
+def test_tool_answer_reaches_solver_and_ambiguous_repair_is_rejected_locally(
     db, monkeypatch, sdk_model,
 ):
     computation = Question(
@@ -1405,32 +1245,20 @@ def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_option
     compute_key = (computation.type, computation.difficulty)
     choice_key = (ambiguous.type, ambiguous.difficulty)
     analysis = "将 $0.1$ 与 $0.2$ 相加，得 $0.3$。"
-    scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
+    def solve(payload):
+        assert payload["toolAnswer"] == "3/10" and payload["stem"] == computation.stem
+        return _solution("3/10", analysis)
 
-    def explain(messages, **_):
-        if "【待核验的候选答案】" not in messages[-1]["content"]:
-            pytest.fail("支持符号验算的题目不应调用 LLM 独立求解")
-        return {"analysis": analysis, "conclusion": "0.3"}
-
-    def judge_or_repair(messages, **_):
-        if messages[-1]["content"].startswith("下面这道题没有通过"):
-            return ambiguous.model_dump_json()
-        return _review_json(scores, messages=messages)
-
-    monkeypatch.setattr(question_review.llm, "chat_json", explain)
-    monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
+    calls = _model_replies(monkeypatch, solve=solve, repair=ambiguous.model_dump())
     result, stats = real_review(
-        db, "u", [computation, ambiguous], _candidate_params(compute_key, choice_key),
-        "doc.md", None,
+        db, "u", [computation, ambiguous], _candidate_params(compute_key, choice_key), "doc.md", None,
     )
-
     accepted, = result
-    assert (accepted.stem, accepted.answer, accepted.analysis) == (
-        computation.stem, "3/10", analysis,
-    )
-    assert stats.solved == 1
+    assert (accepted.stem, accepted.answer, accepted.analysis) == (computation.stem, "3/10", analysis)
     assert stats.rejections == {choice_key: {"选项不合格": 1}}
-    assert all("verify_question_symbolically" not in call.tools for call in sdk_model.calls)
+    repairs = [prompt for kind, prompt in calls if kind == "repair"]
+    assert len(repairs) == 1 and "2 个正确项" in repairs[0]
+    assert [kind for kind, _ in calls].count("solve") == 1
 
 
 def test_local_symbolic_cancellation_stops_before_worker(monkeypatch):
@@ -1448,7 +1276,7 @@ def test_local_symbolic_cancellation_stops_before_worker(monkeypatch):
 
 
 @pytest.mark.parametrize("has_defect", [True, False])
-def test_candidate_keeps_verified_defect_when_peer_judge_is_unavailable(db, monkeypatch, has_defect):
+def test_edit_acceptance_keeps_verified_defect_when_peer_judge_is_unavailable(db, monkeypatch, has_defect):
     qtype = QuestionType.essay
     question = Question(
         type=qtype, difficulty=Difficulty.low, stem="证明实数平方非负。",
@@ -1483,15 +1311,11 @@ def test_candidate_keeps_verified_defect_when_peer_judge_is_unavailable(db, monk
         return json.dumps(report)
 
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
-    result, stats = real_review(
-        db, "u", [question], _candidate_params((qtype, Difficulty.low)), "doc.md", None,
-    )
+    independent = question_review._SolveResult(question_review.SolveStatus.SOLVED, "平方非负", "成立")
+    finding = question_review._accept_candidate(question, independent, "", None, None)
+    assert finding.reason == ("解析不成立" if has_defect else "无法验证")
     if has_defect:
-        assert len(repairs) == 1 and evidence in repairs[0]
-        assert result[0].analysis == repaired.analysis and not stats.rejections
-    else:
-        assert not repairs and not result
-        assert stats.rejections == {(qtype, Difficulty.low): {"无法验证": 1}}
+        assert evidence in finding.evidence
 
 
 def test_candidate_duplicate_check_cancels_between_embedding_sub_batches(monkeypatch):

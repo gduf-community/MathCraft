@@ -177,6 +177,8 @@ def build_result_reply(
             if actual else f"没有可入库的题（请求 {requested} 道，缺额 {requested} 道）。"
         )
         lines = [title]
+        if provider_message := getattr(stats, "provider_message", None):
+            lines.append(provider_message)
         for group in groups:
             line = (
                 f"- {TYPE_LABELS[group.type]}（{group.difficulty.value}档）"

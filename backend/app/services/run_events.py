@@ -42,6 +42,7 @@ _STAGES = frozenset({
     "solution_completion", "repair", "re_review", "final_acceptance", "corpus_dedup",
     "finished_dedup", "delivery", "summary", "symbolic_solve", "retrieval", "answer",
     "difficulty_shadow", "condition_solve", "template_solve",
+    "ai_judgment", "question_optimization", "lightweight_check",
 })
 _QUESTION_DECISIONS = frozenset({
     "formed", "passed", "rejected", "repaired", "failed", "selected", "skipped", "committed",
@@ -95,7 +96,7 @@ _SAFE_REASON_CODES |= _QUESTION_FAILURE_CODES
 _REPAIR_MODES = frozenset({"explanation_only", "full"})
 _QUESTION_TYPES = frozenset({"single", "multiple", "judge", "blank", "compute", "proof", "essay"})
 _DIFFICULTIES = frozenset(tier.value for tier in Difficulty)
-_CANDIDATE_ID = re.compile(r"q-[a-f0-9]{10}\Z")
+_CANDIDATE_ID = re.compile(r"(?:q-[a-f0-9]{10}|q_[a-f0-9]{16}|q-src-[a-f0-9]{32})\Z")
 
 class _EventWriter:
     def __init__(self, capacity: int, sink: Callable[[str], None]) -> None:
@@ -335,6 +336,8 @@ def question_stage(
     if event is None:
         yield _NOOP_STAGE
         return
+    if candidate_id is None:
+        candidate_id = _stage_candidate()
     if candidate_id is not None and _CANDIDATE_ID.fullmatch(candidate_id):
         event.fields["candidate_id"] = candidate_id
     if kind in _QUESTION_TYPES:
@@ -439,9 +442,49 @@ def _end(event: _Event | None, error: _Error = None, *, incomplete: bool = False
         event.finish(error, incomplete=incomplete)
 
 
+def _stage_candidate() -> str | None:
+    stage = _current_stage.get()
+    if stage is not None and stage.event is not None:
+        value = stage.event.fields.get("candidate_id")
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def _usage_counts(usage: object) -> dict[str, int]:
+    counts = {}
+    for provider_field, name in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+                        ("total_tokens", "total_tokens")):
+        value = usage.get(provider_field) if isinstance(usage, dict) else getattr(usage, provider_field, None)
+        if type(value) is int and 0 <= value < 2**63:
+            counts[name] = value
+    return counts
+
+
+def _buffered_usage(span: _Event, response: httpx.Response) -> None:
+    if response.is_success and response.is_stream_consumed:
+        try:
+            data = response.json()
+        except (ValueError, RecursionError, httpx.ResponseNotRead):
+            return
+        if isinstance(data, dict):
+            span.fields.update(_usage_counts(data.get("usage")))
+
+
+def record_stream_usage(response: object, usage: object) -> None:
+    """Attach only provider-reported integer counts from a decoded SDK chunk."""
+    if isinstance(response, httpx.Response):
+        span = response.extensions.get("mathcraft_usage_event")
+        if isinstance(span, _Event):
+            span.fields.update(_usage_counts(usage))
+
+
 def _model_span(model: str) -> _Event | None:
     event = _new_stage("model_call")
     if event is not None:
+        candidate = _stage_candidate()
+        if candidate is not None:
+            event.fields["candidate_id"] = candidate
         event.fields["model"] = model if _IDENTIFIER.fullmatch(model) else "unknown"
     return event
 
@@ -506,9 +549,11 @@ class MetadataClient(DefaultHttpxClient):
             try:
                 span.fields["http_status"] = response.status_code
                 if response.is_stream_consumed:
+                    _buffered_usage(span, response)
                     _end(span, "HTTP_ERROR" if response.status_code >= 400 else None)
                 else:
                     assert isinstance(response.stream, httpx.SyncByteStream)
+                    response.extensions["mathcraft_usage_event"] = span
                     response.stream = _ResponseStream(response.stream, span, response.status_code)
             except Exception:
                 _end(span, "TRACING_ERROR")
@@ -536,5 +581,6 @@ class AgentMetadataClient(DefaultAsyncHttpxClient):
             raise
         if span:
             span.fields["http_status"] = response.status_code
+            _buffered_usage(span, response)
             _end(span, "HTTP_ERROR" if response.is_error else None)
         return response

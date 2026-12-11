@@ -31,7 +31,7 @@ from app.services.generation_cancellation import (
     run_checked,
 )
 from app.services.rag.model_logging import private_model_logs
-from app.services.run_events import MetadataClient
+from app.services.run_events import MetadataClient, record_stream_usage
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,21 @@ class LLMError(RuntimeError):
     def __init__(self, message: str, *, diagnostic: ModelDiagnostic | None = None) -> None:
         super().__init__(message)
         self.diagnostic = diagnostic or ModelDiagnostic(kind=_local_kind(self, message))
+
+    @property
+    def provider_block_reason(self) -> str | None:
+        """Whether the final model route needs a credential, balance or configuration change."""
+        diagnostic = self.diagnostic
+        if (diagnostic.http_status == 402 or str(self) == _BALANCE_ERROR
+                or diagnostic.provider_code in ("insufficient_balance", "insufficient_quota")):
+            return "model_balance"
+        if (diagnostic.http_status in (401, 403) or str(self) in (_AUTH_ERROR, MISSING_KEY)
+                or diagnostic.kind == "missing_key"
+                or diagnostic.provider_code in ("invalid_api_key", "authentication_error")):
+            return "model_auth"
+        if diagnostic.provider_code == "model_not_found":
+            return "model_not_found"
+        return None
 
 
 def _local_kind(exc: LLMError, message: str) -> DiagnosticKind:
@@ -185,6 +200,10 @@ def friendly_error(exc: Exception) -> str:
     """仅返回固定提示，LLMError 的任意文本同样视为不可信。"""
     text = str(exc)
     if isinstance(exc, LLMError):
+        if exc.provider_block_reason == "model_balance":
+            return _BALANCE_ERROR
+        if exc.provider_block_reason == "model_auth":
+            return MISSING_KEY if exc.diagnostic.kind == "missing_key" else _AUTH_ERROR
         for safe_message in _SAFE_ERRORS:
             if text == safe_message:
                 return safe_message
@@ -541,7 +560,13 @@ class ThinkingProbe:
 def _completion_request(client: OpenAI, kwargs: dict):
     """Trace each non-streaming provider request without recording its content."""
     if kwargs.get("stream"):
-        return client.chat.completions.create(**kwargs)
+        try:
+            return client.chat.completions.create(**kwargs, stream_options={"include_usage": True})
+        except APIStatusError as exc:
+            if (exc.status_code not in (400, 422) or
+                    "stream_options" not in str(exc).lower()):
+                raise
+            return client.chat.completions.create(**kwargs)
     with trace_stage("llm.request") as details:
         response = client.chat.completions.create(**kwargs)
         usage = getattr(response, "usage", None)
@@ -780,6 +805,9 @@ def chat_stream(
                         chunk = next(chunks, None)
                     if chunk is None:
                         break
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        record_stream_usage(getattr(resp, "response", None), usage)
                     choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
                     delta = getattr(choice, "delta", None) if choice else None
                     piece = getattr(delta, "content", None) if delta else None

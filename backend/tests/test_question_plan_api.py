@@ -469,8 +469,9 @@ def test_latest_constraint_replaces_prior_instruction_without_resetting_source_p
     _assert_public(delivery)
 
 
+@pytest.mark.parametrize("block_at", [None, "initial_review", "refill"])
 def test_partial_publication_continues_from_saved_rows_without_republishing_first_chapter(
-    client, teacher, published_context, sdk_model,
+    client, teacher, published_context, sdk_model, monkeypatch, block_at,
 ) -> None:
     """A new HTTP turn fills the outstanding chapter and preserves the first batch's receipt."""
     bank, doc, session_id, _ = published_context
@@ -491,6 +492,33 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     }})
     generated = []
     integral_chapter_available = False
+    balance_failures = []
+
+    def balance_error(*_args, **_kwargs):
+        from app.schemas.model_diagnostic import ModelDiagnostic
+
+        balance_failures.append(402)
+        raise LLMError("private-provider-body", diagnostic=ModelDiagnostic(kind="http", http_status=402))
+
+    if block_at == "initial_review":
+        from app.services import question_review
+
+        monkeypatch.setattr(question_review, "_review_json", balance_error)
+    elif block_at == "refill":
+        from app.services.rag import question_gen
+
+        real_generate = question_gen.generate_questions
+        integral_rounds = 0
+
+        def refill(params, *args, **kwargs):
+            nonlocal integral_rounds
+            if params.target_chapter.title == "第二章 积分" and not integral_chapter_available:
+                integral_rounds += 1
+                if integral_rounds > 1:
+                    balance_error()
+            return real_generate(params, *args, **kwargs)
+
+        monkeypatch.setattr(question_gen, "generate_questions", refill)
 
     def generate(call: SdkCall) -> str:
         prompt = str(call.messages()[-1]["content"])
@@ -511,8 +539,18 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     first = client.post(f"{base}/messages", headers=teacher, json=first_body)
     assert first.status_code == 200, first.text
     partial = first.json()
+    if block_at:
+        assert balance_failures == [402]
+        assert partial["delivery_reason"] == "model_balance", partial
+        assert "余额不足" in partial["reply"]
+        assert "private-provider-body" not in str(partial)
+    if block_at == "initial_review":
+        assert partial["delivery_status"] == "failed" and not partial["batch_id"]
+        assert not partial["questions"] and "余额不足" in partial["error"]["message"]
+        return
     assert partial["delivery_status"] == "partial" and partial["batch_id"], partial
-    assert partial["delivery_reason"] == "generation_budget_exhausted"
+    if block_at is None:
+        assert partial["delivery_reason"] == "generation_budget_exhausted"
     assert "第二章 积分" in generated
     first_question, = partial["questions"]
     assert first_question["target_chapter"] == chapters[0]

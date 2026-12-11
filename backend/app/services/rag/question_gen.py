@@ -454,7 +454,9 @@ def is_source_variant(
             thinking=False, retries=1, budget_escalations=2,
             **cancellation_kwargs(cancel_check),
         )
-    except llm.LLMError:
+    except llm.LLMError as exc:
+        if exc.provider_block_reason:
+            raise
         return False
     return isinstance(result, dict) and result.get("is_variant") is True
 
@@ -826,6 +828,8 @@ def _plan_points(
         check_cancellation(cancel_check)
         if isinstance(exc, llm.LLMError):
             llm.observe_failure(exc, "planning")
+            if exc.provider_block_reason:
+                raise
         data = {}
     check_cancellation(cancel_check)
     points: list[str] = []
@@ -1009,6 +1013,10 @@ def _gen_for_type(
                     check_cancellation(cancel_check)
                     if isinstance(exc, llm.LLMError):
                         llm.observe_failure(exc, "candidate")
+                        if exc.provider_block_reason:
+                            for pending in futures:
+                                pending.cancel()
+                            raise
                     errors.append(exc)
                     continue
                 batch_completed = True

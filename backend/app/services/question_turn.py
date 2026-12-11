@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
+from threading import RLock
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -491,17 +492,29 @@ def approve_candidates(
             document_sources, search_material, read_chat_attachment, select_generation_material,
         ]
 
+    review_bind = db.get_bind()
+    progress_lock = RLock()
+
+    def delivery_progress(percent: int, stage: str) -> None:
+        with progress_lock:
+            progress(percent, stage)
+
+    def candidate_progress(percent: int, stage: str) -> None:
+        with progress_lock:
+            review_progress(percent, stage)
+
     def review(
         pool: list[Question], review_params: GenerateParams, _stems: list[str],
     ) -> tuple[list[Question], question_review.ReviewStats]:
         cancel_check()
         if review_params.target_chapter is not None:
             evidence.for_params(review_params)
-        return question_review.review_questions(
-            db, user_id, pool, review_params, doc_name, api_key, None,
-            progress=review_progress, cancel_check=cancel_check, deduplicate=False,
-            chapter_original_blocks_fn=chapter_originals,
-        )
+        with Session(bind=review_bind) as review_db:
+            return question_review.review_questions(
+                review_db, user_id, pool, review_params, doc_name, api_key, None,
+                progress=candidate_progress, cancel_check=cancel_check, deduplicate=False,
+                chapter_original_blocks_fn=chapter_originals,
+            )
 
     def refill(
         refill_params: GenerateParams, stems: list[str], report: Progress, on_failure: FailureCB,
@@ -530,7 +543,7 @@ def approve_candidates(
         details["initial_candidates"] = len(candidates)
         questions, stats, groups = review_with_refill(
             candidates, params, requested, existing_stems, review, refill,
-            progress_cb=progress, cancel_check=cancel_check, initial_events=initial_events,
+            progress_cb=delivery_progress, cancel_check=cancel_check, initial_events=initial_events,
             deduper=deduper, preapproved_originals=preapproved_originals,
             preapproved_questions=preapproved_questions,
             api_key=api_key, material_tools=tools,
@@ -694,7 +707,7 @@ def _prepare_question_turn(
         return PreparedQuestionTurn(
             friendly_error(exc), ctx.slot_state, False, generation_params,
             failure_code=error_code(exc),
-            delivery_status="failed", delivery_reason=error_code(exc).value,
+            delivery_status="failed", delivery_reason=exc.provider_block_reason or error_code(exc).value,
         )
 
     raw_failure = result.get("generation_error")
@@ -884,6 +897,7 @@ def _prepare_question_turn(
                 prepared.slots = prior_slots
             if isinstance(exc, LLMError):
                 observe_failure(exc, "question_turn", terminal=True)
+                prepared.delivery_reason = exc.provider_block_reason or prepared.delivery_reason
             prepared.reply = friendly_error(exc)
         return prepared
 
