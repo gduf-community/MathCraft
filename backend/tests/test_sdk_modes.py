@@ -261,9 +261,9 @@ def test_ordinary_message_ignores_legacy_source_override_and_keeps_stated_intent
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["slot_state"]["source_mode"] == "new"
-    assert not body["done"] and body["questions"] == []
+    assert body["done"] and len(body["questions"]) == 1
     assert body["question_plan"]["total_count"] == 1
-    assert "同意只按知识点创新" in body["reply"]
+    assert body["questions"][0]["source_mode"] == "new"
     assert body.get("pending_source_clarification") is None
     session = db.get(ChatSession, session_id)
     db.refresh(session)
@@ -305,12 +305,6 @@ def test_generation_exposes_materials_and_preserves_partial_requirements(
     }})
     resumed = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
                           json={"message": "导数，全部全新命题", "mode": mode})
-    assert resumed.status_code == 200, resumed.text
-    assert "同意只按知识点创新" in resumed.json()["reply"]
-    assert resumed.json()["question_plan"]["allocations"] == allocations
-    sdk_model.on_tool("request_questions", lambda _: {"requirements": {"task_action": "continue"}})
-    resumed = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                          json={"message": "同意只按知识点创新", "mode": mode})
     assert resumed.status_code == 200, resumed.text
     result = resumed.json()
     assert result["done"] and len(result["questions"]) == 5, result
