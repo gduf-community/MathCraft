@@ -15,6 +15,13 @@ import { ChapterDeliveryReport } from '../../ui/ChapterDeliveryReport'
 export default function PreviewTab() {
   const {
     questions,
+    messages,
+    activeSessionId,
+    previewBatchIds,
+    previewLoading,
+    choosePreviewBatches,
+    botThinking,
+    sessionLoading,
     previewChapterDelivery,
     selectedIds,
     selectAll,
@@ -31,6 +38,7 @@ export default function PreviewTab() {
   } = useApp()
   const [assembling, setAssembling] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [loadingBatches, setLoadingBatches] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<{ target: PreviewClearTarget; ids: readonly string[] } | null>(null)
 
   const counts = useMemo(() => {
@@ -64,7 +72,9 @@ export default function PreviewTab() {
   const chapterReport = previewChapterDelivery?.chapters.length ? (
     <ChapterDeliveryReport delivery={previewChapterDelivery} title="最近一次分章交付结果" />
   ) : null
-  const content = !questions.length && chapterReport ? (
+  const content = (previewLoading && !questions.length) || loadingBatches ? (
+    <p role="status" className="p-6 text-sm text-ink-2">正在读取预览题目…</p>
+  ) : !questions.length && chapterReport ? (
     <div className="h-full overflow-y-auto px-6 pb-8 pt-4">{chapterReport}</div>
   ) : !questions.length ? (
     <div className="flex h-full flex-col items-center justify-center gap-3 text-ink-3">
@@ -165,7 +175,39 @@ export default function PreviewTab() {
     </div>
   )
 
-  return <>{content}{deleteDialog}</>
+  const batchMessages = messages.filter(message => message.role === 'assistant' && message.batch_id)
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      {activeSessionId && batchMessages.length > 1 && (
+        <details className="mx-6 mt-3 shrink-0 text-sm text-ink-2">
+          <summary className="cursor-pointer">选择历史批次</summary>
+          <form key={JSON.stringify([activeSessionId, previewBatchIds, batchMessages.length])}
+            className="mt-2 flex max-h-40 flex-col gap-2 overflow-y-auto"
+            onSubmit={async event => {
+              event.preventDefault()
+              const ids = new FormData(event.currentTarget).getAll('batch').map(String)
+              if (!ids.length || loadingBatches) return
+              setLoadingBatches(true)
+              try { await choosePreviewBatches(ids) } finally { setLoadingBatches(false) }
+            }}>
+            {batchMessages.map((message, index) => (
+              <label key={message.id} className="flex items-center gap-2">
+                <input type="checkbox" name="batch" value={message.batch_id ?? ''}
+                  defaultChecked={previewBatchIds.includes(message.batch_id ?? '')} />
+                <span className="truncate">第 {index + 1} 批 · {message.text.split('\n')[0]}</span>
+              </label>
+            ))}
+            <button type="submit" disabled={loadingBatches || previewLoading || botThinking || sessionLoading || questionsClearing}
+              className="self-start rounded border border-line px-3 py-1 disabled:opacity-50">
+              {loadingBatches ? '正在读取题目…' : '预览所选批次'}
+            </button>
+          </form>
+        </details>
+      )}
+      <div className="min-h-0 flex-1">{content}</div>
+      {deleteDialog}
+    </div>
+  )
 }
 
 function Pill({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {

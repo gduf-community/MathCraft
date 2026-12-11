@@ -19,6 +19,50 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   }
   const target = {id:'history-A', title:'历史 A', bankId:'bank-A', docId:'doc-bank-A'}
 
+  await providerCase('cross-batch preview exports a continued task and isolates a fresh request', async page => {
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      const first = '出题完成，共 4 道（请求 8 道，缺额 4 道）。'
+      const continuation = '本轮新增 4 道，累计 8 道。\n出题完成，共 8 道（请求 8 道，缺额 0 道）。'
+      const messages = [
+        {batch_id:'legacy', text:'旧版交付'}, {batch_id:'old', text:first},
+        {batch_id:'first', text:first}, {batch_id:'more', text:continuation},
+      ].map(row => ({...row, role:'assistant', id:row.batch_id}))
+      const rows = batch => Array.from({length:4}, (_, index) => ({
+        id:batch + index, stem:batch + index, type:'single', options:[], difficulty:'基础', score:2,
+        answer:'A', analysis:'合成解析',
+      }))
+      h.backend.getChatSession = () => ({mode:'generate', messages})
+      h.backend.listQuestions = ({batch_id}) => ({items:rows(batch_id), total:4})
+      h.backend.sendChatMessage = () => h.chatReply({batch_id:'fresh', questions:rows('fresh'), reply:first})
+    })
+    await page.evaluate(target => window.mergeApp.openSession(target), target)
+    await settleRender(page)
+    const stems = (...batches) => batches.flatMap(batch => [0,1,2,3].map(i => batch + i))
+    async function exportPreview(expected) {
+      assert.deepEqual(await page.evaluate(() => window.mergeApp.questions.map(q => q.id)), expected)
+      await page.getByRole('checkbox', {name:'全选', exact:true}).check()
+      await page.getByRole('button', {name:'导出', exact:true}).click()
+      const request = page.waitForRequest('**/api/export/docx')
+      await page.getByRole('button', {name:'导出', exact:true}).last().click()
+      assert.deepEqual((await request).postDataJSON().questions.map(q => q.stem), expected)
+      await page.getByRole('heading', {name:'导出 Word 文档'}).waitFor({state:'hidden'})
+    }
+    await page.route('**/api/export/docx', route => route.fulfill({status:200, body:'synthetic'}))
+    await exportPreview(stems('first','more'))
+    await page.evaluate(() => window.mergeApp.sendChat('另外出八题'))
+    await page.waitForFunction(() => window.mergeApp.questions[0]?.id === 'fresh0')
+    await exportPreview(stems('fresh'))
+    await page.getByText('选择历史批次', {exact:true}).click()
+    const form = page.locator('form').filter({has:page.getByRole('button', {name:'预览所选批次'})})
+    await form.locator('[value="fresh"]').uncheck()
+    await form.locator('[value="legacy"]').check()
+    await form.locator('[value="old"]').check()
+    await form.getByRole('button', {name:'预览所选批次'}).click()
+    await page.waitForFunction(() => window.mergeApp.questions[0]?.id === 'legacy0')
+    await exportPreview(stems('legacy','old'))
+  }, 'preview-delete')
+
   await providerCase('revision protects the active original, retains history, and reconciles a lost save response', async page => {
     await seed(page)
     await page.evaluate(async () => {

@@ -109,7 +109,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
     contentType:'text/html', body:'<div id="root"></div><script src="/harness.js"></script>',
   }))
   await page.route('http://localhost/harness.js', route => route.fulfill({
-    contentType:'text/javascript', body:bundle.outputFiles[0].text,
+    contentType:'text/javascript; charset=utf-8', body:bundle.outputFiles[0].text,
   }))
   await page.addInitScript(({ mode, role, memberRole, format, documentStatus }) => {
     const h = window.mergeHarness = { mode, generation: 0, closed: 0, changed: 0,

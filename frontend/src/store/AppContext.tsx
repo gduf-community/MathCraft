@@ -23,6 +23,7 @@ import type {
 } from '../types'
 import type { ChapterDelivery } from '../types/chapter'
 import { orderQuestionsByModules } from '../lib/order'
+import { batchReceipt, taskBatchIds } from '../lib/chatBatches'
 import { validateDraftAttachments } from '../lib/chatAttachments'
 import type { DraftAttachment } from '../lib/chatAttachments'
 import { CHAT_MODE_LABELS, isGenerationMode } from '../types'
@@ -57,6 +58,7 @@ function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
   return detail.messages.map((message, index) => ({
     id: message.id || `m-his-${index}`,
     role: message.role,
+    batch_id: message.batch_id,
     mode: message.mode,
     data_receipt: message.data_receipt,
     text: message.text,
@@ -77,6 +79,22 @@ function getHistoryPreview(detail: api.BackendChatDetail) {
 }
 
 async function restoreHistoryBatch(
+  batchIds: readonly string[],
+  chapterDelivery: ChapterDelivery | null | undefined,
+  isCurrent: () => boolean,
+  requestSignal?: () => AbortSignal,
+) {
+  const unique = new Map<string, api.ApiQuestion>()
+  let latest: api.LatestGenerationBatch | undefined
+  for (const id of batchIds) {
+    latest = await readHistoryBatch(id, id === batchIds[batchIds.length - 1] ? chapterDelivery : null, isCurrent, requestSignal)
+    if (!latest || !isCurrent()) return
+    for (const question of latest.questions) unique.set(question.id, question)
+  }
+  if (latest) return { ...latest, questions: [...unique.values()], batchIds }
+}
+
+async function readHistoryBatch(
   batchId: string,
   chapterDelivery: ChapterDelivery | null | undefined,
   isCurrent: () => boolean,
@@ -251,11 +269,6 @@ function profileFromApi(user: api.ApiUser, token: string): TeacherProfile {
   return buildProfile(mapped)
 }
 
-function dedupeQuestions(prev: Question[], next: Question[]): Question[] {
-  const seen = new Set(prev.map((q) => q.id))
-  return [...prev, ...next.filter((q) => !seen.has(q.id))]
-}
-
 interface AppState {
   activeTab: TabKey
   setActiveTab: (t: TabKey) => void
@@ -289,6 +302,9 @@ interface AppState {
   previewClearTarget: PreviewClearTarget | null
   questions: Question[]
   previewChapterDelivery?: ChapterDelivery | null
+  previewBatchIds: readonly string[]
+  previewLoading: boolean
+  choosePreviewBatches: (batchIds: readonly string[]) => Promise<void>
   favorites: Question[]
   favGroups: FavoriteGroup[]
   addFavGroup: () => Promise<FavoriteGroup>
@@ -456,7 +472,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   } | null>(null)
 
   const {
-    questions, previewChapterDelivery, previewRef, previewClearTarget, previewVersionRef, publishPreview, replacePreview,
+    questions, previewChapterDelivery, previewBatchIds, previewLoading, previewRef, previewClearTarget,
+    previewVersionRef, publishPreview, replacePreview,
     invalidatePreview, setQuestions, selectedIds, setSelectedIds, applyDeletedQuestions, refreshPreviewTarget,
   } = useQuestionPreview()
   const [favorites, setFavorites] = useState<Question[]>([])
@@ -1147,6 +1164,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setModeSuggestionId(detail.mode_suggestion_id ?? null)
   }, [])
 
+  const choosePreviewBatches = useCallback(async (selection: readonly string[]) => {
+    const session = chatSessionRef.current
+    if (!session || previewRef.current.loading || sessionLoadingRef.current || chatBusyRef.current || questionDeletionFlight.current) return
+    const available = messages.filter(message => message.role === 'assistant' && message.batch_id)
+    const ids = [...new Set(available.flatMap(message =>
+      message.batch_id && selection.includes(message.batch_id) ? [message.batch_id] : []))]
+    if (!ids.length || ids.length !== selection.length) return
+    const version = ++previewVersionRef.current
+    const current = () => sessionIsCurrent() && chatSessionRef.current === session && version === previewVersionRef.current
+    try {
+      const delivery = available.find(message => message.batch_id === ids[ids.length - 1])?.chapter_delivery
+      const restored = await restoreHistoryBatch(ids, delivery, current)
+      if (restored && current()) {
+        replacePreview(session.bankId, session.docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
+          batchIds: ids, chapterDelivery: restored.chapter_delivery,
+        })
+      }
+    } catch (error: unknown) {
+      if (current()) showToast(error instanceof Error ? error.message : '读取所选批次失败', 'error')
+    }
+  }, [messages, previewRef, previewVersionRef, replacePreview, sessionIsCurrent, showToast])
+
   const applyChatQuestions = useCallback((res: api.ChatMessageResult, previewVersion: number) => {
     if (previewVersion !== previewVersionRef.current) return
     const current = previewRef.current
@@ -1154,14 +1193,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const incoming = res.questions.map(api.mapQuestion)
       const bankId = selectedKbRef.current
       const documentId = selectedDocRef.current
-      replacePreview(bankId, documentId, res.batch_id, dedupeQuestions(current.questions, incoming), {
+      const version = ++previewVersionRef.current
+      const showIncoming = () => replacePreview(bankId, documentId, res.batch_id, incoming, {
         chapterDelivery: res.chapter_delivery,
       })
-      if (incoming.length) showToast(`已生成 ${incoming.length} 道题目，已合并到「题目预览」`)
+      const session = chatSessionRef.current
+      const batchId = res.batch_id
+      if (session && batchId && batchReceipt(res.reply)?.added != null) {
+        replacePreview(bankId, documentId, batchId, [], { loading: true })
+        const isCurrent = () => sessionIsCurrent() && chatSessionRef.current === session && version === previewVersionRef.current
+        const restore = async () => {
+          const detail = await api.getChatSession(session.id)
+          const ids = taskBatchIds(detail.messages, batchId)
+          if (!isCurrent()) return
+          if (ids.length < 2) return showIncoming()
+          const restored = await restoreHistoryBatch(ids, res.chapter_delivery, isCurrent)
+          if (restored && isCurrent()) replacePreview(bankId, documentId, batchId, restored.questions.map(api.mapQuestion), {
+            chapterDelivery: restored.chapter_delivery, batchIds: ids,
+          })
+        }
+        void restore().catch((error: unknown) => {
+          if (!isCurrent()) return
+          showIncoming()
+          showToast(`仅显示本批，读取续题历史失败：${error instanceof Error ? error.message : '请重新选择历史批次'}`, 'error')
+        })
+      } else {
+        showIncoming()
+      }
+      if (incoming.length) showToast(`已生成 ${incoming.length} 道题目`)
     } else if (res.chapter_delivery) {
       publishPreview({ ...current, chapterDelivery: res.chapter_delivery })
     }
-  }, [previewRef, previewVersionRef, publishPreview, replacePreview, showToast])
+  }, [previewRef, previewVersionRef, publishPreview, replacePreview, sessionIsCurrent, showToast])
 
   const applyChatResult = useCallback((res: api.ChatMessageResult, previewVersion: number, appendReply = true) => {
     if (revisionRef.current) {
@@ -1191,6 +1254,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         role: 'assistant',
         mode: res.mode,
         text: res.reply,
+        batch_id: res.batch_id,
         original_shortage: res.original_shortage,
         chapter_delivery: res.chapter_delivery,
       }
@@ -1310,7 +1374,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const batchDelivery = chapterDelivery ?? (batchId === result.batch_id ? result.chapter_delivery : undefined)
     const restored = batchId && (batchDelivery
       || (batchId !== result.batch_id && batchId !== previewRef.current.target.batchId))
-      ? await restoreHistoryBatch(batchId, batchDelivery, previewIsCurrent, requestSignal)
+      ? await restoreHistoryBatch(taskBatchIds(detail.messages, batchId), batchDelivery, previewIsCurrent, requestSignal)
       : undefined
     if (!isVisible()) return
 
@@ -1328,7 +1392,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (previewVersion !== previewVersionRef.current) return
     if (restored) {
       replacePreview(turn.bankId, turn.docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
-        chapterDelivery: restored.chapter_delivery,
+        chapterDelivery: restored.chapter_delivery, batchIds: restored.batchIds,
       })
     } else if (batchId && result.batch_id === batchId) {
       applyChatQuestions({ ...result, chapter_delivery: chapterDelivery ?? result.chapter_delivery }, previewVersion)
@@ -1773,11 +1837,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           api.getChatSession(turn.sessionId, signal),
           api.listDocuments(turn.bankId, signal),
         ])
-        let previous: api.LatestGenerationBatch | undefined
+        let previous: (api.LatestGenerationBatch & { batchIds?: readonly string[] }) | undefined
         const previewIsCurrent = () => isActive() && version === chatVersionRef.current
           && previewVersion === previewVersionRef.current
         if (!detail.revision && state.batch_id && result?.chapter_delivery) {
-          const restored = await restoreHistoryBatch(
+          const restored = await readHistoryBatch(
             state.batch_id, result.chapter_delivery, previewIsCurrent, requestSignal,
           )
           if (restored) {
@@ -1786,7 +1850,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         } else if (!detail.revision && !state.batch_id) {
           const { batchId, chapterDelivery } = getHistoryPreview(detail)
           if (batchId) {
-            previous = await restoreHistoryBatch(batchId, chapterDelivery, previewIsCurrent, requestSignal)
+            previous = await restoreHistoryBatch(taskBatchIds(detail.messages, batchId), chapterDelivery, previewIsCurrent, requestSignal)
           } else {
             const latest = await api.latestBatch(turn.bankId || undefined, turn.docId || undefined, requestSignal())
             previous = { ...latest, chapter_delivery: chapterDelivery ?? latest.chapter_delivery }
@@ -1810,7 +1874,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           if (!detail.revision && previewVersion === previewVersionRef.current) {
             replacePreview(turn.bankId, turn.docId, previous?.batch_id ?? null,
-              previous?.questions.map(api.mapQuestion) ?? [], { chapterDelivery: previous?.chapter_delivery })
+              previous?.questions.map(api.mapQuestion) ?? [], { chapterDelivery: previous?.chapter_delivery, batchIds: previous?.batchIds })
           }
           restoreChatHistory(detail)
         }
@@ -2025,10 +2089,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const previewIsCurrent = () => isActive() && chatSessionRef.current?.id === sessionId
             && previewVersion === previewVersionRef.current
           try {
-            const restored = await restoreHistoryBatch(batchId, chapterDelivery, previewIsCurrent)
+            const restored = await restoreHistoryBatch(taskBatchIds(detail.messages, batchId), chapterDelivery, previewIsCurrent)
             if (!restored || !previewIsCurrent()) return
             replacePreview(bankId, docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
-              chapterDelivery: restored.chapter_delivery,
+              chapterDelivery: restored.chapter_delivery, batchIds: restored.batchIds,
             })
           } catch (error: unknown) {
             if (previewIsCurrent()) {
@@ -2798,6 +2862,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     previewClearTarget,
     questions,
     previewChapterDelivery,
+    previewBatchIds,
+    previewLoading,
+    choosePreviewBatches,
     favorites,
     favGroups,
     addFavGroup,

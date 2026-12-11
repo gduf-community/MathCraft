@@ -10,6 +10,7 @@ export interface PreviewClearTarget {
 }
 
 interface QuestionPreview {
+  batchIds: readonly string[]
   target: PreviewClearTarget
   questions: Question[]
   loading: boolean
@@ -17,6 +18,7 @@ interface QuestionPreview {
 }
 
 interface PreviewOptions {
+  batchIds?: readonly string[]
   loading?: boolean
   chapterDelivery?: ChapterDelivery | null
 }
@@ -24,7 +26,7 @@ interface PreviewOptions {
 export function useQuestionPreview() {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [preview, setPreview] = useState<QuestionPreview>({
-    target: { bankId: '', documentId: '', batchId: null, ids: [] }, questions: [], loading: false,
+    target: { bankId: '', documentId: '', batchId: null, ids: [] }, batchIds: [], questions: [], loading: false,
   })
   const previewRef = useRef(preview)
   const clearedPreviewIds = useRef(new Set<string>())
@@ -35,12 +37,12 @@ export function useQuestionPreview() {
   }, [])
   const replacePreview = useCallback((
     bankId: string, documentId: string, batchId: string | null, items: Question[],
-    { loading = false, chapterDelivery }: PreviewOptions = {},
+    { loading = false, chapterDelivery, batchIds = batchId ? [batchId] : [] }: PreviewOptions = {},
   ) => {
     const visible = items.filter(question => !clearedPreviewIds.current.has(question.id))
     publishPreview({
       target: { bankId, documentId, batchId, ids: visible.map(question => question.id) },
-      questions: visible, loading, chapterDelivery,
+      questions: visible, loading, chapterDelivery, batchIds,
     })
     setSelectedIds([])
   }, [publishPreview])
@@ -76,6 +78,8 @@ export function useQuestionPreview() {
   return {
     questions,
     previewChapterDelivery: preview.chapterDelivery,
+    previewBatchIds: preview.batchIds,
+    previewLoading: preview.loading,
     previewRef,
     previewClearTarget: !preview.loading && preview.target.ids.length ? preview.target : null,
     previewVersionRef,

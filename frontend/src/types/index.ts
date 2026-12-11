@@ -250,6 +250,7 @@ export interface ChatAttachment {
 
 export interface ChatMessage {
   id: string
+  batch_id?: string | null
   role: 'user' | 'assistant'
   mode?: ChatMode
   data_receipt?: ChatDataReceipt | null
