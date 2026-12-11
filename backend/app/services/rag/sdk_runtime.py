@@ -552,6 +552,7 @@ def run_agent(
     max_output_tokens: int | None = None, cancel_check: Callable[[], None] | None = None,
     first_tool: str | None = None, temperature: float | None = None,
     max_turns: int = 5, accept_terminal: Callable[[object], bool] | None = None,
+    parallel_tool_calls: bool = True,
 ) -> object:
     """Return the validated terminal tool result, or a conversational text answer."""
     check_cancellation(cancel_check)
@@ -590,7 +591,8 @@ def run_agent(
             agent: Agent = Agent(
                 name=name, instructions=instructions, model=model, tools=list(tools),
                 model_settings=ModelSettings(
-                    parallel_tool_calls=True, max_tokens=max_output_tokens, tool_choice=first_tool,
+                    parallel_tool_calls=parallel_tool_calls, max_tokens=max_output_tokens,
+                    tool_choice=first_tool,
                     temperature=temperature,
                 ),
                 tool_use_behavior=finish_on_tool if terminal_names else "run_llm_again",

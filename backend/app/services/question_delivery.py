@@ -935,7 +935,7 @@ def review_with_refill(
                 [{"role": "user", "content": json.dumps(initial, ensure_ascii=False)}],
                 api_key, [*(material_tools or []), question_strategy_step,
                           *([question_plan_reallocate] if plan is not None else [])],
-                terminal_tools=[question_strategy_step.name],
+                terminal_tools=[question_strategy_step.name], parallel_tool_calls=False,
                 cancel_check=cancel_check, max_turns=min(64, max(5, total_budget * 2 + 3)),
                 accept_terminal=lambda output: (
                     isinstance(output, dict) and output.get("terminal") is True

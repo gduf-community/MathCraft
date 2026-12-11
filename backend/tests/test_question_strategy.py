@@ -199,6 +199,7 @@ def test_strategy_reads_injected_authorized_material_before_first_generation(sdk
 
     async def select_action(system_instructions, input, model_settings, tools, **kwargs):
         assert {tool.name for tool in tools} == {"question_strategy_step", "read_authorized_material"}
+        assert model_settings.parallel_tool_calls is False
         selected = "question_strategy_step" if reads else "read_authorized_material"
         return await respond(system_instructions, input, model_settings,
                              [tool for tool in tools if tool.name == selected], **kwargs)
