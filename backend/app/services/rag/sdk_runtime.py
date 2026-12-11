@@ -16,7 +16,7 @@ from agents import (
     ModelSettings, ModelTracing, RunConfig, RunContextWrapper, RunHooks, Runner, RunResult, Tool,
     ToolExecutionConfig, ToolsToFinalOutputResult,
 )
-from agents.exceptions import AgentsException, MaxTurnsExceeded, UserError
+from agents.exceptions import AgentsException, MaxTurnsExceeded, ModelBehaviorError, UserError
 from agents.items import ItemHelpers, TResponseInputItem
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.run_config import CallModelData, ModelInputData
@@ -29,7 +29,7 @@ from openai.types.responses import (
 
 from app.config import settings
 from app.evaluation.capture import capture_enabled, finish_span, span_parent, start_span
-from app.evaluation.question_trace import trace_active, trace_stage
+from app.evaluation.question_trace import trace_stage
 from app.services import latex_utils
 from app.services.generation_cancellation import check_cancellation
 from app.services.rag import context_budget, llm
@@ -498,25 +498,45 @@ async def _run_turn(
         return result
 
 
+class _InvalidToolArguments(ModelBehaviorError):
+    """Carry only masked argument structure through the SDK exception boundary."""
+
+    def __init__(self, arguments: str) -> None:
+        super().__init__("工具参数未通过校验")
+        diagnostic = llm.ModelDiagnostic(kind="invalid_termination")
+        try:
+            parsed = json.loads(arguments or "{}")
+        except json.JSONDecodeError as exc:
+            self.diagnostic = llm.format_diagnostic(diagnostic, arguments, exc, "invalid_syntax")
+        else:
+            category = "schema_mismatch" if isinstance(parsed, dict) else "top_level_non_object"
+            self.diagnostic = llm.format_diagnostic(diagnostic, arguments, None, category)
+
+
 async def _execute_turn(
     agent: Agent, input_items: str | list[TResponseInputItem],
     cancel_check: Callable[[], None] | None, hooks: RunHooks | None = None, *,
     input_filter: _ModelInputFilter | None = None, max_turns: int = 5,
 ) -> RunResult:
-    def traced_tool(tool: FunctionTool) -> FunctionTool:
+    def checked_tool(tool: FunctionTool) -> FunctionTool:
         original = tool.on_invoke_tool
 
         async def invoke(context: ToolContext, arguments: str) -> object:
             with trace_stage("sdk.tool", tool=tool.name):
-                return await original(context, arguments)
+                try:
+                    return await original(context, arguments)
+                except ModelBehaviorError as exc:
+                    if str(exc).startswith(f"Invalid JSON input for tool {tool.name}"):
+                        raise _InvalidToolArguments(arguments) from None
+                    raise
 
         wrapped = copy(tool)
         wrapped.on_invoke_tool = invoke
         return wrapped
 
-    if trace_active():
+    if agent.tools:
         agent = agent.clone(tools=[
-            traced_tool(tool) if isinstance(tool, FunctionTool) else tool for tool in agent.tools
+            checked_tool(tool) if isinstance(tool, FunctionTool) else tool for tool in agent.tools
         ])
     run = Runner.run(
         agent, input_items, max_turns=max_turns,
@@ -608,10 +628,14 @@ def run_agent(
 
     check_cancellation(cancel_check)
     runtime = llm.resolve_llm_runtime(api_key)
-    result, _ = _run_with_platform_retry(
-        invoke, runtime, cancel_check, can_restart=lambda: not tools_ran,
-        propagate_tool_errors=True,
-    )
+    try:
+        result, _ = _run_with_platform_retry(
+            invoke, runtime, cancel_check, can_restart=lambda: not tools_ran,
+        )
+    except llm.LLMError as exc:
+        if name == "question_batch_strategy":
+            llm.observe_failure(exc, "refill")
+        raise
     return result
 
 
@@ -622,7 +646,6 @@ def _run_with_platform_retry(
     invoke: Callable[[llm.LlmRuntime], Coroutine[object, object, _T]],
     runtime: llm.LlmRuntime, cancel_check: Callable[[], None] | None, *,
     allow_fallback: bool = True, can_restart: Callable[[], bool] | None = None,
-    propagate_tool_errors: bool = False,
 ) -> tuple[_T, llm.LlmRuntime]:
     active = runtime
     try:
@@ -646,11 +669,18 @@ def _run_with_platform_retry(
         diag = llm.model_failure(exc, "sdk", active, fallback=active is not runtime).diagnostic
         exc.diagnostic = diag.model_copy(update={"fallback": active is not runtime})
         raise
-    except (OpenAIError, AgentsException) as exc:
-        if (propagate_tool_errors and isinstance(exc, UserError)
-                and isinstance(exc.__cause__, Exception)
-                and not isinstance(exc.__cause__, AgentsException)):
+    except ModelBehaviorError as exc:
+        error = InvalidTermination("模型未返回有效的工具操作或结果")
+        diagnostic = llm.model_failure(error, "sdk", active, fallback=active is not runtime).diagnostic
+        if isinstance(exc, _InvalidToolArguments):
+            diagnostic = diagnostic.model_copy(update=exc.diagnostic.model_dump(exclude_unset=True))
+        error.diagnostic = diagnostic
+        raise error from None
+    except UserError as exc:
+        if isinstance(exc.__cause__, Exception) and not isinstance(exc.__cause__, AgentsException):
             raise exc.__cause__ from None
+        raise RuntimeError("SDK 工作流配置无效") from None
+    except (OpenAIError, AgentsException) as exc:
         if isinstance(exc, APIStatusError) and _is_context_overflow(exc):
             failure = llm.model_failure(
                 exc, "sdk", active, message=llm.CONTEXT_LIMIT, fallback=active is not runtime,

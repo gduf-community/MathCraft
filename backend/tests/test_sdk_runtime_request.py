@@ -78,6 +78,49 @@ def _completion(model, *, text=None, tool=None, tools=None, call_id=None):
     })
 
 
+@pytest.mark.parametrize(("arguments", "category"), [
+    ('{"secret":"fixture-private",', "truncated"),
+    ('{"secret":"fixture-private"}', "schema_mismatch"),
+    ('["fixture-private"]', "top_level_non_object"),
+])
+def test_sdk_strategy_tool_format_has_safe_diagnostic(wire, arguments, category):
+    @function_tool(failure_error_function=None)
+    def decide(count: int) -> int:
+        """Return the requested count."""
+        pytest.fail("invalid arguments reached the business tool")
+
+    def response(request, body):
+        reply = _completion(body["model"], tool=("decide", {})).json()
+        reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = arguments
+        return httpx.Response(200, json=reply)
+
+    wire(response)
+    with pytest.raises(sdk_runtime.InvalidTermination) as error:
+        sdk_runtime.run_agent(
+            "question_batch_strategy", "Choose an action.", "Fixture", _user_key(_COMPATIBLE),
+            [decide], terminal_tools=["decide"],
+        )
+    diag = error.value.diagnostic
+    assert (diag.kind, diag.stage, diag.client) == ("invalid_termination", "refill", "sdk")
+    assert diag.format_error == category and diag.response_fragment
+    assert (diag.json_error_position is not None) == (category == "truncated")
+    assert diag.http_status is None
+    assert "fixture-private" not in diag.model_dump_json() + str(error.value)
+
+
+def test_sdk_json_tool_business_failure_keeps_its_type(wire):
+    @function_tool(failure_error_function=None)
+    def read_rows() -> int:
+        """Read fixture rows."""
+        raise ValueError("fixture business error")
+
+    wire(lambda _, body: _completion(body["model"], tool=("read_rows", {})))
+    with pytest.raises(ValueError, match="fixture business error"):
+        sdk_runtime.run_json_agent(
+            "fixture_reader", "Read rows.", "Fixture", _user_key(_COMPATIBLE), tools=[read_rows],
+        )
+
+
 def _user_key(base_url, model="fixture-model"):
     return llm.ResolvedApiKey(llm.LlmRuntime("fixture-personal-key", base_url, model, "personal"))
 
