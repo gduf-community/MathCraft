@@ -458,6 +458,21 @@ def is_source_variant(
     return isinstance(result, dict) and result.get("is_variant") is True
 
 
+def _multiple_draft_error(question: Question, params: GenerateParams) -> str:
+    """Check the draft against the same option count used for final acceptance."""
+    from app.services.question_review import _required_option_count
+
+    options = question.options
+    count = _required_option_count(question, params, original=False)
+    if count is not None and len(options) != count:
+        return f"多选题 options 需要 {count} 项，实际为 {len(options)} 项"
+    texts = {source_text(option.text) for option in options}
+    if (not complete_choice_options(options) or len(options) < 3
+            or "" in texts or len(texts) != len(options)):
+        return "多选题须随题给齐互异的最终选项，从 A 连续标注，每项须可逐项判真"
+    return ""
+
+
 def _gen_batch(
     tc: TypeCount,
     params: GenerateParams,
@@ -481,12 +496,15 @@ def _gen_batch(
     type_label = TYPE_LABELS[tc.type]
     difficulty = tc.difficulty or params.difficulty
     extra = f"- 知识点范围：{scope}" if scope else ""
-    if params.source_mode == "new" and tc.type == QuestionType.multiple:
+    if tc.type == QuestionType.multiple:
         extra += (
-            "\n- 新编多选先写出可独立求解的题干，指明要判断的对象和性质。"
-            "在选项尚未生成时，解题者也应能推得至少两个可分别核验的正确结论。"
+            "\n- 多选题初稿给齐最终有序选项，标签从 A 连续编号。题干定义对象、条件与判定任务，"
+            "每项明确陈述对象及其性质或等式，让解题者能逐项判真。避免只列无指代的数值或裸结论。"
+            "新编题默认四项，按用户对多选题明示的项数命题。答案与解析留空。"
         )
-        if difficulty == Difficulty.low:
+        if params.constraints:
+            extra += "\n- 用户约束：" + "；".join(params.constraints)
+        if difficulty == Difficulty.low and params.source_mode == "new":
             extra += (
                 "低档题选一个知识点，让各项共用同一次直接计算或定义判定。"
                 "给足所需条件，避免额外的参数分类、取值范围讨论和多步推导。"
@@ -699,8 +717,9 @@ def _gen_batch(
                 q.analysis = ""
                 if tc.type == QuestionType.judge:
                     q.options = [OptionItem(label="A", text="正确"), OptionItem(label="B", text="错误")]
-                elif (variant_source is None
-                      or tc.type not in (QuestionType.single, QuestionType.multiple)):
+                elif tc.type != QuestionType.multiple and (
+                    tc.type != QuestionType.single or variant_source is None
+                ):
                     q.options = []
                 if variant_source is not None:
                     if params.source_mode == "new":
@@ -722,7 +741,12 @@ def _gen_batch(
                         variant.classification = "variant"
                         variant.provenance = variant_source.item.provenance
                         q = variant
-                if q.classification != "variant" and tc.type != QuestionType.judge:
+                if q.classification == "innovative" and tc.type == QuestionType.multiple:
+                    if error := _multiple_draft_error(q, params):
+                        last_error = QuestionOutputError(error)
+                        last_raw = q.model_dump_json(include={"type", "stem", "options"})
+                        continue
+                elif q.classification != "variant" and tc.type != QuestionType.judge:
                     q.options = []
                 if params.requires_variant and q.classification != "variant":
                     continue
@@ -736,6 +760,8 @@ def _gen_batch(
             observation.decision("failed", "invalid_output")
             if params.requires_variant and questions:
                 return []
+            if last_error is not None:
+                continue
             break
     summary = last_error.summary if last_error else f"输出中不含任何 {type_label} 对象"
     raise ValueError(

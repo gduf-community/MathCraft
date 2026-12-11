@@ -93,6 +93,30 @@ def _generate(chapter=FIRST, *, count=1, source="new", kind="blank"):
 DELIVER = ("question_strategy_step", {"decision": {"action": "deliver"}})
 
 
+def test_fixed_new_chapters_review_groups_together_and_refill_only_rejection():
+    params = _params([_allocation(FIRST), _allocation(FIRST, kind="single"), _allocation(SECOND)])
+    params.allowed_sources = params.question_plan.requirements.allowed_sources = ["new"]
+    batches = []
+    attempts = []
+
+    def generate(pending, *_):
+        kind = pending.types[0].type
+        attempts.append((pending.target_chapter.id, kind.value))
+        return [_question(f"item-{len(attempts)}", pending.target_chapter, kind=kind)]
+
+    def review(pool, pending, *_):
+        assert all(q.target_chapter == pending.target_chapter for q in pool)
+        batches.append([q.id for q in pool])
+        if len(batches) == 1:
+            return [pool[0]], ReviewStats(solved=1, candidate_rejections={pool[1].id: "选项不合格"})
+        return _accept(pool)
+
+    questions, stats, groups = review_with_refill([], params, 3, [], review, generate)
+    assert stats.delivery_status == "complete" and len(questions) == 3
+    assert batches == [["item-1", "item-2"], ["item-3"], ["item-4"]]
+    assert attempts[-1] == (FIRST.id, "single") and all(not group.missing for group in groups)
+
+
 @pytest.mark.parametrize("reject_first", [False, True])
 def test_fixed_new_chapters_run_only_missing_slots(sdk_model, reject_first):
     from app.services.rag import chat_flow

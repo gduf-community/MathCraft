@@ -591,7 +591,7 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
 
     def chat_json(messages, **kwargs):
         prompt = messages[0]["content"]
-        if prompt.startswith(question_review.SOLVE_ANSWER_SYSTEM):
+        if prompt.startswith((question_review.SOLVE_ANSWER_SYSTEM, "你是固定多选题的独立审题人")):
             solve_calls.append(messages[-1]["content"])
             return {}
         relation = json.loads(messages[-1]["content"])
@@ -628,7 +628,7 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     expected = []
     if qtype == QuestionType.judge:
         expected = [OptionItem(label="A", text="正确"), OptionItem(label="B", text="错误")]
-    elif choice and source_mode != "new":
+    elif choice and (source_mode != "new" or qtype == QuestionType.multiple):
         expected = source_options if source_mode == "original" else model_options
     assert candidate.answer == candidate.analysis == ""
     assert candidate.options == expected
@@ -640,6 +640,8 @@ def test_real_gen_batch_cannot_deliver_fast_model_answer_without_solving(
     assert len(solve_calls) == 2
     for prompt in solve_calls:
         assert candidate.stem in prompt
+        if qtype == QuestionType.multiple and source_mode == "new":
+            assert json.dumps(payload["options"], ensure_ascii=False) in prompt
         assert "材料原有答案" not in prompt and "快速模型解析" not in prompt
     assert candidate.answer == candidate.analysis == ""
     assert candidate.options == expected
@@ -681,7 +683,7 @@ def test_cross_round_stems_share_normalized_review_corpus(db, monkeypatch):
 
 
 def test_multiple_solver_maps_all_correct_answers_to_shuffled_labels(monkeypatch):
-    question = _q("多选题回归", QuestionType.multiple)
+    question = Question(type=QuestionType.multiple, stem="多选题回归")
     def solve(messages, **kwargs):
         if messages[0]["content"] == question_review.SOLVE_ANSWER_SYSTEM:
             return {"answer": ["1", "2"]}
@@ -983,7 +985,18 @@ def test_missing_or_invalid_multiple_choice_is_never_delivered(db, monkeypatch, 
                         ["solve"] if solve_status else ["solve", "solve"])
 
 
-@pytest.mark.parametrize("outcome", ["verified", "undefined_option", "missing_evidence", "wrong_tier"])
+def _option_verdicts(options, true_labels, *, select_true=True):
+    return {
+        "status": "solved", "evidence": "按题目要求逐项验算。", "selectTrue": select_true,
+        "verdicts": [
+            {"label": item.label, "truth": item.label in true_labels, "reason": f"验算 {item.text}"}
+            for item in options
+        ],
+        "answer": [o.label for o in options if (o.label in true_labels) == select_true],
+    }
+
+
+@pytest.mark.parametrize("outcome", ["verified", "undefined_option", "missing_evidence", "wrong_tier", "partial_labels"])
 def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
     question = Question(
         type=QuestionType.multiple, difficulty=Difficulty.mid,
@@ -999,8 +1012,7 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
         question.options[2].text = r"$\sqrt{-1}=0$"
     monkeypatch.setattr(
         question_review.llm, "chat_json",
-        lambda *a, **k: {"status": "solved", "answer": ["$2^2=4$", "$3^2=9$"],
-                         "evidence": "直接计算前两项等式成立。"},
+        lambda *a, **k: _option_verdicts(question.options, "AB"),
     )
 
     def judge_or_repair(messages, **_):
@@ -1014,6 +1026,7 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
             assert json.dumps(option.text, ensure_ascii=False) in prompt
         score = 3 if outcome == "wrong_tier" else 2
         report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, score), "unique": 5}))
+        report["independentAnswer"] = "B" if outcome == "partial_labels" else "BA"
         if outcome == "undefined_option":
             report.update(optionsValid=False, passed=False, evidence="选项 C 在实数域无定义。")
         elif outcome == "missing_evidence":
@@ -1031,10 +1044,68 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
     else:
         reason = {
             "undefined_option": "选项不合格", "missing_evidence": "无法验证",
-            "wrong_tier": "难度偏高",
+            "wrong_tier": "难度偏高", "partial_labels": "无法验证",
         }[outcome]
         assert not result
         assert stats.rejections == {(question.type, question.difficulty): {reason: 1}}
+
+
+@pytest.mark.parametrize("conclusion, completed", [
+    ("D、C、B、A", True), ("ABC", False), ("AABC", False), ("ABCE", False), ("", False),
+])
+def test_fixed_multiple_completion_uses_all_false_labels(monkeypatch, conclusion, completed):
+    options = [OptionItem(label=k, text=f"$2^2={n}$") for k, n in zip("CEBAD", [1, 4, 2, 3, 5])]
+    question = Question(type="multiple", stem="选出所有不成立的等式。", options=options)
+    calls = []
+
+    def read(messages, **kwargs):
+        calls.append(messages)
+        prompt = messages[-1]["content"]
+        assert json.dumps([o.model_dump() for o in options], ensure_ascii=False) in prompt
+        if len(calls) == 1:
+            return _option_verdicts(options, "E", select_true=False)
+        assert "选假项" in prompt and "E（真）" in prompt and "A（假）" in prompt
+        return {"analysis": "平方为四，只有 E 成立，故选其余四项。", "conclusion": conclusion}
+
+    monkeypatch.setattr(question_review, "_review_json", read)
+    independent = question_review._ask_answer(question, None, structured=True)
+    assert independent.answer == "CBAD"
+    assert question_review._solve_one(question, None, independent=independent) is completed
+    assert len(calls) == 2
+    assert question.options == options
+    assert question.answer == ("ABCD" if completed else "")
+
+
+@pytest.mark.parametrize("defect", [
+    "missing", "duplicate", "unknown", "reordered", "string_false", "no_reason", "wrong_polarity",
+    "partial", "duplicate_answer", "one_selected", "all_selected",
+])
+def test_fixed_multiple_rejects_incomplete_or_inconsistent_verdicts(monkeypatch, defect):
+    options = [OptionItem(label=k, text=f"陈述{k}") for k in "ABCD"]
+    true_labels = {"one_selected": "A", "all_selected": "ABCD"}.get(defect, "AB")
+    data = _option_verdicts(options, true_labels)
+    rows = data["verdicts"]
+    if defect == "missing":
+        rows.pop()
+    elif defect == "reordered":
+        rows.reverse()
+    elif defect in {"duplicate", "unknown"}:
+        rows[-1]["label"] = "A" if defect == "duplicate" else "F"
+    elif defect == "string_false":
+        rows[-1]["truth"] = "false"
+    elif defect == "no_reason":
+        rows[-1]["reason"] = "  "
+    elif defect == "wrong_polarity":
+        data["selectTrue"] = False
+    elif defect in {"partial", "duplicate_answer"}:
+        data["answer"] = ["A"] if defect == "partial" else ["A", "A", "B"]
+
+    monkeypatch.setattr(question_review, "_review_json", lambda *a, **k: data)
+    question = Question(type="multiple", stem="选出正确的陈述。", options=options)
+    result = question_review._ask_answer(question, None, structured=True)
+    assert result.status == (
+        "invalid_options" if defect in {"one_selected", "all_selected"} else "unverifiable"
+    )
 
 
 def test_false_judgment_is_a_valid_solution(db, monkeypatch):
@@ -1080,9 +1151,10 @@ def test_candidate_requires_exact_selected_answer_texts(
         options=[OptionItem(label=label, text=item) for label, item in zip("ABCD", texts)],
         answer=answer, analysis="根据条件逐项判断。",
     )
-    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: {
-        "status": "solved", "answer": solved, "evidence": "计算得到独立结果。",
-    })
+    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: (
+        _option_verdicts(question.options, "AB") if qtype == QuestionType.multiple
+        else {"status": "solved", "answer": solved, "evidence": "计算得到独立结果。"}
+    ))
     repair_prompts = []
     scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
 
@@ -1091,7 +1163,9 @@ def test_candidate_requires_exact_selected_answer_texts(
         if prompt.startswith("下面这道题没有通过"):
             repair_prompts.append(prompt)
             return question.model_dump_json()
-        return _review_json(scores)
+        report = json.loads(_review_json(scores))
+        report["independentAnswer"] = "AB" if qtype == QuestionType.multiple else solved
+        return json.dumps(report)
 
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
     result, stats = real_review(

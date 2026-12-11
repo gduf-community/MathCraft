@@ -579,7 +579,10 @@ def review_with_refill(
                 if guidance := _refill_guidance(reasons):
                     last_review_guidance[key] = guidance
 
-    def generate_batch(key: GroupKey, count: int, source: SourceMode) -> None:
+    def generate_batch(
+        key: GroupKey, count: int, source: SourceMode,
+        *, pending_review: list[Question] | None = None,
+    ) -> None:
         nonlocal inventory, action_number
         generation_attempts[key, source] += 1
         attempts[key] += 1
@@ -686,7 +689,9 @@ def review_with_refill(
         if fallback:
             review_pool(fallback, round_number, "new")
             pool = [q for q in pool if q.source_mode != "new"]
-        if pool:
+        if pending_review is not None:
+            pending_review.extend(pool)
+        elif pool:
             review_pool(pool, round_number, source)
 
     def snapshot(error: str | None = None, *, terminal: bool = False) -> dict[str, object]:
@@ -913,12 +918,13 @@ def review_with_refill(
             )
         return snapshot()
 
-    def execute_allocations() -> bool:
+    def execute_allocations(*, fixed_new: bool = False) -> bool:
         """Run authorized allocations within the remaining generation budgets."""
         assert plan is not None
         while not delivery_feedback()["terminal"]:
             before = action_number
             deficits = remaining()
+            pending_review: list[Question] = []
             for key in sorted(deficits, key=attempts.__getitem__):
                 chapter_id, kind, difficulty = key
                 sources = sources_for(chapter_id)
@@ -929,14 +935,24 @@ def review_with_refill(
                 source = min(sources, key=lambda mode: (
                     generation_attempts[key, mode], mode != params.source_mode,
                 ))
-                result = apply_decision(StrategyDecision(
-                    action="generate", chapter_id=chapter_id, kind=kind,
-                    difficulty=difficulty, count=min(100, deficits[key]), source_mode=source,
-                ))
-                if result["terminal"]:
-                    return True
+                count = min(100, deficits[key])
+                if fixed_new:
+                    try:
+                        generate_batch(key, count, source, pending_review=pending_review)
+                    except ParentRequired:
+                        review_pool(pending_review, action_number, source)
+                        raise
+                else:
+                    result = apply_decision(StrategyDecision(
+                        action="generate", chapter_id=chapter_id, kind=kind,
+                        difficulty=difficulty, count=count, source_mode=source,
+                    ))
+                    if result["terminal"]:
+                        return True
                 if action_number >= total_budget:
                     break
+            if pending_review:
+                review_pool(pending_review, action_number, "new")
             if action_number == before:
                 return False
         return True
@@ -1004,7 +1020,7 @@ def review_with_refill(
             )
             if not fixed_new_chapters:
                 run_strategy(initial)
-            elif not execute_allocations():
+            elif not execute_allocations(fixed_new=True):
                 run_strategy(snapshot())
     except ParentRequired as exc:
         exc.approved_questions = [q for q in accepted if q.id not in published_ids]

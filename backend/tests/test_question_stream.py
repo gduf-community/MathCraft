@@ -166,6 +166,29 @@ def test_gen_batch_discards_fast_model_solution_and_options(monkeypatch, qtype):
     ] if qtype == QuestionType.judge else [])
 
 
+@pytest.mark.parametrize("constraints,width", [([], 4), (["单选题四个选项，多选题五个选项"], 5)])
+def test_new_multiple_requires_final_options_before_independent_solve(monkeypatch, constraints, width):
+    tc = TypeCount(type=QuestionType.multiple, count=1)
+    params = GenerateParams(kb_id="bank", doc_id="doc", types=[tc], source_mode="new",
+                            constraints=constraints)
+    texts = ["$A$ 可逆", "$A$ 的秩为 2", "$A$ 的行列式为 0", "$A$ 的迹为 1", "$A$ 有零特征值"]
+    options = [{"label": label, "text": text} for label, text in zip("ABCDE"[:width], texts)]
+    draft = {"type": "multiple", "stem": "设 $A$ 为二阶单位矩阵，下列说法正确的是（　　）",
+             "answer": "AB", "analysis": "命题阶段的答案"}
+    replies = [json.dumps({"questions": [{**draft, "options": items}]}) for items in (
+        options[:4] if constraints else [], options,
+    )]
+    nominate = Mock(side_effect=replies)
+    monkeypatch.setattr(sdk_runtime, "run_agent", nominate)
+    candidate, = question_gen._gen_batch(tc, params, "", "", 1, [], False, None, [], "")
+    assert [option.model_dump() for option in candidate.options] == options
+    assert candidate.answer == candidate.analysis == ""
+    first, retry = nominate.call_args_list
+    if constraints:
+        assert constraints[0] in first.args[2][0]["content"]
+    assert f"需要 {width} 项" in retry.args[2][-1]["content"]
+
+
 def test_generation_refills_through_fifth_round_and_reports_zero_to_hundred(monkeypatch):
     attempts = []
     progress = []
