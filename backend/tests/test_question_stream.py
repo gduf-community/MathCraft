@@ -240,16 +240,22 @@ def test_all_model_failed_groups_raise_first_safe_error(monkeypatch: pytest.Monk
 
     def draft(_name, _instructions, messages, *_args, **_kwargs):
         if "为 blank" in messages[-1]["content"]:
-            raise question_gen.llm.LLMError("synthetic timeout with private diagnostic")
-        raise question_gen.llm.LLMError("synthetic rate limit")
+            raise llm.LLMError("synthetic timeout with private diagnostic", diagnostic=llm.ModelDiagnostic(kind="timeout"))
+        raise llm.LLMError("synthetic rate limit", diagnostic=llm.ModelDiagnostic(kind="http", http_status=429))
 
     monkeypatch.setattr(sdk_runtime, "run_agent", draft)
-    with pytest.raises(question_gen.llm.LLMError, match="^模型响应超时，请稍后重试$"):
+    observations = []
+    with llm.observe_diagnostics(lambda item, _: observations.append(item)), pytest.raises(
+        llm.LLMError, match="^模型响应超时，请稍后重试$",
+    ):
         question_gen.generate_questions(
             params, "fake.pdf", retrieve_fn=lambda _: [{"text": "fixture context"}],
             allow_partial=True, on_failure=on_failure,
         )
 
+    assert {(d.kind, d.http_status) for d in observations if d.stage == "candidate"} == {
+        ("timeout", None), ("http", 429),
+    }
     on_failure.assert_not_called()
 
 
@@ -324,8 +330,15 @@ def test_draft_missing_required_field_reports_question_output_error(
     output = json.dumps({"questions": [question]}, ensure_ascii=False)
     monkeypatch.setattr(sdk_runtime, "run_agent", Mock(return_value=output))
 
-    with pytest.raises(QuestionOutputError) as caught:
+    observations = []
+    with llm.observe_diagnostics(lambda item, _: observations.append(item)), pytest.raises(
+        QuestionOutputError,
+    ) as caught:
         _draft_questions("", [], budget=100, api_key=None)
-
+    diagnostic, = observations
+    assert diagnostic.kind == "candidate_schema" and diagnostic.format_error == "schema_mismatch"
+    assert diagnostic.response_fragment.startswith("{*:[{")
+    assert set(diagnostic.response_fragment) <= set("*{}[]:,")
+    assert "compute" not in diagnostic.model_dump_json()
     assert missing_field in caught.value.summary
     assert caught.value.raw_excerpt == output

@@ -410,8 +410,11 @@ def test_json_agent_rejects_invalid_output_without_implicit_retry(wire, text):
         return _completion(body["model"], text=text)
 
     wire(handler)
-    with pytest.raises(llm.LLMError, match=llm._INVALID_JSON):
+    with pytest.raises(llm.LLMError, match=llm._INVALID_JSON) as caught:
         sdk_runtime.run_json_agent("fixture", "Return JSON", "Solve", _user_key(_COMPATIBLE))
+    diagnostic = caught.value.diagnostic
+    assert diagnostic.client == "sdk" and diagnostic.response_fragment == text
+    assert diagnostic.format_error == ("truncated" if text == "{" else "top_level_non_object")
     assert len(calls) == 1
 
 

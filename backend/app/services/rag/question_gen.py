@@ -22,6 +22,7 @@ from pydantic import PrivateAttr, ValidationError
 from app.evaluation.question_trace import trace_stage
 from app.evaluation.capture import candidate_snapshot, capture_enabled, chunk_material, record
 from app.evaluation.schema import Material, Nomination, NominationOutcome
+from app.models.bank import RetrievalSource
 from app.schemas.question import (
     Difficulty,
     ExistingQuestion,
@@ -52,6 +53,7 @@ from app.services.rag.original_source import (
     contains_exercise_material,
     extract_source_exercises,
     matches_original,
+    names_knowledge_point,
     original_candidate_id,
     original_source_version,
     same_innovation_stem,
@@ -195,10 +197,17 @@ def is_pinned_original(provenance: QuestionProvenance | None, params: GeneratePa
                 and (version is None or (provenance.source_version or "legacy") == version))
 
 
+def is_pinned_summary(provenance: QuestionProvenance | None, params: GenerateParams) -> bool:
+    """Match a simplified parent to its published document version and chunks."""
+    return bool(provenance and provenance.source_role == "simplified" and provenance.chunk_ids
+                and provenance.document_id == params.doc_id and params.simplified_version
+                and (provenance.source_version or "legacy") == params.simplified_version)
+
+
 class QuestionOutputError(Exception):
     """生成输出不符合 Schema；summary 供重试回喂，raw_excerpt 供日志与排查。"""
 
-    def __init__(self, summary: str, raw_excerpt: str = ""):
+    def __init__(self, summary: str, raw_excerpt: str = "") -> None:
         self.summary = summary
         self.raw_excerpt = raw_excerpt
         super().__init__(summary)
@@ -326,9 +335,25 @@ def _draft_questions(
         collected = parser.extract(_schema_validate) + parser.finish(_schema_validate)
     except QuestionOutputError as exc:
         exc.raw_excerpt = raw_text[-1500:]
+        llm.observe_candidate_outcome("candidate_schema", raw=strip_output_wrapper(raw_text))
         raise
     check_cancellation(cancel_check)
     if not collected:
+        empty = False
+        content = strip_output_wrapper(raw_text)
+        parse_error = None
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+        except (ValueError, RecursionError):
+            pass  # JSON decoder size/depth limits also indicate unusable output.
+        else:
+            empty = parsed == [] or (isinstance(parsed, dict) and parsed.get("questions") == [])
+        llm.observe_candidate_outcome(
+            "no_candidates" if empty else "candidate_schema", raw=content,
+            parse_error=parse_error,
+        )
         raise QuestionOutputError("未解析出任何题目对象", raw_text[-1500:])
     return collected
 
@@ -504,7 +529,7 @@ def _gen_batch(
         if variant_source is not None:
             source_prompt_text = variant_source.prompt_text()
             extra += (
-                "\n- 根据以下指定原题改编，保留原题核心考点，按来源模式修改题面。"
+                "\n- 根据以下指定母题改编，保留母题核心考点，按来源模式修改题面。"
                 f"\n{source_prompt_text}"
             )
             if tc.type in (QuestionType.single, QuestionType.multiple):
@@ -625,6 +650,7 @@ def _gen_batch(
                 q.difficulty = difficulty
                 q.docName = doc_name
                 q.target_chapter = params.target_chapter
+                q.source_mode = params.source_mode
                 q.classification = "innovative"
                 q.provenance = None
                 q.answer = ""
@@ -727,8 +753,10 @@ def _plan_points(
         )
     except GenerationCanceled:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         check_cancellation(cancel_check)
+        if isinstance(exc, llm.LLMError):
+            llm.observe_failure(exc, "planning")
         data = {}
     check_cancellation(cancel_check)
     points: list[str] = []
@@ -800,6 +828,12 @@ def _gen_for_type(
             hits = run_checked(cancel_check, chapter_retrieve_fn, params, " ".join(query_parts))
     elif retrieve_fn is not None or params.simplified_version or not params.source_version:
         hits = run_checked(cancel_check, retrieve, " ".join(query_parts))
+    elif params.permits_knowledge_fallback and params.allow_knowledge_only and params.original_version:
+        hits = run_checked(
+            cancel_check, retrieval.retrieve_for_generation,
+            params.kb_id, " ".join(query_parts), params.doc_id, hyde_text,
+            source="original", source_version=params.original_version,
+        )
     sources = parents or []
     chapter_bounded = params.target_chapter is not None
     templates = [item for item in sources if item.kind == tc.type and item.item.reason is None]
@@ -810,18 +844,23 @@ def _gen_for_type(
             templates = templates or sources
     knowledge_only = (
         params.source_mode == "new"
+        and not params.require_parent
         and (not templates if chapter_bounded else params.allow_knowledge_only)
     )
     if knowledge_only:
         hits = [
             hit for hit in hits
-            if (hit.get("source") != "original" or chapter_bounded and hit.get("chapter_body", True))
+            if (hit.get("source") != "original" or (
+                chapter_bounded or params.permits_knowledge_fallback
+            ) and hit.get("chapter_body", True))
             and hit.get("chunk_type") not in ("question", "answer")
             and not contains_exercise_material(hit["text"], section=hit.get("section") or "")
         ]
-    scope_fallback = knowledge_only and scope and not chapter_bounded
+    scope_fallback = (knowledge_only and scope and not chapter_bounded
+                      and (not params.permits_knowledge_fallback or names_knowledge_point(scope)))
     if not hits and not sources and not attachment_context and not scope_fallback:
         if capture_failures:
+            llm.observe_candidate_outcome("no_candidates")
             return [], NO_USABLE_CANDIDATES
         raise ValueError(f"知识库中没有可参考的内容，请先上传文档（检索「{type_label}」无结果）")
     if params.variants_only and not templates:
@@ -887,9 +926,13 @@ def _gen_for_type(
                     raise
                 except Exception as exc:  # noqa: BLE001
                     check_cancellation(cancel_check)
+                    if isinstance(exc, llm.LLMError):
+                        llm.observe_failure(exc, "candidate")
                     errors.append(exc)
                     continue
                 batch_completed = True
+                if not batch:
+                    llm.observe_candidate_outcome("no_candidates")
                 for q in batch:
                     identity = question_key(q)
                     if (
@@ -922,16 +965,19 @@ def _gen_for_type(
             )
         return collected[: tc.count], None
     if errors and (capture_failures or not collected):
-        error = errors[0]
-        if capture_failures:
-            if isinstance(error, llm.LLMError):
-                if not batch_completed and all(isinstance(exc, llm.LLMError) for exc in errors):
-                    return collected, error
-                return collected, llm.friendly_error(error)
-            if isinstance(error, (ValueError, QuestionOutputError)):
-                return collected, NO_USABLE_CANDIDATES
-        if not collected:
+        for exc in errors:
+            if not isinstance(exc, (llm.LLMError, ValueError, QuestionOutputError)):
+                raise exc
+        non_model = next((exc for exc in errors if not isinstance(exc, llm.LLMError)), None)
+        error = non_model or errors[0]
+        if isinstance(error, llm.LLMError) and not batch_completed:
+            if capture_failures:
+                return collected, error
             raise error
+        if capture_failures:
+            return collected, NO_USABLE_CANDIDATES if non_model else llm.friendly_error(error)
+        if not collected and non_model is not None:
+            raise non_model
     if allow_partial:
         return collected, None
     raise ValueError(
@@ -942,13 +988,14 @@ def _gen_for_type(
 
 def _source_blocks(
     blocks: list[dict], document_id: str, source_version: str | None,
+    source: RetrievalSource = "original",
 ) -> list[dict]:
     def position(block: dict) -> int:
         value = block.get("chunk_index")
         return value if isinstance(value, int) else 0
 
     return sorted(
-        (block for block in blocks if block.get("source") == "original"
+        (block for block in blocks if block.get("source") == source
          and block.get("document_id") == document_id
          and (source_version is None or
               (block.get("source_version") or "legacy") == source_version)),
@@ -961,9 +1008,10 @@ def _read_exercises(
     cancel_check: Callable[[], None] | None,
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
+    source: RetrievalSource = "original",
 ) -> tuple[bool, list[SourceExercise]]:
-    version = original_source_version(params)
-    if version is None and params.source_version is not None:
+    version = original_source_version(params) if source == "original" else params.simplified_version
+    if version is None and (params.source_version or params.simplified_version):
         return False, []
     complete_document = False
     if params.target_chapter is not None:
@@ -973,20 +1021,20 @@ def _read_exercises(
     elif retrieve_fn is None:
         blocks = run_checked(
             cancel_check, retrieval.ordered_blocks, params.kb_id, params.doc_id,
-            source="original", **({"source_version": version} if version else {}),
+            source=source, **({"source_version": version} if version else {}),
         )
         complete_document = True
     else:
         blocks = run_checked(cancel_check, retrieve_fn, scope)
-    original_blocks = _source_blocks(blocks, params.doc_id, version)
-    if params.target_chapter is not None and len(original_blocks) != len(blocks):
+    source_blocks = _source_blocks(blocks, params.doc_id, version, source)
+    if params.target_chapter is not None and len(source_blocks) != len(blocks):
         complete_document = False
     exercise_scope = scope
     if params.target_chapter is not None and scope == params.target_chapter.title:
         exercise_scope = ""
-    return bool(original_blocks), extract_source_exercises(
-        original_blocks, exercise_scope, lambda: check_cancellation(cancel_check),
-        complete_document=complete_document,
+    return bool(source_blocks), extract_source_exercises(
+        source_blocks, exercise_scope, lambda: check_cancellation(cancel_check),
+        complete_document=complete_document, source=source,
     )
 
 
@@ -1063,12 +1111,15 @@ def chapter_evidence_matches(
         return False
     if question.provenance is None:
         return (question.classification == "innovative" and parent is None
-                and params.allow_knowledge_only)
-    if not is_pinned_original(question.provenance, params):
+                and not params.require_parent
+                and (params.allow_knowledge_only or params.permits_knowledge_fallback))
+    simplified_parent = parent is not None and is_pinned_summary(question.provenance, params)
+    if not simplified_parent and not is_pinned_original(question.provenance, params):
         return False
     _, exercises = _read_exercises(
         params, params.scope, None, cancel_check,
         chapter_original_blocks_fn=original_blocks,
+        source="simplified" if simplified_parent else "original",
     )
     for exercise in exercises:
         if exercise.item.reason or exercise.item.provenance != question.provenance:
@@ -1128,6 +1179,7 @@ def generate_questions(
     on_failure: FailureCB | None = None,
     *,
     attachment_context: str = "",
+    original_retrieve_fn: RetrieveFn | None = None,
     chapter_retrieve_fn: ChapterRetrieveFn | None = None,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
 ) -> list[Question]:
@@ -1137,7 +1189,8 @@ def generate_questions(
     - 去重集合每个 agent 独立副本：不同题型的题干天然不同，无需共享可变状态
     - 原题按题型和难度分配材料中的完整原文
     - attachment_context 作为独立参考资料传给命题规划和执行
-    - target_chapter 使用章节回调取材。原文回调同时返回是否覆盖完整文档
+    - target_chapter 使用章节回调读取已定位的原文和简化稿，按来源和版本分别验证母题
+    - original_retrieve_fn 可将原文取材限定到本轮选定的切片
     - allow_partial 配合 on_failure 时，按请求顺序报告各组可恢复的生成失败
     - 所有组的生成调用均因模型错误失败时，抛出首组的安全模型提示
     - cancel_check 在工作边界检查取消，异常在已发起线程全部结束后向调用方传播
@@ -1153,7 +1206,8 @@ def generate_questions(
     avoid_base = list(dict.fromkeys((existing_stems or []) + params.existing_stems))
     if params.source_mode == "original":
         originals = _original_questions(
-            params, doc_name, scope or params.scope, avoid_base, retrieve_fn, cancel_check,
+            params, doc_name, scope or params.scope, avoid_base, original_retrieve_fn or retrieve_fn,
+            cancel_check,
             chapter_original_blocks_fn=chapter_original_blocks_fn,
         )
         if progress_cb:
@@ -1161,34 +1215,48 @@ def generate_questions(
         return originals
 
     scope = scope or params.scope
-    knowledge_only = params.source_mode == "new" and params.allow_knowledge_only
+    knowledge_only = (params.source_mode == "new" and params.allow_knowledge_only
+                      and not params.require_parent)
     chapter_new = params.target_chapter is not None and params.source_mode == "new"
     if params.source_mode == "new" and not directive:
         directive = CREATIVE_SYSTEM_EXTRA
     if knowledge_only or (params.variants_only and params.target_chapter is None):
         attachment_context = ""
     elif params.target_chapter is not None:
-        attachment_context = verified_chapter_attachment(
-            params, attachment_context, chapter_original_blocks_fn, cancel_check,
-        )
+        try:
+            attachment_context = verified_chapter_attachment(
+                params, attachment_context, chapter_original_blocks_fn, cancel_check,
+            )
+        except ParentRequired:
+            if not params.permits_knowledge_fallback:
+                raise
+            attachment_context = ""
     parents = None
     if chapter_new or (not knowledge_only and (params.source_mode == "new" or params.requires_variant)):
         has_source, exercises = _read_exercises(
-            params, scope, retrieve_fn, cancel_check,
+            params, scope, original_retrieve_fn or retrieve_fn, cancel_check,
             chapter_original_blocks_fn=chapter_original_blocks_fn,
         )
         parents = [item for item in exercises if item.item.reason is None]
-        if chapter_new:
+        if chapter_new or params.variants_only:
             parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
-            if not parents and not knowledge_only:
-                raise ParentRequired(scope, original_unavailable=not has_source)
-        elif params.variants_only:
-            parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
-        else:
-            if params.target_chapter is None:
-                parents = [*attachment_exercises(attachment_context), *parents]
+        elif params.target_chapter is None:
+            parents = [*attachment_exercises(attachment_context), *parents]
+        kinds = {parent.kind for parent in parents}
+        missing_kinds = {group.type for group in params.types} - kinds
+        if missing_kinds and params.simplified_version and not (params.variants_only or knowledge_only):
+            _, summaries = _read_exercises(
+                params, scope, retrieve_fn, cancel_check, source="simplified",
+                chapter_original_blocks_fn=chapter_original_blocks_fn,
+            )
+            use_other_types = params.source_mode == "new" and not chapter_new and not parents
+            parents.extend(
+                item for item in summaries if (item.kind in missing_kinds or use_other_types)
+                and item.item.reason is None and is_pinned_summary(item.item.provenance, params)
+            )
             kinds = {parent.kind for parent in parents}
-            missing_parent = (not parents if params.source_mode == "new" else
+        if not (knowledge_only or params.variants_only or params.permits_knowledge_fallback):
+            missing_parent = (not parents if params.source_mode == "new" and not chapter_new else
                               any(group.type not in kinds for group in params.types))
             if missing_parent:
                 raise ParentRequired(scope, original_unavailable=not has_source)
@@ -1216,13 +1284,27 @@ def generate_questions(
 
     def run_one(idx: int, tc: TypeCount) -> tuple[list[Question], str | llm.LLMError | None]:
         check_cancellation(cancel_check)
+        group_params = params
+        group_parents = parents
+        group_context = attachment_context
+        group_directive = directive
+        can_use_other_type = params.source_mode == "new" and not chapter_new
+        has_parent = any(can_use_other_type or p.kind == tc.type for p in parents or [])
+        if params.permits_knowledge_fallback and not has_parent:
+            group_params = params.model_copy(update={
+                "source_mode": "new", "allow_knowledge_only": True,
+            })
+            group_parents = []
+            group_context = ""
+            if params.source_mode != "new":
+                group_directive = CREATIVE_SYSTEM_EXTRA + "\n" + directive
         difficulty = (tc.difficulty or params.difficulty).value
         with trace.question_stage(
             "generation", kind=tc.type.value, difficulty=difficulty,
         ) as observation, trace_stage("generation.type", count=tc.count) as details:
             result = _gen_for_type(
                 tc,
-                params,
+                group_params,
                 doc_name,
                 scope,
                 avoid_base,
@@ -1231,12 +1313,12 @@ def generate_questions(
                 hyde_text,
                 retrieve_fn=retrieve_fn,
                 report=make_report(idx),
-                directive=directive,
+                directive=group_directive,
                 difficulty_note=difficulty_note,
                 allow_partial=allow_partial,
                 capture_failures=allow_partial and on_failure is not None,
-                **({"parents": parents} if parents is not None else {}),
-                attachment_context=attachment_context,
+                **({"parents": group_parents} if group_parents is not None else {}),
+                attachment_context=group_context,
                 chapter_retrieve_fn=chapter_retrieve_fn,
                 **cancellation_kwargs(cancel_check),
             )
@@ -1266,7 +1348,8 @@ def generate_questions(
     check_cancellation(cancel_check)
     model_errors = [failure for _, failure in results if isinstance(failure, llm.LLMError)]
     if len(model_errors) == len(results):
-        raise llm.LLMError(llm.friendly_error(model_errors[0])) from None
+        first = model_errors[0]
+        raise llm.LLMError(llm.friendly_error(first), diagnostic=first.diagnostic) from None
 
     out: list[Question] = []
     for tc, (fresh, failure) in zip(params.types, results):

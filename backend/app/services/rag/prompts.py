@@ -211,7 +211,8 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高），否则 null",
   "mixed_difficulty": true/false,
   "source_mode": "original|variant_data|variant_context|new|conflict 或 null",
-  "allowed_sources": ["用户明确允许的 original|variant_data|variant_context|new；未说明时填 [\"variant_data\", \"variant_context\"]"],
+  "allowed_sources": ["用户明确允许的 original|variant_data|variant_context|new；未说明填 null"],
+  "require_parent": "明确要求必须依据母题（如根据截图题面命题）填 true，明确解除填 false，否则 null",
   "maximum_original_percent": "用户明确的原题占比上限（0 到 100 整数），未说明填 null",
   "maximum_original_count": "原题至多 N 道的非负整数上限（可为 0），未说明填 null",
   "clear_original_limits": ["本轮明确解除的 maximum_original_percent 或 maximum_original_count；未解除填 null"],
@@ -252,8 +253,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   同轮明确给出新上限时，新数值优先；0 仍是有效硬上限，不表示解除。
   原题道数和比例只写结构化字段，不在 constraints 重复，也不把解除指令写成新硬约束。
   明确改为单一来源时仅填该 source_mode；不得由历史或前端旧选择补出本轮意图。
-  用户未指定交付方式时，默认允许改数据和换背景，填写
-  allowed_sources=["variant_data", "variant_context"]，source_mode 填 null。
+  用户未指定交付方式时，allowed_sources 和 source_mode 均填 null，由执行阶段按材料选择。
 10 只用明确的知识点或章节填写 scope。用户仅说「按附件内容」或「按当前文档」时，scope 填 null。
 11 章节名仅作为普通 scope，不输出章节专用字段。每章至少、逐章配额等条件逐字保留到 constraints；
   不能擅自把每章数量变成全局总量，未明确的总量或各题型数量留空，由规划模型依据教材安排，
@@ -277,8 +277,17 @@ remove 用空列表解除整个列表字段，用 constraint_ids 精确删除文
 明确总题量写 total_count，每章至少写 minimum_per_chapter，不得把每章题量误作全局题量。
 每章必需题型用各真实章节的 quotas(minimum=1)，给出确切题型数量用 count；
 四种题型只要求整批覆盖时用 target_chapter=null 的 quotas(minimum=1)，不强迫每章都有四种。
+例如第二至第四章全新出 8 道选择题，各档一单选一多选，另两题难度自定：
+范围绑定这三章，总量 8，允许 single/multiple 和来源 new。六个题型与难度组合各设 minimum=1，
+另两道仍是选择题，由你分配到上述组合，在 allocations 中合并相同章、题型和难度的数量。
+全书每章至少一题且整批涵盖填空、选择、计算、证明时，同时保存逐章最低量与整批覆盖；
+详细答案含填空推导及选项依据，写 detailed_analysis=true。LaTeX 排版及交付 Word 等要求保留为文字约束。
 全局来源上限写 maximum_original_percent/count；每章上限写 chapter_sources，各章用真实目录 id。
 每章原题比例不能换成全局比例；允许来源与原题上限分别保存；原题比例按最终真实交付总数验收。
+未指定来源时保留空值。执行时优先按原文母题改数据或换背景，其次取简化稿完整母题，
+仍缺同题型母题时按范围内知识点创新，无需为此澄清。明确只要原题时仅允许 original。
+“全部全新命题”仅限定 allowed_sources=["new"]，可以直接按知识点出题。明确要求必须依据母题、
+指定例题或截图题面时，另设 require_parent=true。明确允许脱离母题时设为 false，未提及则保留原值。
 planning_material 已包含本任务的教材版本和已有章节，直接引用已有章的 id/title。
 search_material 用于找材料；章已知时传章节 ID。read_source 只使用 source_index 或工具结果给出的引用；
 读相邻原文时用短窗口核对首尾，简化稿位置可辅助定位，必要时查看对应 PDF 页图。附件只读本轮许可的范围。
@@ -290,7 +299,10 @@ simplified_reading_hints 是简化稿按章回链的最早和最晚原文位置�
 发现 OCR 错误只能引用本次查看过的 PDF 页并随提交附上修正，不得把未经核验的推断当作原文。
 all_chapters=true 保留用户全书语义，不要求 catalog_complete=true：可先按已定位范围安排并执行，
 reason 必须说明「已定位范围出题，尚未确认全书覆盖」及待定位部分，不得将临时章声称为全书完整目录。
-只有读取固定原文后仍无法找到有效正文或定位范围，才针对真正缺失的材料或范围窄澄清。
+固定目录或短窗口核对仍不足以定位用户指定范围时，用 scope_unresolved 提交本轮已知要求和一个具体问题。
+说明哪部分无法定位，列出有依据的章节或知识点供用户选择，也可请用户补充章名或边界。
+未核实的章节用 scope 保留原话，不虚构章节 ID。用户同意改变范围后继续同一任务，更新 scope、
+all_chapters、chapters 及受影响的逐章要求，保留其余约束并按新范围重新分配。用户坚持原范围时继续定位或请其补材料。
 固定版本和目录由服务端提供，不得自行构造。范围、来源授权或明确硬要求真实冲突时可 clarification。
 例如总量小于每章最低量或明确配额之和，说明冲突并请用户选择调整哪项，不擅自降低硬要求。
 真实语义矛盾也可提交 clarification_reason=conflicting_requirements，

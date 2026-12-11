@@ -29,6 +29,7 @@ from app.models import (
 from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.models.question import Question as SavedQuestion
+from app.schemas.model_diagnostic import RunDiagnostics
 from app.schemas.api import (
     ChatApprovalReceipt, ChatAttachmentResponse, ChatConfirmBody, ChatConfirmResponse,
     ChatHistoryMessageResponse, ChatMessageBody,
@@ -60,7 +61,7 @@ from app.services.rag import data_approvals
 from app.services.rag.conversation_context import ConversationContextManager
 from app.services.rag.data_agent import decide_operation
 from app.services.rag.intent import detect_intent
-from app.services.rag.llm import LLMError, friendly_error
+from app.services.rag.llm import LLMError, friendly_error, observe_failure
 from app.services.rag.memory import answer_casually
 from app.services.rag.modes import DEFAULT_MODE, MODES, mode_label, product_mode
 from app.services.rag.pdf_context import PdfEvidence
@@ -304,7 +305,7 @@ def _retry_input(source: ChatRequest, session: ChatSession) -> _AttachmentTurnIn
 
 def _transition_chat_ledger(
     db: Session, session_id: str, user_id: str, run_id: str, status: RunStatus,
-    *, code: RunErrorCode | None = None,
+    *, code: RunErrorCode | None = None, diagnostic: RunDiagnostics | None = None,
 ) -> None:
     """在会话事务中写入开始或无批次失败，保留台账的并发比较。"""
     row = db.get(OpsRun, run_id, populate_existing=True)
@@ -327,7 +328,10 @@ def _transition_chat_ledger(
         values.update(started_at=row.started_at or observed_at, error_code=None)
     else:
         assert code is not None
-        values.update(finished_at=observed_at, delivered_count=0, error_code=code.value)
+        values.update(
+            finished_at=observed_at, delivered_count=0, error_code=code.value,
+            model_diagnostic=diagnostic.model_dump(exclude_none=True) if diagnostic else None,
+        )
     changed = db.execute(update(OpsRun).where(
         OpsRun.run_id == run_id, OpsRun.owner_user_id == user_id,
         OpsRun.session_id == session_id, OpsRun.status == row.status,
@@ -1526,6 +1530,7 @@ def _run_message(
             try:
                 result = base_result(**get_skill(state.mode).run(ctx))
             except LLMError as exc:
+                observe_failure(exc, "chat", terminal=True)
                 failure_code = error_code(exc)
                 result = base_result(reply=friendly_error(exc))
             if result.get("generation_error") is not None:
@@ -1760,7 +1765,11 @@ def _commit_turn(
     if saved_message_id is not None:
         response.user_message = _stored_user_message(db, session_id, saved_message_id)
     if failed and failure_code is not None:
-        response.error = ChatRequestError(code=failure_code.value, message=response.reply)
+        diagnostic = run.diagnostic if run and failure_code == RunErrorCode.MODEL_ERROR else None
+        response.error = ChatRequestError(
+            code=failure_code.value, message=response.reply,
+            model_error_kind=diagnostic.terminal.kind if diagnostic and diagnostic.terminal else None,
+        )
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
         assert request is not None and request.run_id == run_id and request.status == "running"
@@ -1781,7 +1790,7 @@ def _commit_turn(
     if batch_id is None and run is not None and run.run_id is not None:
         _transition_chat_ledger(
             db, session_id, user_id, run_id, RunStatus.FAILED,
-            code=failure_code or RunErrorCode.NO_PERSISTABLE_QUESTIONS,
+            code=failure_code or RunErrorCode.NO_PERSISTABLE_QUESTIONS, diagnostic=run.diagnostic,
         )
     # 将确定的写入错误与 commit 结果不明区分；所有写入仍在同一事务中。
     db.flush()

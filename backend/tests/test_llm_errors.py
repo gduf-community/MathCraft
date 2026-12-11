@@ -76,7 +76,10 @@ def _reject(request: httpx.Request, failure: int | str) -> httpx.Response:
     if failure == "connect":
         raise httpx.ConnectError(PRIVATE_ERROR, request=request)
     assert isinstance(failure, int)
-    return httpx.Response(failure, json={"error": {"message": PRIVATE_ERROR}})
+    return httpx.Response(failure, headers={"x-request-id": PRIVATE_MARKER}, json={"error": {
+        "message": PRIVATE_ERROR, "code": PRIVATE_MARKER, "param": "model",
+        "type": "invalid_request_error", PRIVATE_MARKER: PRIVATE_ERROR,
+    }})
 
 
 @pytest.mark.parametrize("failure,expected", FAILURES)
@@ -131,7 +134,16 @@ def test_llm_creation_error_is_safely_wrapped(
 
     assert len(requests) == 1, "传输与鉴权错误不能触发 JSON 修复重试"
     assert str(caught.value) == expected
-    exposed = "".join(traceback.format_exception(caught.value)) + caplog.text
+    diagnostic = caught.value.diagnostic
+    if isinstance(failure, int):
+        assert diagnostic.http_status == failure and diagnostic.kind == "http"
+        assert diagnostic.provider_code == "other" and diagnostic.provider_param == "model"
+        assert diagnostic.provider_type == "invalid_request_error"
+        assert diagnostic.request_ref and len(diagnostic.request_ref) == 16
+        assert diagnostic.response_shape["message"] == "string"
+    else:
+        assert diagnostic.kind == ("timeout" if failure == "timeout" else "connection")
+    exposed = diagnostic.model_dump_json() + "".join(traceback.format_exception(caught.value)) + caplog.text
     for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
         assert private not in exposed
 
@@ -278,17 +290,27 @@ def test_json_repairs_output_after_budget_escalation(sdk_transport: SdkTransport
     assert MESSAGES == [{"role": "user", "content": "fake test prompt"}]
 
 
+@pytest.mark.parametrize("content,category,fragment", [
+    ('{"synthetic-private": ["sensitive {},:[]",', "truncated", "{*:[*,"),
+    ('["synthetic-private"]', "top_level_non_object", "[*]"),
+    (PRIVATE_ERROR, "invalid_syntax", "*"),
+])
 def test_json_exhaustion_keeps_fixed_parse_hint(
     sdk_transport: SdkTransport, caplog: pytest.LogCaptureFixture,
+    content: str, category: str, fragment: str,
 ) -> None:
     """非法 JSON 重试耗尽后保留解析类别，异常栈与日志不输出模型内容。"""
-    sdk_transport(lambda request: _completion(PRIVATE_ERROR))
+    sdk_transport(lambda request: _completion(content))
 
     with pytest.raises(llm.LLMError) as caught:
         llm.chat_json(MESSAGES, api_key=FAKE_KEY, retries=0)
 
     assert str(caught.value) == INVALID_JSON_ERROR
     assert llm.friendly_error(caught.value) == INVALID_JSON_ERROR
+    diagnostic = caught.value.diagnostic
+    assert diagnostic.format_error == category and diagnostic.response_fragment == fragment
+    assert diagnostic.json_error_position is not None and diagnostic.finish_reason == "stop"
+    assert "synthetic-private" not in diagnostic.model_dump_json()
     exposed = "".join(traceback.format_exception(caught.value)) + caplog.text
     for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
         assert private not in exposed

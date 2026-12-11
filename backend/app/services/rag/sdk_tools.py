@@ -206,7 +206,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             scoped, _reference = _with_document_scope(
                 state, ctx.message, ctx.session.document_id, ctx.attachment_context,
                 replace_scope=bool(
-                    payload.get("scope") and payload["scope"] != ctx.slot_state.get("scope")
+                    state.get("scope") and state["scope"] != ctx.slot_state.get("scope")
                 ),
             )
             canonical = requirements_from_state(state)
@@ -244,6 +244,12 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             if requirements.clarification and (
                 not canonical.scope and not chapter_request
                 or chapter_request and not submission_facts.get("catalog")
+                or (
+                    requirements.clarification_reason == "scope_unresolved"
+                    and submission_facts.get("catalog_loaded")
+                    and not submission_facts.get("catalog_complete")
+                    and submission_facts.get("catalog_issues")
+                )
                 or payload.get("source_mode") == "conflict"
             ):
                 payload.pop("question_plan", None)
@@ -252,7 +258,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             if proposal is None and payload.get("task_action") != "new":
                 from app.schemas.question import QuestionPlan
 
-                prior_plan = state.get("question_plan") or ctx.slot_state.get("question_plan")
+                prior_plan = state.get("question_plan")
                 if isinstance(prior_plan, dict):
                     proposal = QuestionPlan.model_validate(prior_plan)
             plan = finalize_plan(state, proposal, submission_facts)
@@ -294,7 +300,9 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 "published_count": len(published) if isinstance(published, list) else 0,
                 "active": progress.get("active") is True,
             }
-        context["task_state"] = "continuing" if (
+        if clarification := ctx.slot_state.get("planning_clarification"):
+            context["pending_clarification"] = clarification
+        context["task_state"] = "continuing" if clarification or (
             isinstance(progress, dict) and progress.get("active") is True
         ) else "new"
         context["planning_material"] = material_context()

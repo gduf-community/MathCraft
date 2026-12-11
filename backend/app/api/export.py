@@ -23,7 +23,7 @@ class ExportDocxBody(BaseModel):
     include_analysis: bool = True
     # inline=每题下方 end=文末集中
     placement: str = "inline"
-    type_order: list[QuestionType] = Field(min_length=1, max_length=6)
+    type_order: list[QuestionType] = Field(min_length=1, max_length=len(QuestionType))
     questions: list[Question] = Field(min_length=1, max_length=200)
 
 

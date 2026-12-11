@@ -151,16 +151,48 @@ def test_global_and_chapter_source_limits_are_independent():
 
 
 def test_whole_batch_required_types_do_not_require_every_type_in_every_chapter():
-    plan = _plan()
+    plan = _plan(counts=(1, 3))
+    plan.requirements.minimum_per_chapter = 1
+    plan.requirements.detailed_analysis = True
+    plan.requirements.constraints = [RequirementConstraint(id="layout", text="公式用 LaTeX 排版")]
     kinds = ["single", "blank", "compute", "proof"]
     plan.requirements.quotas = [RequirementQuota(type=kind, minimum=1) for kind in kinds]
     plan.allocations = [
-        QuestionAllocation(target_chapter=_chapter(1), type="single", difficulty="中", count=3),
-        QuestionAllocation(target_chapter=_chapter(1), type="blank", difficulty="中", count=2),
-        QuestionAllocation(target_chapter=_chapter(2), type="compute", difficulty="中", count=3),
-        QuestionAllocation(target_chapter=_chapter(2), type="proof", difficulty="中", count=2),
+        QuestionAllocation(target_chapter=_chapter(1), type="single", difficulty="中", count=1),
+        QuestionAllocation(target_chapter=_chapter(2), type="blank", difficulty="中", count=1),
+        QuestionAllocation(target_chapter=_chapter(2), type="compute", difficulty="中", count=1),
+        QuestionAllocation(target_chapter=_chapter(2), type="proof", difficulty="中", count=1),
     ]
-    assert validate_plan(plan) is plan
+    params, _ = params_from_plan({"question_plan": plan.model_dump(mode="json")}, "bank", "doc")
+    assert params.question_plan == plan and params.detailed_analysis
+    assert params.constraints == ["公式用 LaTeX 排版"]
+    plan.allocations.pop()
+    with pytest.raises(ValueError, match="最低配额"):
+        validate_plan(plan)
+
+
+def test_eight_new_choices_preserve_six_required_pairs_and_two_free_difficulties():
+    chapters = [_chapter(n) for n in (2, 3, 4)]
+    choices = [QuestionType.single, QuestionType.multiple]
+    req = QuestionRequirements(
+        chapters=chapters, total_count=8, allowed_types=choices, allowed_sources=["new"],
+        quotas=[RequirementQuota(type=kind, difficulty=level, minimum=1)
+                for level in Difficulty for kind in choices],
+    )
+    allocations = [
+        QuestionAllocation(target_chapter=chapter, type=kind, difficulty=level, count=count)
+        for chapter, level, counts in zip(chapters, Difficulty, [(2, 1), (1, 2), (1, 1)])
+        for kind, count in zip(choices, counts)
+    ]
+    plan = finalize_plan({"question_requirements": req.model_dump(mode="json")},
+                         QuestionPlan(requirements=req, reason="两道自选难度分给低档单选和中档多选。",
+                                      allocations=allocations),
+                         {"catalog": [chapter.model_dump() for chapter in chapters],
+                          "catalog_complete": True, "original_version": "v1"})
+    assert plan.total_count == 8 and plan.requirements == req
+    plan.allocations[-1].type = QuestionType.single
+    with pytest.raises(ValueError, match="最低配额"):
+        validate_plan(plan)
 
 
 def test_strict_sdk_nullable_patch_does_not_clear_unmentioned_hard_requirements():
@@ -496,6 +528,7 @@ def test_catalog_chapter_quota_without_explicit_selection_remains_unrestricted()
         "clarification_requirement_refs": ["total_count", "difficulties"],
     }),
     (QuestionRequirements(scope="导数"), False, {"clarification_reason": "material_missing"}),
+    (QuestionRequirements(scope="导数"), False, {"clarification_reason": "scope_unresolved"}),
     (QuestionRequirements(scope="导数", maximum_original_count=0, constraints=[
         RequirementConstraint(id="original-required", text="至少需要一道原题"),
     ]), True, {"clarification": "原题最多零道与至少一道原题冲突，请选择保留哪项。",

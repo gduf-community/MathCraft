@@ -30,11 +30,12 @@ from app.services.rag import (
     chapter_material, chat_flow, material_retrieval, question_gen, retrieval, sdk_tools,
 )
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
-from app.services.rag.llm import LLMError, friendly_error
+from app.services.rag.llm import LLMError, friendly_error, observe_failure
 from app.services.rag.original_source import SourceExercise, original_candidate_id
 from app.services.rag.question_gen import TYPE_LABELS, FailureCB, QuestionWithParent
 from app.services.rag.skills import ChatContext
 from app.services.rag.slots import PENDING_QUESTION_BATCH
+from app.services.rag_runtime import RuntimeSnapshot, use_snapshot
 
 QUESTION_PROGRESS = "question_progress"
 
@@ -44,6 +45,10 @@ class _ChapterEvidence:
     """One pinned, cropped chapter snapshot shared by restoration, generation and review."""
 
     materials: dict[str, chapter_material.ChapterMaterial]
+    _rankings: dict[
+        tuple[material_retrieval.MaterialScope, str, str, frozenset[str], str, RuntimeSnapshot],
+        tuple[str, ...],
+    ] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def load(cls, params: GenerateParams, check: Callable[[], None]) -> "_ChapterEvidence":
@@ -86,30 +91,58 @@ class _ChapterEvidence:
             raise ValueError("目标章节未知、材料为空或版本不匹配")
         return material
 
-    def originals(self, params: GenerateParams) -> tuple[list[dict], bool]:
-        return list(self.for_params(params).original_blocks), False
+    def exercise_blocks(self, params: GenerateParams) -> tuple[list[dict], bool]:
+        material = self.for_params(params)
+        return [*material.original_blocks, *material.simplified_blocks], False
 
     def retrieve(
         self, params: GenerateParams, query: str, check: Callable[[], None],
         selected_ids: set[str],
     ) -> list[dict]:
+        check()
         material = self.for_params(params)
         source = "simplified" if material.simplified_blocks and not selected_ids else "original"
         blocks = material.simplified_blocks if source == "simplified" else material.original_blocks
         if selected_ids:
             blocks = [block for block in blocks if block["chunk_id"] in selected_ids]
-        kwargs = material.retrieval_kwargs(source)
-        allowed = {block["chunk_id"] for block in blocks if block["chapter_indexable"]}
-        kwargs["chunk_ids"] = tuple(key for key in kwargs["chunk_ids"] if key in allowed)
-        check()
-        ranked = retrieval.hybrid_retrieve(
-            params.kb_id, query, **kwargs, cancel_check=check,
-        )["reranked"] if kwargs["chunk_ids"] else []
         by_id = {block["chunk_id"]: block for block in blocks if block["chapter_indexable"]}
-        hits = [by_id[hit["chunk_id"]] for hit in ranked if hit.get("chunk_id") in by_id]
-        cropped = [block for block in blocks if not block["chapter_indexable"]]
+        version = material.simplified_version if source == "simplified" else material.original_version
+        pending_key = None
+        ranked: tuple[str, ...] = ()
+        if by_id:
+            with use_snapshot() as snapshot:
+                scope = material_retrieval.MaterialScope(
+                    params.kb_id, material.document_id,
+                    material.original_version, material.simplified_version,
+                )
+                key = (scope, material.chapter.id, source, frozenset(selected_ids),
+                       query, snapshot)
+                cached = self._rankings.get(key)
+                if cached is not None:
+                    ranked = cached
+                else:
+                    result = retrieval.hybrid_retrieve(
+                        params.kb_id, query, document_id=params.doc_id, source=source,
+                        version=version, chunk_ids=tuple(by_id), cancel_check=check,
+                    )
+                    ranked = tuple(hit["chunk_id"] for hit in result["reranked"]
+                                   if hit["chunk_id"] in by_id)
+                    if (version and ranked and not result["recall_incomplete"]
+                            and result["rerank_outcome"] == "applied"):
+                        pending_key = key
         check()
-        return (cropped + hits + [block for block in blocks if block not in hits + cropped])[:8]
+        visible = retrieval.visible_chunk_ids(
+            params.kb_id, params.doc_id, {block["chunk_id"] for block in blocks},
+            source=source, version=version,
+        )
+        hits = [by_id[cid] for cid in ranked]
+        cropped = [block for block in blocks if not block["chapter_indexable"]]
+        remaining = [block for cid, block in by_id.items() if cid not in ranked]
+        output = [block for block in cropped + hits + remaining if block["chunk_id"] in visible][:8]
+        check()
+        if pending_key is not None and visible.issuperset(ranked):
+            self._rankings[pending_key] = ranked
+        return deepcopy(output)
 
 
 class PendingCandidate(BaseModel):
@@ -127,12 +160,15 @@ class PendingCandidate(BaseModel):
         question = self.question
         if question.source_mode is None:
             return None
+        if params.require_parent and question.source_mode == "new" and self.parent is None:
+            return None
         provenance = question.provenance
         if self.parent is not None and self.parent.item.provenance != provenance:
             return None
         if provenance is not None:
-            if (params.original_version is None or not provenance.chunk_ids
-                    or not question_gen.is_pinned_original(provenance, params)):
+            original = params.original_version and question_gen.is_pinned_original(provenance, params)
+            summary = self.parent is not None and question_gen.is_pinned_summary(provenance, params)
+            if not provenance.chunk_ids or not (original or summary):
                 return None
         elif self.parent is not None:
             if not same_attachment_material:
@@ -266,6 +302,10 @@ def _task_signature(
     ctx: ChatContext, params: GenerateParams, slots: dict, directive: str, material: str,
 ) -> str:
     task = params.model_dump(mode="json")
+    if not params.require_parent:
+        task.pop("require_parent")
+    if params.question_plan is not None and not params.question_plan.requirements.require_parent:
+        task["question_plan"]["requirements"].pop("require_parent")
     task["existing_questions"] = [q.model_dump(mode="json") for q in params.existing_questions]
     payload = {
         "user": ctx.user.id, "session": ctx.session.id, "task": task,
@@ -285,6 +325,8 @@ def _content_signature(
         "types", "existing_stems", "existing_questions", "question_plan",
         "original_shortage_choice",
     })
+    if not params.require_parent:
+        task.pop("require_parent")
     if params.question_plan is not None:
         for key in ("difficulty", "source_mode", "allowed_sources"):
             task.pop(key, None)
@@ -292,6 +334,8 @@ def _content_signature(
         directive = ""
         task["image_note"] = slots.get("image_note")
         requirements = params.question_plan.requirements.model_dump(mode="json")
+        if not params.question_plan.requirements.require_parent:
+            requirements.pop("require_parent")
         for key in ("total_count", "minimum_per_chapter"):
             requirements.pop(key, None)
         for quota in requirements.get("quotas", []):
@@ -368,7 +412,7 @@ def approve_candidates(
 
     def chapter_originals(round_params: GenerateParams) -> tuple[list[dict], bool]:
         cancel_check()
-        return evidence.originals(round_params)
+        return evidence.exercise_blocks(round_params)
 
     def chapter_retrieve(round_params: GenerateParams, query: str) -> list[dict]:
         return evidence.retrieve(
@@ -474,7 +518,7 @@ def approve_candidates(
             difficulty_note=difficulty_note, existing_stems=stems, api_key=api_key,
             directive=directive, progress_cb=report, cancel_check=cancel_check,
             allow_partial=True, on_failure=on_failure,
-            retrieve_fn=selected_blocks if selected else None,
+            original_retrieve_fn=selected_blocks if selected else None,
             attachment_context=attachment_context,
             chapter_retrieve_fn=chapter_retrieve,
             chapter_original_blocks_fn=chapter_originals,
@@ -646,6 +690,7 @@ def _prepare_question_turn(
     except chat_flow.NeedConfirmError as exc:
         result = chat_flow.original_shortage_result(ctx.slot_state, exc)
     except LLMError as exc:
+        observe_failure(exc, "question_turn", terminal=True)
         return PreparedQuestionTurn(
             friendly_error(exc), ctx.slot_state, False, generation_params,
             failure_code=error_code(exc),
@@ -723,7 +768,7 @@ def _prepare_question_turn(
             return None
         return candidate.restore(
             candidate_params, same_attachment_material=same_material,
-            chapter_original_blocks_fn=evidence.originals,
+            chapter_original_blocks_fn=evidence.exercise_blocks,
         )
 
     published: list[Question] = []
@@ -734,7 +779,7 @@ def _prepare_question_turn(
                 same_attachment_material=(
                     attachment_fingerprint is not None
                     and progress_state.attachment_fingerprint == attachment_fingerprint
-                ), chapter_original_blocks_fn=evidence.originals,
+                ), chapter_original_blocks_fn=evidence.exercise_blocks,
             )
     else:
         progress_state.published_questions = []
@@ -837,6 +882,8 @@ def _prepare_question_turn(
                 if QUESTION_PROGRESS in prepared.slots:
                     prior_slots[QUESTION_PROGRESS] = prepared.slots[QUESTION_PROGRESS]
                 prepared.slots = prior_slots
+            if isinstance(exc, LLMError):
+                observe_failure(exc, "question_turn", terminal=True)
             prepared.reply = friendly_error(exc)
         return prepared
 

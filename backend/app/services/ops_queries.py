@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db import Base
+from app.schemas.model_diagnostic import RunDiagnostics
 from app.schemas.ops import (
     OpsFilters, OpsOverview, OpsPage, OpsRun, OpsRunDetail, OpsRuns, OpsRunsQuery,
     OpsStatusCounts, OpsWindow,
@@ -146,9 +147,21 @@ class OpsQueryService:
     def get_run(self, run_id: str, now: datetime) -> OpsRunDetail | None:
         """按主键读取摘要，不进行时间窗口过滤或正文关联查询。"""
         with self.db.no_autoflush, _query_boundary():
-            statement = select(*(self.table.c[name] for name in RUN_FIELDS)).where(
+            fields = [self.table.c[name] for name in RUN_FIELDS]
+            if "model_diagnostic" not in self.table.c:
+                raise OpsDataUnavailable("ops_runs diagnostic column is missing")
+            fields.append(self.table.c.model_diagnostic)
+            statement = select(*fields).where(
                 self.table.c.run_id == run_id,
             )
             with _result_boundary():
                 row = self.db.execute(statement).mappings().one_or_none()
-            return None if row is None else OpsRunDetail(generated_at=now, run=self._run(row))
+            if row is None:
+                return None
+            payload = row["model_diagnostic"]
+            report = RunDiagnostics.model_validate(payload) if payload is not None else None
+            return OpsRunDetail(
+                generated_at=now, run=self._run(row), model_diagnostic=report.terminal if report else None,
+                model_observations=report.observations if report else [],
+                diagnostics_truncated=report.truncated if report else False,
+            )

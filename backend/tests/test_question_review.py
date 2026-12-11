@@ -11,7 +11,7 @@ from app.db import SessionLocal, Base, engine
 from app.schemas.question import Difficulty, GenerateParams, OptionItem, Question, QuestionType, TypeCount
 from app.services.generation_cancellation import GenerationCanceled
 from app.services import latex_utils, question_review
-from app.services.rag import question_gen, sdk_runtime, sdk_validation_tools
+from app.services.rag import question_gen, sdk_validation_tools
 from app.services.question_review import review_questions as real_review
 
 _REAL_EMBED_TEXTS = question_review.embeddings.embed_texts
@@ -191,8 +191,8 @@ def test_cross_tier_reviews_require_a_majority(monkeypatch, third_score, expecte
 
 
 @pytest.mark.parametrize("shadow_tier", ["低", "不可用"])
-def test_trial_difficulty_only_sees_exam_content_and_cannot_reject(monkeypatch, shadow_tier):
-    question = _q("求导。", QuestionType.compute)
+def test_trial_difficulty_only_sees_exam_content_and_cannot_reject(db, monkeypatch, shadow_tier):
+    question = _q("说明导数的定义。", QuestionType.essay)
     question.analysis = "成品解析。"
     independent = question_review._SolveResult(
         question_review.SolveStatus.SOLVED, evidence="独立求解证据。", answer="A",
@@ -204,17 +204,24 @@ def test_trial_difficulty_only_sees_exam_content_and_cannot_reject(monkeypatch, 
     inputs = []
 
     def blind_reply(messages, *_a, **_k):
-        inputs.append(json.loads(messages[-1]["content"]))
+        inputs.append(json.loads(messages[1]["content"]))
         if shadow_tier == "不可用":
-            raise ValueError("模拟试行评审失败")
+            raise question_review.llm.LLMError("模拟试行评审不可用")
         return {"tier": shadow_tier, "evidence": "直接应用求导公式。"}
 
     monkeypatch.setattr(question_review, "_chat_json_low", blind_reply)
 
-    assert question_review._accept_candidate(question, independent, "导数", None, None) is None
-    assert inputs == [{"type": "compute", "stem": "求导。", "options": [], "scope": "导数"}]
-    assert question.difficultyScore == 3.57
-    assert question.difficultyReview["shadow"]["tier"] == shadow_tier
+    monkeypatch.setattr(question_review, "_ask_answer", lambda *_a, **_k: independent)
+    params = _candidate_params((question.type, question.difficulty))
+    accepted, _ = real_review(
+        db, "u", [question], params, "doc.md", None, deduplicate=False, difficulty_shadow=True,
+    )
+    reviewed, = accepted
+    assert inputs == [
+        {"type": "essay", "stem": question.stem, "options": [], "scope": params.scope},
+    ]
+    assert reviewed.difficultyScore == 3.57
+    assert reviewed.difficultyReview["shadow"]["tier"] == shadow_tier
 
 
 def test_repair_then_accept(db, monkeypatch):
@@ -1223,21 +1230,9 @@ def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
 
 
 @pytest.mark.usefixtures("symbolic_result_budget")
-@pytest.mark.parametrize("tool_available", [True, False])
 def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_options(
-    db, monkeypatch, sdk_model, tool_available,
+    db, monkeypatch, sdk_model,
 ):
-    run_agent = sdk_runtime.run_agent
-    tool_requests = []
-
-    def run_symbolic_agent(name, *args, **kwargs):
-        if name == "question_symbolic_verification":
-            tool_requests.append(name)
-            if not tool_available:
-                raise question_review.llm.LLMError("Provider rejected the requested tool")
-        return run_agent(name, *args, **kwargs)
-
-    monkeypatch.setattr(sdk_runtime, "run_agent", run_symbolic_agent)
     computation = Question(
         type=QuestionType.compute, difficulty=Difficulty.low, stem="计算 $0.1+0.2$ 的值。",
     )
@@ -1279,40 +1274,21 @@ def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_option
     )
     assert stats.solved == 1
     assert stats.rejections == {choice_key: {"选项不合格": 1}}
-    assert 2 <= len(tool_requests) <= 3  # A rejected candidate may be repaired once.
-    symbol_calls = [call for call in sdk_model.calls if call.tools == ("verify_question_symbolically",)]
-    assert len(symbol_calls) == (len(tool_requests) if tool_available else 0)
+    assert all("verify_question_symbolically" not in call.tools for call in sdk_model.calls)
 
 
-@pytest.mark.parametrize("canceled", [False, True])
-def test_symbolic_tool_refusal_falls_back_once_unless_canceled(monkeypatch, canceled):
-    sdk_attempted = False
-    calculations = []
+def test_local_symbolic_cancellation_stops_before_worker(monkeypatch):
+    from app.services import question_symbolic
 
-    def refuse(*args, **kwargs):
-        nonlocal sdk_attempted
-        sdk_attempted = True
-        raise question_review.llm.LLMError("Provider refused the tool")
+    def cancel():
+        raise GenerationCanceled
 
-    def check():
-        if sdk_attempted and canceled:
-            raise GenerationCanceled
+    def unexpected_worker(*args):
+        pytest.fail("取消后仍启动符号验算进程")
 
-    def exact(stem, kind, cancel_check):
-        calculations.append((stem, kind))
-        return sdk_validation_tools.SymbolicResult("solved", "3")
-
-    monkeypatch.setattr(sdk_runtime, "run_agent", refuse)
-    monkeypatch.setattr(sdk_validation_tools, "solve_symbolic", exact)
-    stem = "计算 $1+2$ 的值。"
-    if canceled:
-        with pytest.raises(GenerationCanceled):
-            sdk_validation_tools.solve_with_symbolic_tool(stem, "compute", None, check)
-        assert calculations == []
-    else:
-        evidence = sdk_validation_tools.solve_with_symbolic_tool(stem, "compute", None, check)
-        assert evidence.answer == "3"
-        assert calculations == [(stem, "compute")]
+    monkeypatch.setattr(question_symbolic, "_run", unexpected_worker)
+    with pytest.raises(GenerationCanceled):
+        sdk_validation_tools.solve_candidate_symbolically("计算 $1+2$ 的值。", "compute", cancel)
 
 
 @pytest.mark.parametrize("has_defect", [True, False])

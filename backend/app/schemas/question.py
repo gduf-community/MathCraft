@@ -218,6 +218,7 @@ class QuestionRequirements(BaseModel):
     difficulties: list[Difficulty] | None = Field(default=None, min_length=1)
     difficulty_weights: list[DifficultyWeight] = Field(default_factory=list)
     allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    require_parent: bool = False
     maximum_original_percent: int | None = Field(default=None, ge=0, le=100, strict=True)
     maximum_original_count: int | None = Field(default=None, ge=0, strict=True)
     chapter_sources: list[ChapterSourceRequirement] = Field(default_factory=list)
@@ -238,6 +239,7 @@ class QuestionRequirementsPatch(BaseModel):
     difficulties: list[Difficulty] | None = None
     difficulty_weights: list[DifficultyWeight] | None = None
     allowed_sources: list[SourceMode] | None = None
+    require_parent: bool | None = None
     maximum_original_percent: int | None = Field(default=None, ge=0, le=100, strict=True)
     maximum_original_count: int | None = Field(default=None, ge=0, strict=True)
     chapter_sources: list[ChapterSourceRequirement] | None = None
@@ -434,6 +436,7 @@ class QuestionRequest(BaseModel):
         "original", "variant_data", "variant_context", "new", "conflict"
     ] | None = None
     allowed_sources: list[SourceMode] | None = Field(default=None, min_length=1)
+    require_parent: bool | None = None
     maximum_original_percent: int | None = Field(default=None, ge=0, le=100)
     maximum_original_count: int | None = Field(default=None, ge=0)
     clear_original_limits: list[Literal[
@@ -471,6 +474,7 @@ class GenerateParams(BaseModel):
     maximum_original_count: int | None = Field(default=None, ge=0)
     constraints: list[str] = Field(default_factory=list)
     allow_knowledge_only: bool = False
+    require_parent: bool = False
     original_shortage_choice: OriginalShortageChoice | None = None
     source_version: str | None = None
     original_version: str | None = None
@@ -486,6 +490,12 @@ class GenerateParams(BaseModel):
     detailed_analysis: bool = False
     target_chapter: ChapterReference | None = None
     question_plan: QuestionPlan | None = None
+
+    @property
+    def permits_knowledge_fallback(self) -> bool:
+        """Allow topic-based innovation when the request permits it without a parent."""
+        return (not self.variants_only and not self.require_parent
+                and "new" in (self.allowed_sources or [self.source_mode]))
 
     @property
     def requires_variant(self) -> bool:

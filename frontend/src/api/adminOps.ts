@@ -1,7 +1,7 @@
 /** V2 只读查询；复用认证会话，外部响应从 unknown 逐项校验。 */
-import { opsEntrypoints, opsErrorCodes, opsStatuses } from '../types/ops'
+import { opsDiagnosticValues, opsEntrypoints, opsErrorCodes, opsStatuses } from '../types/ops'
 import type {
-  OpsClient, OpsMeta, OpsOverview, OpsQuery, OpsRun, OpsRunDetail, OpsRuns, OpsWindow,
+  OpsClient, OpsMeta, OpsModelDiagnostic, OpsOverview, OpsQuery, OpsRun, OpsRunDetail, OpsRuns, OpsWindow,
 } from '../types/ops'
 import { ApiError, request } from './session'
 
@@ -86,9 +86,59 @@ export function parseOpsRuns(value: unknown): OpsRuns {
   return { ...meta(item), window: windowValue(item.window), items,
     page: { limit, offset, has_more: page.has_more } }
 }
+function optionalChoice<T extends string>(value: unknown, options: readonly T[]): T | null {
+  return value == null ? null : choice(value, options)
+}
+
+function fingerprint(value: unknown): string | null {
+  if (value == null) return null
+  return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value) ? value : invalid()
+}
+
+function maskedFragment(value: unknown): string | null {
+  if (value == null) return null
+  if (typeof value !== 'string' || value.length > 96
+    || [...value].some(character => !'{}[]:,*'.includes(character))) return invalid()
+  return value
+}
+
+function modelDiagnostic(value: unknown): OpsModelDiagnostic | null {
+  if (value == null) return null
+  const item = object(value)
+  const { kind, stage, client, source, provider, shapeField, shapeType, finish } = opsDiagnosticValues
+  const shape = item.response_shape === undefined ? {} : object(item.response_shape)
+  const responseShape: OpsModelDiagnostic['response_shape'] = {}
+  for (const key of shapeField) {
+    if (key in shape) responseShape[key] = choice(shape[key], shapeType)
+  }
+  const fallback = item.fallback === undefined ? false : item.fallback
+  if (typeof fallback !== 'boolean') return invalid()
+  return {
+    kind: choice(item.kind, kind), stage: optionalChoice(item.stage, stage),
+    client: optionalChoice(item.client, client), source: optionalChoice(item.source, source),
+    model_ref: fingerprint(item.model_ref), request_ref: fingerprint(item.request_ref), fallback,
+    http_status: item.http_status == null ? null : integer(item.http_status, 100, 599),
+    provider_code: optionalChoice(item.provider_code, provider),
+    provider_type: optionalChoice(item.provider_type, provider),
+    provider_param: optionalChoice(item.provider_param, provider),
+    response_shape: responseShape, finish_reason: optionalChoice(item.finish_reason, finish),
+    response_fragment: maskedFragment(item.response_fragment),
+    json_error_position: item.json_error_position == null ? null : integer(item.json_error_position),
+    format_error: optionalChoice(item.format_error, opsDiagnosticValues.formatError),
+  }
+}
+
 export function parseOpsRunDetail(value: unknown): OpsRunDetail {
   const item = object(value)
-  return { ...meta(item), run: parseOpsRun(item.run) }
+  const observations = item.model_observations ?? []
+  if (!Array.isArray(observations) || observations.length > 8) return invalid()
+  const truncated = item.diagnostics_truncated ?? false
+  if (typeof truncated !== 'boolean') return invalid()
+  return {
+    ...meta(item), run: parseOpsRun(item.run), model_diagnostic: modelDiagnostic(item.model_diagnostic),
+    model_observations: observations.map(value => modelDiagnostic(value) ?? invalid()),
+    diagnostics_truncated: truncated,
+  }
 }
 
 function queryString(query: OpsQuery): string {

@@ -626,7 +626,8 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
         with Image.open(io.BytesIO(base64.b64decode(data.split(",", 1)[1]))) as received:
             assert received.convert("RGB").tobytes() == image.tobytes()
         result = {"types": [{"type": "blank", "count": 1}], "difficulty": "低",
-                  "scope": "加法", "image_note": "一道加法填空题", "source_mode": mode}
+                  "scope": "加法", "image_note": "一道加法填空题", "source_mode": mode,
+                  "require_parent": True}
         if transcribed:
             result["image_exercise"] = stem
         return {"requirements": result}

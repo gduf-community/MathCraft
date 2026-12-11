@@ -155,6 +155,7 @@ def test_error_codes_never_echo_arbitrary_recorded_strings(ledger, code, expecte
 @pytest.mark.parametrize("changes", [
     {"status": "not-a-valid-status"}, {"accepted_at": None},
     {"entrypoint": "old-sdk"}, {"delivered_count": -1}, {"requested_count": 0},
+    {"model_diagnostic": {"observations": [{"kind": "http", "response_fragment": "secret"}]}},
 ])
 def test_incompatible_rows_are_unavailable_not_invented_facts(ledger, changes):
     seed(ledger, run_row(**changes))

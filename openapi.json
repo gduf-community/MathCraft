@@ -1499,8 +1499,8 @@
         "tags": [
           "admin-ops"
         ],
-        "summary": "查询运行基本详情",
-        "description": "只返回运行摘要及业务标识，不返回题目、对话、追踪正文或模型配置。",
+        "summary": "查询运行详情与模型诊断",
+        "description": "返回运行摘要和有限的模型失败诊断，供管理员按阶段排查。",
         "operationId": "run_detail_api_admin_ops_runs__run_id__get",
         "parameters": [
           {
@@ -10301,6 +10301,31 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "model_error_kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "model_error",
+                  "http",
+                  "timeout",
+                  "connection",
+                  "invalid_json",
+                  "context_limit",
+                  "candidate_schema",
+                  "no_candidates",
+                  "missing_key",
+                  "image_unsupported",
+                  "invalid_termination",
+                  "turn_budget_exceeded"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Error Kind"
           }
         },
         "type": "object",
@@ -11400,7 +11425,7 @@
               "$ref": "#/components/schemas/QuestionType"
             },
             "type": "array",
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 1,
             "title": "Type Order"
           },
@@ -11751,6 +11776,310 @@
         ],
         "title": "MineruTestResult",
         "description": "连接和鉴权成功后返回 MinerU 限制。"
+      },
+      "ModelDiagnostic": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "model_error",
+              "http",
+              "timeout",
+              "connection",
+              "invalid_json",
+              "context_limit",
+              "candidate_schema",
+              "no_candidates",
+              "missing_key",
+              "image_unsupported",
+              "invalid_termination",
+              "turn_budget_exceeded"
+            ],
+            "title": "Kind"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "planning",
+                  "candidate",
+                  "refill",
+                  "question_turn",
+                  "chat",
+                  "execution"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "client": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sdk",
+                  "llm"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "personal",
+                  "platform",
+                  "deployment"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "model_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 16,
+                "pattern": "^[0-9a-f]{16}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Ref"
+          },
+          "fallback": {
+            "type": "boolean",
+            "title": "Fallback",
+            "default": false
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 599.0,
+                "minimum": 100.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "request_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 16,
+                "pattern": "^[0-9a-f]{16}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Ref"
+          },
+          "provider_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Code"
+          },
+          "provider_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Type"
+          },
+          "provider_param": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Param"
+          },
+          "response_shape": {
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "object",
+                "array",
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "enum": [
+                "error",
+                "message",
+                "code",
+                "type",
+                "param",
+                "content"
+              ]
+            },
+            "type": "object",
+            "title": "Response Shape"
+          },
+          "response_fragment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 96,
+                "pattern": "^[{}\\[\\]:,*]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Fragment"
+          },
+          "format_error": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "truncated",
+                  "invalid_syntax",
+                  "top_level_non_object",
+                  "schema_mismatch",
+                  "empty_candidates"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Format Error"
+          },
+          "json_error_position": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Json Error Position"
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "stop",
+                  "length",
+                  "tool_calls",
+                  "content_filter",
+                  "function_call"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finish Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "title": "ModelDiagnostic",
+        "description": "Only closed vocabularies, bounded numbers and fingerprints cross the SQL boundary."
       },
       "ModelSettingsBody": {
         "properties": {
@@ -12253,6 +12582,29 @@
           },
           "run": {
             "$ref": "#/components/schemas/OpsRun"
+          },
+          "model_diagnostic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_observations": {
+            "items": {
+              "$ref": "#/components/schemas/ModelDiagnostic"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Model Observations"
+          },
+          "diagnostics_truncated": {
+            "type": "boolean",
+            "title": "Diagnostics Truncated",
+            "default": false
           }
         },
         "additionalProperties": false,

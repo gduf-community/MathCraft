@@ -4,6 +4,7 @@
   dense_top_k=20, sparse_top_k=20, fused_top_k=12, rerank_top_k=6, rrf_k=60
 重排失败降级为融合顺序；稀疏为空只走向量；稠密为空只走稀疏；双空返回空。
 """
+import json
 import re
 from collections.abc import Callable, Collection
 from typing import TypedDict
@@ -101,6 +102,26 @@ def _fetch_chunks(
             rows = db.execute(statement, {**params, "chunk_ids": batch}).mappings()
             chunks.update((row["chunk_id"], dict(row)) for row in rows)
     return chunks
+
+
+def visible_chunk_ids(
+    bank_id: str, document_id: str, chunk_ids: Collection[str], *,
+    source: RetrievalSource, version: str | None,
+) -> set[str]:
+    """按当前 SQL 可见性复核快照中的切片，包括章界上已裁剪的切片。"""
+    if not chunk_ids:
+        return set()
+    query = (
+        "SELECT c.id FROM document_chunks c JOIN documents d ON d.id = c.document_id "
+        "AND d.bank_id = c.bank_id WHERE c.bank_id = :bank_id AND d.id = :document_id "
+        "AND c.id IN (SELECT value FROM json_each(:chunk_ids)) AND "
+        + fts.source_visibility(source, version)
+    )
+    with SessionLocal() as db:
+        return set(db.execute(sql_text(query), {
+            "bank_id": bank_id, "document_id": document_id, "version": version,
+            "chunk_ids": json.dumps(list(chunk_ids)),
+        }).scalars())
 
 
 def ordered_blocks(
@@ -355,6 +376,7 @@ def hybrid_retrieve(
             "sparse": [{"chunk_id": cid, "bm25": s, **chunk_map.get(cid, {})} for cid, s in sparse_hits],
             "fused": [{**chunk_map.get(f["chunk_id"], {}), "rrf": f["rrf"]} for f in fused if f["chunk_id"] in chunk_map],
             "reranked": reranked,
+            "rerank_outcome": rerank_state,
             "recall_incomplete": dense_failed or sparse_failed or bool(
                 fused and not skip_rerank and not reranked
             ),

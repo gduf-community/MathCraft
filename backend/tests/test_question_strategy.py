@@ -54,7 +54,7 @@ def test_agent_uses_actual_rejection_and_deficit_before_generating(sdk_model):
     assert groups[0].missing == 0
     assert feedback[0]["candidate_rejections"] == {rejected.id: "题设不足"}
     assert feedback[0]["missing"] == 1
-    assert feedback[1]["approved"][0]["id"] == replacement.id
+    assert len(feedback) == 1
 
 
 @pytest.mark.parametrize("first_count", [0, 1])

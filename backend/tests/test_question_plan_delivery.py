@@ -94,16 +94,20 @@ DELIVER = ("question_strategy_step", {"decision": {"action": "deliver"}})
 
 def test_chapters_share_strategy_but_count_only_actual_tagged_candidates(sdk_model, monkeypatch):
     params = _params([_allocation(FIRST), _allocation(SECOND)])
+    params.question_plan.requirements.allowed_sources = None
+    params, _ = params_from_plan({"question_plan": params.question_plan.model_dump()}, "bank", "doc")
     seen = []
     _script(sdk_model, monkeypatch, [_generate(FIRST), DELIVER])
 
     def review(pool, pending, *_):
         seen.append((pending.target_chapter, pending.scope))
+        assert pending.source_mode == "new"
         assert all(q.target_chapter == pending.target_chapter for q in pool)
         return _accept(pool)
 
     def generate(pending, *_):
         assert pending.target_chapter == FIRST and pending.scope == FIRST.title
+        assert pending.source_mode == "variant_data" and pending.permits_knowledge_fallback
         return [_question("first-result", FIRST)]
 
     questions, stats, groups = review_with_refill(
@@ -262,7 +266,7 @@ def test_reallocation_uses_chapter_grants_without_borrowing_other_chapter_permis
     assert states[3]["groups"][0]["remaining_generations"] == 2
     assert all(state["error"] for state in states[4:6])
     assert all(state["groups"][0]["remaining_generations"] == 2 for state in states[4:6])
-    assert states[-1]["groups"][0]["remaining_generations"] == 1
+    assert len(states) == 6  # 达到配额后直接交付。
     assert params.allowed_sources == ["new"] and params.source_mode == "new"
     assert params.question_plan.allocations == revised
     assert params.question_plan.requirements.model_dump(mode="json") == requirements

@@ -116,7 +116,7 @@ def run_creative(ctx: ChatContext) -> dict:
 
 def run_qa(ctx: ChatContext) -> dict:
     """知识答疑：检索当前文档作答，取消穿透所有降级分支交给运行控制器。"""
-    from app.services.rag.llm import LLMError, friendly_error
+    from app.services.rag.llm import LLMError, friendly_error, observe_failure
     from app.services.rag.qa import answer_question
     from app.services.rag.sdk_tools import material_tools
     from app.services.rag import material_retrieval, pdf_context
@@ -158,6 +158,7 @@ def run_qa(ctx: ChatContext) -> dict:
     except GenerationCanceled as exc:
         raise ChatCanceled() from exc
     except LLMError as exc:
+        observe_failure(exc, "chat", terminal=True)
         return {"reply": friendly_error(exc), "done": False,
                 "generation_error": RunErrorCode.MODEL_ERROR}
     except Exception:  # noqa: BLE001  答疑链路保持整段可用，不把内部异常抛给前端

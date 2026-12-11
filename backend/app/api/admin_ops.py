@@ -75,14 +75,14 @@ def runs(
 
 
 @router.get(
-    "/runs/{run_id}", response_model=OpsRunDetail, summary="查询运行基本详情",
+    "/runs/{run_id}", response_model=OpsRunDetail, summary="查询运行详情与模型诊断",
     responses={404: {"model": ErrorResponse, "description": "OPS_RUN_NOT_FOUND；运行记录不存在"}},
 )
 def run_detail(
     run_id: Annotated[OpsId, Path()], response: Response,
     service: Annotated[OpsQueryService, Depends(get_ops_queries)],
 ) -> OpsRunDetail:
-    """只返回运行摘要及业务标识，不返回题目、对话、追踪正文或模型配置。"""
+    """返回运行摘要和有限的模型失败诊断，供管理员按阶段排查。"""
     response.headers["Cache-Control"] = "no-store"
     with _safe_query():
         result = service.get_run(run_id, datetime.now(timezone.utc))

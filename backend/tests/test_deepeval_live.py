@@ -103,7 +103,9 @@ def test_live_evaluation_ingests_searches_generates_and_retains_case_failures(
     assert text not in stages.getvalue()
     stage_file = tmp_path / "stages.jsonl"
     stage_file.write_text(stages.getvalue(), encoding="utf-8")
-    assert summarize_stages(stage_file)["decisions"]["summary"]["committed"] == 1
+    stage_report = summarize_stages(stage_file)
+    assert stage_report["decisions"]["summary"]["committed"] == 1
+    assert stage_report["stage_duration_ms"]["run"]["calls"] >= 1
 
     report = evaluate(EvaluationDataset(version=1, cases=captured), None, None)
     summary = summarize_run(report, runs)
@@ -112,6 +114,20 @@ def test_live_evaluation_ingests_searches_generates_and_retains_case_failures(
     assert summary["delivery"]["groups"][0]["delivered"] == 1
     assert summary["deepeval"]["question_correctness"]["skipped"] == 1
     assert summary["deepeval"]["answer_detailedness"]["skipped"] == 1
+
+
+def test_latency_counts_time_spent_on_failed_generation():
+    report = {"cases": [{"id": "batch", "kind": "generation", "questions": [{}, {}]}]}
+    runs = [
+        {"id": "batch", "kind": "generation", "status": "captured", "elapsed_ms": 120_000},
+        {"id": "empty", "kind": "generation", "status": "failed", "elapsed_ms": 60_001},
+        {"id": "qa", "kind": "qa", "status": "captured", "elapsed_ms": 10_000},
+    ]
+    latency = summarize_run(report, runs)["generation_latency"]
+    assert latency["seconds_per_question"] == 90.0005
+    assert latency["within_target"] is False
+    assert latency["zero_delivery_cases"] == 1
+    assert summarize_run(None, runs)["generation_latency"]["within_target"] is None
 
 
 def test_delivery_audit_checks_chapter_counts_sources_types_and_answers():

@@ -7,7 +7,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 import pytest
-from sqlalchemy import CheckConstraint, create_engine, event, inspect, select, text
+from sqlalchemy import CheckConstraint, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
@@ -79,7 +79,7 @@ def test_upgrade_preserves_all_existing_tables_rows_and_does_not_backfill(histor
     command.upgrade(config, OPS_REVISION)
     assert historical_rows(engine) == before
     with engine.connect() as connection:
-        assert connection.execute(select(OpsRun)).all() == []
+        assert connection.execute(text("SELECT * FROM ops_runs")).all() == []
         assert connection.execute(text(
             "SELECT version_num FROM alembic_version"
         )).scalars().all() == [OPS_REVISION]
@@ -94,17 +94,17 @@ def test_nonempty_ledger_downgrade_preserves_history_and_revision(historical_dat
     command.upgrade(config, OPS_REVISION)
     run_id = "run_historical"
     with sessions.begin() as db:
-        db.add(OpsRun(
-            run_id=run_id, entrypoint="parameterized", owner_user_id="u_owner",
-            bank_id="bank_old", document_id="doc_old", status="accepted",
-            requested_count=1, accepted_at=NOW, last_observed_at=NOW,
-        ))
+        db.execute(text(
+            "INSERT INTO ops_runs (run_id, entrypoint, owner_user_id, bank_id, document_id, "
+            "status, requested_count, accepted_at, last_observed_at) VALUES "
+            "(:id, 'parameterized', 'u_owner', 'bank_old', 'doc_old', 'accepted', 1, :now, :now)"
+        ), {"id": run_id, "now": NOW})
     before = historical_rows(engine)
     with pytest.raises(RuntimeError, match="运行台账非空"):
         command.downgrade(config, PREVIOUS)
     assert historical_rows(engine) == before
     with sessions() as db:
-        assert db.get(OpsRun, run_id).status == "accepted"
+        assert db.scalar(text("SELECT status FROM ops_runs WHERE run_id=:id"), {"id": run_id}) == "accepted"
         assert db.execute(text("SELECT version_num FROM alembic_version")).scalar() == OPS_REVISION
 
 

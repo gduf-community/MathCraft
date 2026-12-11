@@ -97,7 +97,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                     preserved[table] = connection.execute(select(table)).all()
                     assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["datareceipts20261208"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["modeldiag20261211"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
@@ -124,8 +124,11 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["datareceipts20261208"]
+            )).scalars().all() == ["modeldiag20261211"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+            assert connection.scalar(text(
+                "SELECT COUNT(*) FROM ops_runs WHERE model_diagnostic IS NOT NULL"
+            )) == 0
             for table, rows in preserved.items():
                 assert connection.execute(select(table)).all() == rows
             if previous != "base":

@@ -188,7 +188,8 @@ def test_empty_first_round_enters_refill_and_retains_initial_events():
     assert initial_events == {single: Counter({failure: 1}), blank: Counter({failure: 1})}
 
 
-def test_partial_refill_reports_failure_and_keeps_candidate():
+@pytest.mark.parametrize("mixed_output", [False, True])
+def test_partial_refill_reports_failure_and_keeps_candidate(mixed_output):
     kind, tier = QuestionType.single, Difficulty.mid
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-doc", types=[TypeCount(type=kind, count=2)],
@@ -196,15 +197,30 @@ def test_partial_refill_reports_failure_and_keeps_candidate():
     candidate = _candidate("保留下来的候选", kind, tier)
     failure = "模型响应超时，请稍后重试"
 
+    attempts = 0
+
     def generate(_params, _stems, _progress, on_failure):
+        nonlocal attempts
+        attempts += 1
+        if mixed_output:
+            if attempts == 1:
+                raise question_gen.llm.LLMError(failure)
+            if attempts == 2:
+                raise question_gen.QuestionOutputError("synthetic-private-output")
+            return []
         on_failure(kind, tier, failure)
         return [candidate]
 
     accepted, _, groups = review_with_refill([], params, 2, [], _accept, generate)
-    assert _content(accepted) == _content([candidate])
     group, = groups
-    assert group.missing == 1
-    assert group.generation_events[failure] == 3
+    if mixed_output:
+        assert accepted == [] and group.missing == 2
+        assert group.generation_events[failure] == 1
+        assert "synthetic-private-output" not in str(group.generation_events)
+    else:
+        assert _content(accepted) == _content([candidate])
+        assert group.missing == 1
+        assert group.generation_events[failure] == 3
 
 
 @pytest.mark.parametrize(

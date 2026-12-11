@@ -113,7 +113,6 @@ _SCREENSHOT_REFERENCE = re.compile(
 _SCREENSHOT_REPLACEMENT = re.compile(r"改为|改按|改成|换成|换为|换作|改用|只考|只按|仅按|仅考")
 _SCREENSHOT_SCOPE = "截图覆盖的知识点"
 _SOURCE_CHOICES: list[SourceMode] = ["original", "variant_data", "variant_context", "new"]
-_DEFAULT_ALLOWED_SOURCES: list[SourceMode] = ["variant_data", "variant_context"]
 
 
 def screenshot_reference(message: str, *, current_images: bool = False) -> str | None:
@@ -160,20 +159,6 @@ def _await_source(state: dict, *, conflict: bool) -> dict:
         if conflict else "请用文字说明要取教材原题、改数据、换背景、全新命题，或允许哪些混合来源。"
     )
     return {"reply": reply, "slot_state": state, "questions": [], "done": False}
-
-
-def _apply_default_source_policy(state: dict) -> None:
-    """默认允许改数据和换背景，保留明确的章节来源限制。"""
-    requirements = requirements_from_state(state)
-    if requirements.allowed_sources is not None:
-        return
-    if any(item.allowed_sources is not None for item in requirements.chapter_sources):
-        return
-    allowed_sources = list(_DEFAULT_ALLOWED_SOURCES)
-    requirements = requirements.model_copy(update={"allowed_sources": allowed_sources})
-    state["allowed_sources"] = allowed_sources
-    state.pop("source_mode", None)
-    state["question_requirements"] = requirements.model_dump(mode="json")
 
 
 class ChatCanceled(GenerationCanceled):
@@ -329,7 +314,7 @@ def handle_chat(
             return {"reply": "出题要求包含无效题量、题型或难度，请更正后继续。",
                     "slot_state": dict(slot_state), "questions": [], "done": False}
         replace_scope = bool(
-            str(extracted.get("scope") or "").strip()
+            state.get("scope")
             and state.get("scope") != slot_state.get("scope")
         )
         reference = screenshot_reference(message, current_images=bool(images))
@@ -374,8 +359,6 @@ def handle_chat(
     source_conflict = bool(state.get("source_clarification_pending"))
     if source_conflict:
         state.pop("source_mode", None)
-    else:
-        _apply_default_source_policy(state)
     generation_state, generation_context = _with_document_scope(
         state, message, document_id, attachment_context, replace_scope=replace_scope,
     )
@@ -398,6 +381,8 @@ def handle_chat(
         updates["allowed_sources"] = [generation_state["source_mode"]]
     if source_mode or confirmed_parent:
         updates["allowed_sources"] = ["new" if confirmed_parent else source_mode]
+    if confirmed_parent:
+        updates["require_parent"] = False
     if updates:
         requirements = requirements.model_copy(update=updates)
     state["question_requirements"] = requirements.model_dump(mode="json")

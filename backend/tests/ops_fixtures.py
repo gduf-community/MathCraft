@@ -3,7 +3,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import Column, DateTime, Enum, Integer, MetaData, String, Table, create_engine
+from sqlalchemy import JSON, Column, DateTime, Enum, Integer, MetaData, String, Table, create_engine
 from sqlalchemy.orm import Session, registry
 
 NOW = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
@@ -34,6 +34,7 @@ def ledger(tmp_path) -> Iterator[tuple[Session, Table]]:
             "entrypoint", "owner_user_id", "session_id", "task_id", "bank_id", "document_id",
             "batch_id", "status", "error_code", "private_body",
         )),
+        Column("model_diagnostic", JSON),
         Column("requested_count", Integer), Column("delivered_count", Integer),
         *(Column(name, DateTime(timezone=True)) for name in (
             "accepted_at", "started_at", "finished_at", "last_observed_at",

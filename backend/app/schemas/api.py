@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
+from app.schemas.model_diagnostic import DiagnosticKind
 from app.schemas.question import (
     ChapterReference, Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
     QuestionClassification, QuestionProvenance, QuestionType, SourceMode,
@@ -416,6 +417,7 @@ class ChatRequestError(BaseModel):
 
     code: str
     message: str
+    model_error_kind: DiagnosticKind | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 DeliveryStatus = Literal["complete", "partial", "budget_exhausted", "waiting_input", "failed"]

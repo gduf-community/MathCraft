@@ -451,9 +451,9 @@ def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_ser
     first = _chat({})
     assert first["generation_ready"] and not first["done"]
     assert first["generation_params"].allowed_sources == [
-        "variant_data", "variant_context",
+        "variant_data", "variant_context", "new",
     ]
-    extract.return_value = {}
+    assert first["slot_state"]["question_requirements"]["allowed_sources"] is None
     extract.return_value = {"source_mode": "variant_data"}
     result = chat_flow.handle_chat(
         "bank-test", "doc-test", "导数教材", "改数据", [], first["slot_state"],

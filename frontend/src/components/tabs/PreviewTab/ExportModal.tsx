@@ -13,7 +13,7 @@ interface Props {
  * 导出弹窗：与组卷交互一致。
  * - 未选中题目时入口按钮禁用，进入弹窗的即是被勾选题目
  * - 文档名称、导出答案、导出解析、答案与解析位置（每题下方或文末）
- * - 按题型模块整体排序，文档内仅保留题型名称与全卷连续题号
+ * - 按题型模块整体排序，全卷连续编号
  */
 export default function ExportModal({ onClose }: Props) {
   const { questions, selectedIds, showToast } = useApp()
@@ -188,7 +188,7 @@ export default function ExportModal({ onClose }: Props) {
               ))}
             </ul>
             <p className="mt-2 text-xs text-ink-3">
-              文档按题型分组，只保留题型名称与全卷连续题号，不含难度和分值。
+              文档按题型分组，全卷连续编号。有目标章节的题目会在题号后标出章名。
             </p>
           </section>
         </div>

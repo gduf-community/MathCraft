@@ -42,11 +42,12 @@ from app.services.rag.prompts import DRAFT_TRACES, SOLVE_ANSWER_SYSTEM, SOLVE_EX
 from app.services.rag.question_gen import (
     ChapterOriginalBlocksFn,
     _read_exercises,
-    QuestionWithParent, chapter_evidence_matches, is_pinned_original, is_source_variant,
+    QuestionWithParent, chapter_evidence_matches, is_pinned_original, is_pinned_summary,
+    is_source_variant,
 )
 from app.services import latex_utils
 from app.services.question_symbolic import SymbolicResult, verify_symbolic
-from app.services.rag.sdk_validation_tools import solve_with_symbolic_tool
+from app.services.rag.sdk_validation_tools import solve_candidate_symbolically
 from app.services.rag_runtime import with_snapshot
 from app.evaluation.question_trace import trace_stage
 from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
@@ -829,8 +830,10 @@ def _apply_review(question: Question, review: dict) -> None:
     question.difficultyReview = {
         key: review.get(key)
         for key in ("total", "tier", "scores", "defectCodes", "suggestion",
-                    "veto", "passed", "arbitrated", "unknown", "judgeTotals", "shadow")
+                    "veto", "passed", "arbitrated", "unknown", "judgeTotals")
     }
+    if "shadow" in review:
+        question.difficultyReview["shadow"] = review["shadow"]
     question.difficultyReview["methodCount"] = len(review.get("methods") or [])
 
 
@@ -1390,14 +1393,14 @@ _COMPLETION_REASONS = {
 
 
 def _symbolic_solve(
-    question: Question, fields: _QuestionTraceFields, api_key: str | None,
+    question: Question, fields: _QuestionTraceFields,
     cancel_check: Callable[[], None] | None,
 ) -> tuple[_SolveResult | None, _Finding | None]:
     with trace.question_stage("symbolic_solve", **fields) as stage:
         choice = question.type in (QuestionType.single, QuestionType.multiple)
         options = tuple(option.text for option in question.options) if choice else ()
-        symbolic = solve_with_symbolic_tool(
-            question.stem, question.type.value, api_key, cancel_check, options=options,
+        symbolic = solve_candidate_symbolically(
+            question.stem, question.type.value, cancel_check, options=options,
         )
         if symbolic.status != "solved":
             stage.decision("skipped", f"symbolic_{symbolic.status}")
@@ -1431,6 +1434,7 @@ def _check_candidate(
     cancel_check: Callable[[], None] | None, *, repaired: bool,
     revision: RevisionReviewContext | None = None,
     detailed_analysis: bool = False,
+    difficulty_shadow: bool = False,
 ) -> _Finding | None:
     """独立求解完整题面，再验收实际交付字段与难度。"""
     fields = _trace_fields(question, int(repaired or revision is not None))
@@ -1438,7 +1442,7 @@ def _check_candidate(
         if not question.stem.strip() or _latex_issue(question.stem):
             stage.decision("rejected", "题面缺陷")
             return _Finding("题面缺陷", "题干为空或数学公式定界有误")
-        independent, symbolic_finding = _symbolic_solve(question, fields, api_key, cancel_check)
+        independent, symbolic_finding = _symbolic_solve(question, fields, cancel_check)
         if symbolic_finding is not None:
             stage.decision("rejected", symbolic_finding.reason)
             return symbolic_finding
@@ -1486,7 +1490,7 @@ def _check_candidate(
     with trace.question_stage("final_acceptance", **fields) as stage:
         finding = _accept_candidate(
             question, independent, scope, api_key, cancel_check, revision=revision,
-            detailed_analysis=detailed_analysis,
+            detailed_analysis=detailed_analysis, difficulty_shadow=difficulty_shadow,
         )
         if finding is None:
             stage.decision("passed")
@@ -1530,6 +1534,7 @@ def _accept_candidate(
     cancel_check: Callable[[], None] | None, *,
     revision: RevisionReviewContext | None = None,
     detailed_analysis: bool = False,
+    difficulty_shadow: bool = False,
 ) -> _Finding | None:
     """验收成品的答案、解析、选项和难度。"""
     if not question.answer.strip() or _latex_issue(question.answer):
@@ -1582,16 +1587,17 @@ def _accept_candidate(
         return review["finding"]
     if review.get("unknown") is not False and not review.get("needsReview"):
         return _Finding("无法验证")
-    with trace.question_stage("difficulty_shadow") as stage:
-        shadow = _blind_difficulty(question, scope, api_key, cancel_check)
-        stage.decision("failed" if shadow["tier"] == "不可用" else "passed")
-    review["shadow"] = shadow
-    trace.record_difficulty_comparison(
-        legacy_tier=review.get("tier") or "待复核",
-        legacy_total=review["total"] if not review.get("needsReview") else None,
-        shadow_tier=shadow["tier"], version=shadow["version"],
-        judge_totals=review.get("judgeTotals", []),
-    )
+    if difficulty_shadow:
+        with trace.question_stage("difficulty_shadow") as stage:
+            shadow = _blind_difficulty(question, scope, api_key, cancel_check)
+            stage.decision("failed" if shadow["tier"] == "不可用" else "passed")
+        review["shadow"] = shadow
+        trace.record_difficulty_comparison(
+            legacy_tier=review.get("tier") or "待复核",
+            legacy_total=review["total"] if not review.get("needsReview") else None,
+            shadow_tier=shadow["tier"], version=shadow["version"],
+            judge_totals=review.get("judgeTotals", []),
+        )
     if review.get("needsReview"):
         return _Finding("难度待复核")
     total = review["total"]
@@ -1623,20 +1629,27 @@ def _review_source_classification(
     provenance = question.provenance
     parent = question.parent if isinstance(question, QuestionWithParent) else None
     pinned_original = is_pinned_original(provenance, params)
+    pinned_summary = (parent is not None and parent.item.provenance == provenance
+                      and is_pinned_summary(provenance, params))
     if params.source_mode == "new" and question.classification == "innovative":
+        if params.require_parent and parent is None:
+            return "缺少指定母题"
         if parent is not None and same_innovation_stem(candidate.stem, parent.stem):
             return "创新题与母题相同"
         candidate.classification = "innovative"
         used_chapter_parent = params.target_chapter is not None and parent is not None
         candidate.provenance = (
-            provenance if pinned_original and (used_chapter_parent or not params.allow_knowledge_only)
+            provenance if (pinned_original or pinned_summary) and parent is not None
+            and (used_chapter_parent or not params.allow_knowledge_only)
             else None
         )
         return None
     original_fill = params.variants_only or params.source_mode == "original"
     requires_variant = params.requires_variant or original_fill
     attachment_parent = parent is not None and provenance is None and not original_fill
-    if question.classification != "variant" or not (pinned_original or attachment_parent):
+    if question.classification != "variant" or not (
+        pinned_original or attachment_parent or pinned_summary and not original_fill
+    ):
         candidate.classification, candidate.provenance = "innovative", None
         return "无法核对变式出处" if requires_variant else None
     if candidate.type in (QuestionType.single, QuestionType.multiple) and not complete_choice_options(
@@ -1682,6 +1695,7 @@ def _review_candidate(
     cancel_check: Callable[[], None] | None,
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
+    difficulty_shadow: bool = False,
 ) -> _CandidateResult:
     """候选及其唯一一次修订共用验收链。"""
     from app.services.rag import pdf_context
@@ -1730,7 +1744,7 @@ def _review_candidate(
     try:
         finding = _check_candidate(
             candidate, scope, api_key, cancel_check, repaired=False,
-            detailed_analysis=params.detailed_analysis,
+            detailed_analysis=params.detailed_analysis, difficulty_shadow=difficulty_shadow,
         )
         if finding is None:
             return accepted(candidate, repaired=False)
@@ -1769,7 +1783,7 @@ def _review_candidate(
             details["candidate_id"] = question.id
             finding = _check_candidate(
                 fixed, scope, api_key, cancel_check, repaired=True,
-                detailed_analysis=params.detailed_analysis,
+                detailed_analysis=params.detailed_analysis, difficulty_shadow=difficulty_shadow,
             )
             if finding is not None:
                 details.update(accepted=False, reason=trace._reason_code(finding.reason))
@@ -1799,10 +1813,12 @@ def review_questions(
     *,
     deduplicate: bool = True,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
+    difficulty_shadow: bool = False,
 ) -> tuple[list[Question], ReviewStats]:
     """审核本批候选题，由调用方根据实际通过结果安排补题。
 
     启用内置查重时，语料在短读事务中读取。共享交付可关闭内置查重。
+    评估调用方可显式启用 difficulty_shadow，记录与正式评分对照的试行盲评。
     候选复制后独立验收，取消和拒绝均不会修改调用方传入的题目。
     """
     check_cancellation(cancel_check)
@@ -1864,6 +1880,7 @@ def review_questions(
             result = _review_candidate(
                 question, params, api_key, cancel_check,
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
+                difficulty_shadow=difficulty_shadow,
             )
             details.update(accepted=result.question is not None, repaired=result.repaired)
             if result.question is None:

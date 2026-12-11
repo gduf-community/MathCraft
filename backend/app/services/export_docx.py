@@ -1,6 +1,6 @@
 """题目集合导出为 Word 文档：按题型分组，题号全卷连续，公式转 OMML。
 
-- 分组只保留题型名称与题目序号，不含难度、分值等信息
+- 按题型分组，题干可带目标章名
 - 答案与解析可选，位置支持每题下方或文末集中
 - 排版规则：全文宋体；仅大标题加粗；题型标题四号加粗；正文小四不加粗
 - LaTeX 公式经 MathML 转 OMML 内嵌；拆段前先把跨行展示公式压平成单行，
@@ -147,7 +147,9 @@ def build_export_docx(
         _add_section_title(doc, f"{_CN_NUMS[group_index - 1]}、{TYPE_CN.get(qtype, qtype)}")
         for question in groups[qtype]:
             number += 1
-            _add_body_text(doc, flatten_display_math(question.stem), indent_first=f"{number}. ")
+            chapter = question.target_chapter.title.strip() if question.target_chapter else ""
+            prefix = f"{number}. 【{chapter}】" if chapter else f"{number}. "
+            _add_body_text(doc, flatten_display_math(question.stem), indent_first=prefix)
             for option in question.options:
                 _add_body_text(doc, flatten_display_math(f"{option.label}. {option.text}"))
             if placement == "inline":

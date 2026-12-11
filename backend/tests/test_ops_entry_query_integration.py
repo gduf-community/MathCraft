@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 import conftest
 from app.db import SessionLocal, engine
 from app.models import OpsRun
-from app.services.rag import question_gen
+from app.services.rag import llm, question_gen
 from test_admin import admin_headers
 from test_generation_runs import post_chat, records
 from test_generation_runs import resources as resources
@@ -103,6 +103,7 @@ def test_chat_publishes_completed_runs_to_admin_queries(
 
     def generate(*args, **kwargs):
         seen.append(query_actual(client, headers, "running").run_id)
+        llm.observe_failure(llm.LLMError("synthetic-private"), "candidate")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(question_gen, "generate_questions", generate)
@@ -112,16 +113,25 @@ def test_chat_publishes_completed_runs_to_admin_queries(
     completed = query_actual(client, headers, "completed", seen[0])
     assert completed.requested_count == completed.delivered_count == 2
     assert completed.batch_id is not None
+    detail = client.get(f"/api/admin/ops/runs/{completed.run_id}", headers=headers).json()
+    assert detail["model_diagnostic"] is None and completed.error_code is None
+    assert any(item["stage"] == "candidate" for item in detail["model_observations"])
+    assert "model_observations" not in response.text
     assert completed.session_id == resources["session_id"]
     assert completed.accepted_at <= completed.started_at <= completed.finished_at
 
 
+@pytest.mark.parametrize("model_error", [False, True])
 def test_actual_failure_is_queryable_without_exception_body(
-    client, teacher, resources, db, monkeypatch,
+    client, teacher, resources, db, monkeypatch, model_error,
 ):
     headers = admin_headers(client, db)
 
     def reject(*args, **kwargs):
+        if model_error:
+            raise llm.LLMError("synthetic-private-generation-fault", diagnostic=llm.ModelDiagnostic(
+                kind="http", http_status=429, client="sdk", provider_type="rate_limit_error",
+            ))
         raise ValueError("synthetic-private-generation-fault")
 
     monkeypatch.setattr(question_gen, "generate_questions", reject)
@@ -129,7 +139,17 @@ def test_actual_failure_is_queryable_without_exception_body(
     assert response.status_code == 200, response.text
     assert "synthetic-private-generation-fault" not in response.text
     row = query_actual(client, headers, "failed")
-    assert row.error_code == "GENERATION_ERROR"
+    assert row.error_code == ("MODEL_ERROR" if model_error else "GENERATION_ERROR")
+    detail = client.get(f"/api/admin/ops/runs/{row.run_id}", headers=headers).json()
+    diagnostic = detail["model_diagnostic"]
+    if model_error:
+        assert diagnostic["http_status"] == 429 and diagnostic["provider_type"] == "rate_limit_error"
+        assert diagnostic in detail["model_observations"]
+        assert response.json()["error"]["model_error_kind"] == "http"
+    else:
+        assert diagnostic is None
+    assert "synthetic-private-generation-fault" not in str(detail)
+    assert "provider_type" not in response.text
     assert row.delivered_count == 0 and row.batch_id is None
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.errors import AppError
 from app.models.ops_run import RunEntrypoint, RunErrorCode
+from app.schemas.model_diagnostic import MAX_DIAGNOSTICS, ModelDiagnostic, RunDiagnostics
 from app.schemas.question import GenerateParams
 from app.services.ops_runs import RunLedger
 from app.services.run_events import mark_run_error
@@ -70,6 +71,32 @@ class GenerationRun:
         self._session = session_id
         self._task = task_id
         self._settled = False
+        self._observations: list[ModelDiagnostic] = []
+        self._terminal: ModelDiagnostic | None = None
+        self._truncated = False
+        self._diagnostic_lock = Lock()
+
+    def _observe_model_error(self, diagnostic: ModelDiagnostic, terminal: bool) -> None:
+        with self._diagnostic_lock:
+            if terminal:
+                self._terminal = diagnostic
+            signature = diagnostic.model_dump(exclude={"request_ref"})
+            if any(item.model_dump(exclude={"request_ref"}) == signature for item in self._observations):
+                return
+            if len(self._observations) < MAX_DIAGNOSTICS:
+                self._observations.append(diagnostic)
+            else:
+                self._truncated = True
+
+    @property
+    def diagnostic(self) -> RunDiagnostics | None:
+        """Return a stable snapshot for the terminal business transaction."""
+        with self._diagnostic_lock:
+            if not self._observations:
+                return None
+            return RunDiagnostics(
+                observations=list(self._observations), terminal=self._terminal, truncated=self._truncated,
+            )
 
     def accept(self, params: GenerateParams, *, db: Session | None = None) -> str:
         """受理实际出题；传入 db 时由调用方提交并登记。"""
@@ -98,7 +125,9 @@ class GenerationRun:
         """只参加批次事务；调用方仍负责 commit。"""
         if self.run_id is None:
             raise ValueError("批次保存前必须受理实际出题")
-        self._ledger.complete_in_transaction(db, self.run_id, batch_id=batch_id)
+        self._ledger.complete_in_transaction(
+            db, self.run_id, batch_id=batch_id, diagnostic=self.diagnostic,
+        )
 
     def committed(self) -> None:
         """业务终态事务已确认提交，后续回复或进度错误不改变保存事实。"""
@@ -108,7 +137,7 @@ class GenerationRun:
     def fail(self, code: RunErrorCode) -> None:
         """有明确失败证据且未保存批次时调用。"""
         if self.run_id is not None and not self._settled:
-            self._ledger.fail(self.run_id, error_code=code)
+            self._ledger.fail(self.run_id, error_code=code, diagnostic=self.diagnostic)
             mark_run_error(self.run_id, code)
             self._settled = True
             self._forget()
@@ -134,9 +163,17 @@ class GenerationRun:
     @contextmanager
     def observe(self, db: Session | None = None) -> Iterator[None]:
         """集中收尾；吞掉异常的业务分支须显式提供确认或取消事实。"""
+        from app.services.rag.llm import LLMError, observe_diagnostics
+
         try:
-            yield
+            with observe_diagnostics(self._observe_model_error):
+                yield
         except BaseException as exc:
+            if isinstance(exc, LLMError):
+                diagnostic = exc.diagnostic
+                if diagnostic.stage is None:
+                    diagnostic = diagnostic.model_copy(update={"stage": "execution"})
+                self._observe_model_error(diagnostic, terminal=True)
             rolled_back = db is None or rollback_business(db)
             try:
                 if not rolled_back:

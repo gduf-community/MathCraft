@@ -601,5 +601,6 @@ def build_params(
         maximum_original_count=state.get("maximum_original_count"),
         constraints=state.get("constraints", []),
         detailed_analysis=bool(state.get("detailed_analysis")),
+        require_parent=bool(state.get("require_parent")),
     )
     return params, str(state["scope"]).strip()

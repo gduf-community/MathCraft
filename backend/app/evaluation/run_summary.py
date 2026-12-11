@@ -112,6 +112,38 @@ def _workflow_summary(runs: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def _generation_latency(
+    runs: list[dict[str, object]], cases: list[dict[str, object]],
+) -> dict[str, object]:
+    """摊销整个对话工作负载的墙钟时间，包含失败和零交付轮次。"""
+    deliveries = {
+        case["id"]: len(questions)
+        for case in cases if case.get("kind") == "generation"
+        and isinstance(case.get("id"), str)
+        and isinstance(questions := case.get("questions"), list)
+    }
+    elapsed_ms = delivered = measured = missing = zero_delivery = 0
+    for run in runs:
+        if run.get("kind") != "generation":
+            continue
+        elapsed = run.get("elapsed_ms")
+        count = 0 if run.get("status") == "failed" else deliveries.get(run.get("id"))
+        if type(elapsed) is not int or elapsed < 0 or count is None:
+            missing += 1
+            continue
+        measured += 1
+        elapsed_ms += elapsed
+        delivered += count
+        zero_delivery += count == 0
+    average = elapsed_ms / (1000 * delivered) if delivered and not missing else None
+    return {
+        "measured_cases": measured, "unmeasured_cases": missing,
+        "zero_delivery_cases": zero_delivery, "elapsed_ms": elapsed_ms,
+        "delivered_questions": delivered, "seconds_per_question": average,
+        "target_seconds": 90, "within_target": average <= 90 if average is not None else None,
+    }
+
+
 def _delivery_summary(cases: list[dict[str, object]]) -> dict[str, object]:
     totals: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     gaps: list[dict[str, object]] = []
@@ -295,6 +327,7 @@ def summarize_run(
     ]
     return {
         "workflow": _workflow_summary(runs),
+        "generation_latency": _generation_latency(runs, cases),
         "delivery": _delivery_summary(cases),
         "retrieval": _retrieval_summary(cases),
         "deepeval": _deepeval_summary(cases),
@@ -307,6 +340,7 @@ def summarize_stages(stages: Path) -> dict[str, object]:
     generation_events: Counter[str] = Counter()
     difficulty: Counter[tuple[str, str]] = Counter()
     refill_rounds: set[tuple[str, str, int]] = set()
+    durations: dict[str, list[float]] = defaultdict(list)
     dropped = 0
     if stages.is_file():
         with stages.open(encoding="utf-8") as source:
@@ -317,6 +351,9 @@ def summarize_stages(stages: Path) -> dict[str, object]:
                     dropped += event["count"]
                     continue
                 stage = event["stage"]
+                duration = event.get("duration_ms")
+                if type(duration) in (int, float) and duration >= 0:
+                    durations[stage].append(duration)
                 if decision := event.get("decision"):
                     decisions[stage][decision] += 1
                 if reason := event.get("reason_code"):
@@ -332,6 +369,10 @@ def summarize_stages(stages: Path) -> dict[str, object]:
         "reason_counts": dict(reasons),
         "generation_events": dict(generation_events),
         "refill_rounds_observed": len(refill_rounds),
+        "stage_duration_ms": {
+            stage: {"calls": len(times), "mean": round(fmean(times), 3), "max": max(times)}
+            for stage, times in sorted(durations.items())
+        },
         "difficulty_comparisons": [
             {"legacy": legacy, "shadow": shadow, "count": count}
             for (legacy, shadow), count in sorted(difficulty.items())

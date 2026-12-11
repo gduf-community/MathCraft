@@ -139,6 +139,8 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-
 
 默认后端安装通过 `app.services.run_events` 将出题阶段元数据按 JSON 行写入标准错误流。对话出题使用业务运行 ID 关联事件与 SQL 台账。管理接口继续读取 SQL 台账。
 
+工作负载评估报告通过 `generation_latency` 汇总实际交付单题耗时、零交付次数和 90 秒目标达成情况。
+
 可选 `eval` extra 锁定 DeepEval 4.3.7。版本 1 数据集支持 `qa`、`generation`、`agent` 和 `conversation`；隔离采集可记录 Agent、模型和工具轨迹，以及多轮消息与运行的关联。标注工具调用可做确定性比较，语义指标通过显式指定的 OpenAI 裁判评分。采集标记不执行自动脱敏，裁判会收到评分内容。操作与报告边界见[运维后台运行手册](../docs/operations/运维后台运行手册.md#运行离线评估)。
 
 ### 外部 AI 读取出题轨迹

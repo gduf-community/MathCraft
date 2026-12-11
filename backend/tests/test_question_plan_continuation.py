@@ -506,20 +506,31 @@ def test_published_original_uses_owned_current_database_row_after_id_assignment(
     assert progress.published_questions[0].question.id == question.id
 
 
-def test_shared_chunk_id_does_not_authorize_parent_from_another_chapter(monkeypatch):
-    params = _params().model_copy(update={"target_chapter": CHAPTER, "scope": CHAPTER.title})
-    provenance = QuestionProvenance(
-        source_role="original", document_id="doc", source_version="v1", chunk_ids=["shared"], page=1,
+@pytest.mark.parametrize("source", ["original", "simplified"])
+def test_shared_chunk_id_does_not_authorize_parent_from_another_chapter(source):
+    params = _params().model_copy(update={
+        "target_chapter": CHAPTER, "scope": CHAPTER.title, "simplified_version": "summary",
+    })
+    block = {
+        "source": source, "document_id": "doc", "chunk_id": "shared", "chunk_index": 1,
+        "source_version": "v1" if source == "original" else "summary",
+        "page": 1 if source == "original" else None, "source_boundary": True,
+        "text": "1. 求函数 $f(x)=2x$ 的导数。",
+    }
+    def blocks(_params):
+        return [block], False
+
+    _, (valid,) = question_gen._read_exercises(
+        params, CHAPTER.title, None, None, source=source, chapter_original_blocks_fn=blocks,
     )
-    valid = SourceExercise(QuestionType.compute, "求函数 $f(x)=2x$ 的导数。", [],
-                           OriginalPartialItem(excerpt="本章母题", provenance=provenance))
+    provenance = valid.item.provenance
+    assert provenance.source_role == source
     wrong = replace(valid, stem="求定积分 $\\int_0^1 x dx$。")
     question = _question().model_copy(update={"classification": "variant", "provenance": provenance})
-    monkeypatch.setattr(question_gen, "_read_exercises", lambda *_a, **_kw: (True, [valid]))
-    assert question_gen.chapter_evidence_matches(question, params, lambda _: ([], False), parent=valid)
-    assert not question_gen.chapter_evidence_matches(question, params, lambda _: ([], False), parent=wrong)
+    assert question_gen.chapter_evidence_matches(question, params, blocks, parent=valid)
+    assert not question_gen.chapter_evidence_matches(question, params, blocks, parent=wrong)
     assert not question_gen.chapter_evidence_matches(
-        question.model_copy(update={"target_chapter": None}), params, lambda _: ([], False), parent=valid,
+        question.model_copy(update={"target_chapter": None}), params, blocks, parent=valid,
     )
 
 
@@ -602,10 +613,12 @@ def test_snapshot_loaded_once_and_unknown_chapters_rejected(monkeypatch):
     monkeypatch.setattr(chapter_material, "load_snapshot", snapshot)
     evidence = question_turn._ChapterEvidence.load(params, lambda: None)
     round_params = params.model_copy(update={"target_chapter": CHAPTER})
-    assert evidence.originals(round_params)[0] == material.original_blocks
+    assert evidence.exercise_blocks(round_params)[0] == [
+        *material.original_blocks, *material.simplified_blocks,
+    ]
     assert len(calls) == 1
     with pytest.raises(ValueError, match="目标章节"):
-        evidence.originals(round_params.model_copy(update={
+        evidence.exercise_blocks(round_params.model_copy(update={
             "target_chapter": ChapterReference(id="unknown", title="未知章"),
         }))
 

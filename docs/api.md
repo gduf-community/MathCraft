@@ -52,7 +52,7 @@
 | --- | --- | --- |
 | `GET` | `/api/admin/ops/overview` | 查询运行概览 |
 | `GET` | `/api/admin/ops/runs` | 查询运行列表 |
-| `GET` | `/api/admin/ops/runs/{run_id}` | 查询运行基本详情 |
+| `GET` | `/api/admin/ops/runs/{run_id}` | 查询运行详情与模型诊断 |
 
 ## attempts
 

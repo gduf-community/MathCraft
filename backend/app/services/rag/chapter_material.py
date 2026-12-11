@@ -481,7 +481,9 @@ def _attach_simplified(
                     span if paragraph not in paragraphs and block["chapter_indexable"] else None
                 )
     positions = sorted(paragraphs)
-    for row in rows:
+    last_span: _Span | None = None
+    last_index = -2
+    for index, row in enumerate(rows):
         check_cancellation(cancel_check)
         start, end = row["original_paragraph_start"], row["original_paragraph_end"]
         if not (
@@ -504,7 +506,13 @@ def _attach_simplified(
             for heading in headings
         ):
             continue
-        span.simplified.append({**row, "chapter_indexable": True})
+        if last_span is not None and last_span is not span and last_index == index - 1:
+            last_span.simplified[-1]["source_boundary"] = True
+        span.simplified.append({
+            **row, "chapter_indexable": True,
+            "source_boundary": index == len(rows) - 1 or row.get("source_boundary") is True,
+        })
+        last_span, last_index = span, index
 
 
 def load_snapshot(

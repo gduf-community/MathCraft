@@ -558,7 +558,7 @@ def test_only_structured_columns_and_safe_error_categories_are_stored(store):
     assert columns == {
         "run_id", "entrypoint", "owner_user_id", "session_id", "task_id", "bank_id",
         "document_id", "batch_id", "status", "requested_count", "delivered_count", "error_code",
-        "accepted_at", "started_at", "finished_at", "last_observed_at",
+        "accepted_at", "started_at", "finished_at", "last_observed_at", "model_diagnostic",
     }
     run_id = store.accept()
     marker = "synthetic private prompt and credential"

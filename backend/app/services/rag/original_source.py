@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 
+from app.models.bank import RetrievalSource
 from app.schemas.question import (
     GenerateParams,
     OptionItem,
@@ -58,6 +59,14 @@ _JUDGE_OPTIONS = [OptionItem(label="A", text="正确"), OptionItem(label="B", te
 def source_text(text: str) -> str:
     """Ignore whitespace and math delimiters while preserving the formula and text."""
     return re.sub(r"(?<!\\)\$+|\s+", "", normalize_latex(text))
+
+
+def names_knowledge_point(scope: str) -> bool:
+    """Return whether an explicit topic can guide generation without retrieved material."""
+    term = scope.strip().strip("「」")
+    return bool(term and term not in _WHOLE_DOCUMENT
+                and term not in {"全部章节", "附件参考片段覆盖的知识点", "截图覆盖的知识点"}
+                and not _PAGES.fullmatch(term) and not _CHAPTER.fullmatch(term))
 
 
 def is_source_edit(
@@ -450,6 +459,7 @@ def _section_number(value: str) -> str:
 
 def _exercise(
     number: str, lines: list[str], blocks: list[dict], heading: str, scope: str, closed: bool,
+    source: RetrievalSource,
 ) -> SourceExercise | None:
     start = blocks[0]
     source_section = str(start.get("section") or "").strip("# ")
@@ -463,13 +473,14 @@ def _exercise(
     paragraph = start.get("paragraph")
     chunk_ids = list(dict.fromkeys(block["chunk_id"] for block in blocks if block.get("chunk_id")))
     provenance = None
-    if start.get("document_id") and chunk_ids and (
-        page is not None or (section and paragraph is not None)
+    same_source = all(block.get("source") == source for block in blocks)
+    if same_source and start.get("document_id") and chunk_ids and (
+        source == "simplified" or page is not None or (section and paragraph is not None)
     ):
         provenance = QuestionProvenance(
-            source_role="original", document_id=start["document_id"],
+            source_role=source, document_id=start["document_id"],
             document_name=start.get("doc_name", ""), chunk_ids=chunk_ids, page=page,
-            section=section, paragraph=paragraph, question_number=number,
+            section=section, paragraph=paragraph, question_number=number or None,
             source_version=start.get("source_version"),
         )
     stem, options = _split_options(text)
@@ -485,8 +496,8 @@ def _exercise(
         reason = "图表无法随原题交付"
     elif any(_formula_incomplete(field) for field in [stem, *(o.text for o in options)]):
         reason = "题面公式不完整"
-    elif any(block.get("source") != "original" for block in blocks):
-        reason = "缺少原文证据"
+    elif not same_source:
+        reason = "题面与材料来源不符"
     elif _INCOMPLETE.search(stem):
         reason = "题面或必要材料缺失"
     elif kind in _CHOICE_TYPES and _missing_choice_options(stem, options):
@@ -499,13 +510,14 @@ def _exercise(
         options = _JUDGE_OPTIONS
     return SourceExercise(
         kind, stem, options,
-        OriginalPartialItem(question_number=number, excerpt=text[:160], provenance=provenance,
+        OriginalPartialItem(question_number=number or None, excerpt=text[:160], provenance=provenance,
                             reason=reason),
     )
 
 
 def extract_source_exercises(
     blocks: list[dict], scope: str, check: Callable[[], None], *, complete_document: bool,
+    source: RetrievalSource = "original",
 ) -> list[SourceExercise]:
     """Assemble numbered source exercises across adjacent chunks in the same document."""
     found: list[SourceExercise] = []
@@ -520,8 +532,8 @@ def extract_source_exercises(
 
     def finish(closed: bool) -> None:
         nonlocal number, number_style, lines, used, display_end
-        if number and (exercise := _exercise(
-            number, lines, used, " / ".join(headings.values()), scope, closed,
+        if lines and (exercise := _exercise(
+            number, lines, used, " / ".join(headings.values()), scope, closed, source,
         )):
             found.append(exercise)
         number, number_style, lines, used, display_end = "", "", [], [], ""
@@ -577,7 +589,12 @@ def extract_source_exercises(
             number_style = "subquestion" if match is subquestion else "numbered"
             in_solution = False
             append(body[match.end():], block)
-        elif solution and number and (
+        elif (source == "simplified" and not lines and not in_answers and not in_solution
+              and not heading and not marker and not solution and block.get("chunk_type") == "question"
+              and (_TASK.search(body) or _PROOF_TASK.search(body) or _CHOICE_START.match(body))):
+            number_style = "unnumbered"
+            append(body, block)
+        elif solution and lines and (
             (solution["label"] not in {"证明", "证"} or any(lines))
             and (solution["label"] != "证明" or not _SUBQUESTION.match(body[solution.end():]))
         ):
@@ -599,7 +616,7 @@ def extract_source_exercises(
             headings[level] = body
             in_answers = False
             in_solution = False
-        elif number:
+        elif lines:
             append(body, block)
     finish(complete_document or bool(used and used[-1].get("source_boundary") is True))
     return found

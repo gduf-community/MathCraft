@@ -46,7 +46,7 @@ def test_attachment_heading_and_punctuation_cannot_supply_variant_parent(monkeyp
     monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", lambda *args, **kwargs: [])
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", lambda *args, **kwargs: [])
     params = GenerateParams(
-        kb_id="bank", doc_id="doc", source_mode=mode, scope="导数",
+        kb_id="bank", doc_id="doc", source_mode=mode, scope="导数", require_parent=True,
         types=[TypeCount(type="compute", count=1)],
     )
     with pytest.raises(question_gen.ParentRequired):
@@ -377,26 +377,56 @@ def test_variant_choice_options_survive_review_and_repair_rechecks_source(monkey
     assert result.question is None
 
 
-def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch):
-    original = Mock(return_value=[_block(0, "1. 计算 $1+2$。", page=2)])
+@pytest.mark.parametrize("parent_source", ["original", "simplified", None])
+@pytest.mark.parametrize("mode", ["variant_data", "variant_context"])
+def test_variant_retrieves_pinned_original_and_simplified_versions(monkeypatch, parent_source, mode):
+    original = [_block(0, "1. 计算 $1+2$。", page=2)] if parent_source == "original" else []
+    summary = _block(0, "1. 计算 $4+5$。", source="simplified") | {"source_version": "summary-1"}
+    materials = {
+        "original": original,
+        "simplified": [summary if parent_source else summary | {"source_version": "stale"}],
+    }
+    ordered = Mock(side_effect=lambda *_args, source, **_kw: materials[source])
     simplified = Mock(return_value=[{"text": "加法规则"}])
-    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", original)
+    monkeypatch.setattr(question_gen.retrieval, "ordered_blocks", ordered)
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", simplified)
     monkeypatch.setattr(question_gen, "_plan_points", lambda *args, **kwargs: [])
-    nominate = Mock(return_value=[Question(type="compute", stem="计算 $2+3$。")])
-    monkeypatch.setattr(question_gen, "_gen_batch", nominate)
+    monkeypatch.setattr(question_gen.llm, "chat_stream", lambda *_a, **_kw: iter([json.dumps({
+        "questions": [{"type": "compute", "stem": "计算 $2+3$。"}],
+    })]))
+    monkeypatch.setattr(question_gen, "is_source_variant", lambda *_a: True)
+    monkeypatch.setattr(question_review, "is_source_variant", lambda *_a: True)
     params = GenerateParams(
-        kb_id="bank", doc_id="doc", scope="全文", source_mode="variant_data", variants_only=True,
+        kb_id="bank", doc_id="doc", scope="全文", source_mode=mode,
+        allowed_sources=["variant_data", "variant_context", "new"],
         source_version="summary-1", original_version="src-1", simplified_version="summary-1",
         types=[TypeCount(type="compute", count=1)],
     )
 
     question, = question_gen.generate_questions(params, "教材.pdf")
 
-    original.assert_called_once_with("bank", "doc", source="original", source_version="src-1")
+    assert ordered.call_args_list[0].kwargs == {"source": "original", "source_version": "src-1"}
     assert simplified.call_args.kwargs == {"source": "simplified", "source_version": "summary-1"}
-    assert nominate.call_args.kwargs["variant_source"].item.provenance.source_version == "src-1"
-    assert question.stem == "计算 $2+3$。"
+    if parent_source != "original":
+        assert ordered.call_args_list[1].kwargs == {
+            "source": "simplified", "source_version": "summary-1",
+        }
+    if parent_source:
+        assert question.classification == "variant" and question.source_mode == mode
+        assert question.provenance.source_role == parent_source
+        assert question.provenance.chunk_ids == ["chunk-0"]
+        assert question.provenance.page == (2 if parent_source == "original" else None)
+    else:
+        assert (question.source_mode, question.classification, question.provenance) == (
+            "new", "innovative", None,
+        )
+    reviewed = question.model_copy(deep=True)
+    review_params = params.model_copy(update={"source_mode": question.source_mode})
+    assert question_review._review_source_classification(
+        question, reviewed, review_params, None, None,
+    ) is None
+    assert reviewed.classification == question.classification
+    assert reviewed.provenance == question.provenance
 
 
 def test_knowledge_only_nomination_uses_knowledge_without_a_mother_question(monkeypatch):

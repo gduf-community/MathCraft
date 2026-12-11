@@ -131,3 +131,40 @@ def test_docx_end_placement_keeps_all_questions_before_solutions(
     second_analysis = paragraphs.index("2. 根据导数定义计算")
     assert second_question < answer_heading < first_answer < second_answer
     assert second_answer < analysis_heading < first_analysis < second_analysis
+
+
+def test_docx_exports_chapters_and_detailed_solutions_with_all_types(
+    client: TestClient, teacher: dict[str, str],
+) -> None:
+    """全题型试卷按指定顺序编号，选择与填空的分步解析和公式可随章节交付。"""
+    types = ["blank", "single", "multiple", "judge", "compute", "proof", "essay"]
+    questions = [
+        {"type": "single", "target_chapter": {"id": "c1", "title": "导数"},
+         "stem": "哪个是平方函数的导数？", "options": ["A. $2x$", "B. $x^2$"],
+         "answer": "A", "analysis": "A 正确，由幂法则得 $2x$。\nB 错误，给出的是原函数。"},
+        {"type": "blank", "target_chapter": {"id": "c2", "title": "概率"},
+         "stem": "公平硬币一次正面、两次均为正面的概率分别是____、____。",
+         "answer": r"$\frac{1}{2}$、$\frac{1}{4}$",
+         "analysis": "第一空，两面等可能。\n第二空，独立概率相乘得 $\\frac{1}{4}$。"},
+        *[{"type": kind, "stem": f"旧题 {kind}"} for kind in types[2:]],
+    ]
+    response = client.post("/api/export/docx", headers=teacher, json={
+        "title": "分章练习", "type_order": types, "questions": questions,
+    })
+    assert response.status_code == 200, response.text
+    document = _document(response.content)
+    paragraphs = document.findall("w:body/w:p", NS)
+    lines = _paragraphs(document)
+    blank = next(i for i, line in enumerate(lines) if line.startswith("1. 【概率】"))
+    assert len(paragraphs[blank + 1].findall(".//m:f", NS)) == 2
+    assert lines[blank + 2] == "解析：第一空，两面等可能。"
+    assert lines[blank + 3].startswith("第二空，独立概率相乘得")
+    assert paragraphs[blank + 3].find(".//m:f", NS) is not None
+    choice = lines.index("2. 【导数】哪个是平方函数的导数？")
+    assert paragraphs[choice + 2].find(".//m:sSup", NS) is not None
+    assert lines[choice + 3] == "答案：A"
+    assert lines[choice + 4].startswith("解析：A 正确，由幂法则得")
+    assert paragraphs[choice + 4].find(".//m:oMath", NS) is not None
+    assert lines[choice + 5] == "B 错误，给出的是原函数。"
+    for number, kind in enumerate(types[2:], 3):
+        assert f"{number}. 旧题 {kind}" in lines

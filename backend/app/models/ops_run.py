@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from enum import StrEnum
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -165,3 +165,4 @@ class OpsRun(Base):
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    model_diagnostic: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))

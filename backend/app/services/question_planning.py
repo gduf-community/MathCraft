@@ -242,7 +242,7 @@ def requirements_from_state(state: dict) -> QuestionRequirements:
         return _identify_constraints(QuestionPlan.model_validate(raw_plan).requirements)
     fields = {key: state[key] for key in (
         "scope", "allowed_sources", "maximum_original_percent", "maximum_original_count",
-        "detailed_analysis",
+        "detailed_analysis", "require_parent",
     ) if key in state}
     if state.get("source_mode") and not fields.get("allowed_sources"):
         fields["allowed_sources"] = [state["source_mode"]]
@@ -550,6 +550,8 @@ def merge_requirements(state: dict, extracted: dict) -> QuestionRequirements:
         data["allowed_sources"] = [extracted["source_mode"]]
     if extracted.get("allowed_sources"):
         data["allowed_sources"] = extracted["allowed_sources"]
+    if extracted.get("require_parent") is not None:
+        data["require_parent"] = extracted["require_parent"]
     for key in extracted.get("clear_original_limits") or []:
         if key in ("maximum_original_percent", "maximum_original_count"):
             data[key] = extracted.get(key)
@@ -585,6 +587,8 @@ def params_from_plan(state: dict, bank_id: str, document_id: str) -> tuple[Gener
                 for source in sources:
                     if source not in allowed:
                         allowed.append(source)
+    if allowed is None and not any(row.allowed_sources for row in req.chapter_sources):
+        allowed = ["variant_data", "variant_context", "new"]
     scope = req.scope.strip() or "、".join(chapter.title for chapter in req.chapters) or "全部章节"
     params = GenerateParams(
         kb_id=bank_id, doc_id=document_id, types=types, scope=scope,
@@ -593,7 +597,7 @@ def params_from_plan(state: dict, bank_id: str, document_id: str) -> tuple[Gener
         maximum_original_percent=req.maximum_original_percent,
         maximum_original_count=req.maximum_original_count,
         constraints=[item.text for item in req.constraints],
-        detailed_analysis=req.detailed_analysis,
+        detailed_analysis=req.detailed_analysis, require_parent=req.require_parent,
         original_version=plan.original_version, simplified_version=plan.simplified_version,
         source_version=plan.original_version, question_plan=plan,
     )

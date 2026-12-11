@@ -3,6 +3,7 @@ import { authenticatedOperation } from './session'
 import { apiUrl } from './urls'
 import { ApiError } from './backend'
 import type { Question, QuestionType } from '../types'
+import type { TargetChapter } from '../types/chapter'
 
 export interface ExportDocxPayload {
   title: string
@@ -20,6 +21,7 @@ export interface ExportDocxPayload {
     answer: string
     analysis: string
     knowledge_point?: string
+    target_chapter?: TargetChapter
   }[]
 }
 
@@ -33,6 +35,7 @@ function payloadFromQuestion(q: Question): ExportDocxPayload['questions'][number
     answer: q.answer,
     analysis: q.analysis,
     knowledge_point: q.knowledgePoint,
+    target_chapter: q.targetChapter,
   }
 }
 

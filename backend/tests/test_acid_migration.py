@@ -21,7 +21,8 @@ def test_main_and_ops_revisions_form_one_unambiguous_history() -> None:
             "error", message=r"Revision .* is present more than once", category=UserWarning,
         )
         scripts = ScriptDirectory(str(versions))
-        assert scripts.get_heads() == ["datareceipts20261208"]
+        assert scripts.get_heads() == ["modeldiag20261211"]
+        assert scripts.get_revision("modeldiag20261211").down_revision == "datareceipts20261208"
         assert scripts.get_revision("datareceipts20261208").down_revision == "dataresults20261208"
         assert scripts.get_revision("dataresults20261208").down_revision == "chatcontext20261207"
         assert scripts.get_revision("chaptergen20261207").down_revision == "retiregen20261204"
@@ -92,7 +93,7 @@ class AcidMigrationTests(AuthCommandCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM generation_runs").fetchone(), (0,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("datareceipts20261208",)])
+                             [("modeldiag20261211",)])
 
     def test_legacy_ops_revision_requires_reconciliation_before_upgrade(self) -> None:
         """旧 V2 同号数据库不会被新版本图自动识别，也不能覆盖旧台账。"""
@@ -117,6 +118,7 @@ class AcidMigrationTests(AuthCommandCase):
             "chatcontext20261207_summary.py",
             "dataresults20261208_query_snapshots.py",
             "datareceipts20261208_message_receipts.py",
+            "modeldiag20261211_ops_model_diagnostic.py",
             "approval20261202_chat_approvals.py",
             "kbconfirm20261130_generation_shortage.py",
             "kbfix20261130_document_publication.py",
@@ -185,7 +187,7 @@ class AcidMigrationTests(AuthCommandCase):
             self.assertEqual(db.execute("SELECT * FROM generation_runs").fetchall(), before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("datareceipts20261208",)])
+                             [("modeldiag20261211",)])
 
     def test_upgrade_preserves_answers_and_backfills_snapshot(self) -> None:
         with closing(sqlite3.connect(self.database)) as db:
@@ -234,4 +236,4 @@ class AcidMigrationTests(AuthCommandCase):
         with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("SELECT * FROM attempt_answers").fetchall(), before)
             self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
-                             [("datareceipts20261208",)])
+                             [("modeldiag20261211",)])

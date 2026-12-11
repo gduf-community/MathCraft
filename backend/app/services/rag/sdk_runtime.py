@@ -42,8 +42,8 @@ class ContextLimitError(llm.LLMError):
 
     code = "context_length_exceeded"
 
-    def __init__(self) -> None:
-        super().__init__(llm.CONTEXT_LIMIT)
+    def __init__(self, *, diagnostic: llm.ModelDiagnostic | None = None) -> None:
+        super().__init__(llm.CONTEXT_LIMIT, diagnostic=diagnostic)
 
 
 class InvalidTermination(llm.LLMError):
@@ -361,7 +361,9 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
                         )
                     except APIStatusError as exc:
                         if _rejects_images(exc, request_input):
-                            raise llm.LLMError(llm.IMAGE_UNSUPPORTED) from None
+                            raise llm.model_failure(
+                                exc, "sdk", self._runtime, message=llm.IMAGE_UNSUPPORTED,
+                            ) from None
                         raise
                     details["usage_in"] = response.usage.input_tokens
                     details["usage_out"] = response.usage.output_tokens
@@ -620,6 +622,7 @@ def _run_with_platform_retry(
     allow_fallback: bool = True, can_restart: Callable[[], bool] | None = None,
     propagate_tool_errors: bool = False,
 ) -> tuple[_T, llm.LlmRuntime]:
+    active = runtime
     try:
         try:
             return asyncio.run(invoke(runtime)), runtime
@@ -631,17 +634,27 @@ def _run_with_platform_retry(
             if fallback is None:
                 raise
             check_cancellation(cancel_check)
-            return asyncio.run(invoke(fallback)), fallback
+            active = fallback
+            return asyncio.run(invoke(active)), active
     except MaxTurnsExceeded:
-        raise TurnBudgetExceeded("本轮已达到工作流的推理次数上限") from None
+        error = TurnBudgetExceeded("本轮已达到工作流的推理次数上限")
+        error.diagnostic = llm.model_failure(error, "sdk", active, fallback=active is not runtime).diagnostic
+        raise error from None
+    except llm.LLMError as exc:
+        diag = llm.model_failure(exc, "sdk", active, fallback=active is not runtime).diagnostic
+        exc.diagnostic = diag.model_copy(update={"fallback": active is not runtime})
+        raise
     except (OpenAIError, AgentsException) as exc:
         if (propagate_tool_errors and isinstance(exc, UserError)
                 and isinstance(exc.__cause__, Exception)
                 and not isinstance(exc.__cause__, AgentsException)):
             raise exc.__cause__ from None
         if isinstance(exc, APIStatusError) and _is_context_overflow(exc):
-            raise ContextLimitError() from None
-        raise llm.LLMError(llm.friendly_error(exc)) from None
+            failure = llm.model_failure(
+                exc, "sdk", active, message=llm.CONTEXT_LIMIT, fallback=active is not runtime,
+            )
+            raise ContextLimitError(diagnostic=failure.diagnostic) from None
+        raise llm.model_failure(exc, "sdk", active, fallback=active is not runtime) from None
     finally:
         check_cancellation(cancel_check)
 
@@ -663,6 +676,7 @@ def run_json_agent(
     instructions, input_items, tools = prepare_agent(name, instructions, input_items, tools or [])
     strict_route = runtime is not None
     runtime = runtime if runtime is not None else llm.resolve_llm_runtime(api_key)
+    initial_source = runtime.source
     offered_tools: list[Tool] = list(tools or ())
     budget = max_output_tokens
     format_feedback: list[TResponseInputItem] = []
@@ -720,4 +734,6 @@ def run_json_agent(
                     )},
                 ])
             else:
-                raise llm.LLMError(llm._INVALID_JSON) from None
+                raise llm.invalid_json(
+                    "sdk", runtime, output, parse_error=exc, fallback=runtime.source != initial_source,
+                ) from None

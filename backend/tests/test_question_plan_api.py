@@ -208,44 +208,58 @@ def test_message_persists_exact_type_and_difficulty_plan_and_replays_once(
     _assert_replay_and_recovery(client, teacher, session_id, body, delivery, sdk_model)
 
 
-@pytest.mark.parametrize("explicit_total", [True, False], ids=["total-only", "model-chooses-total"])
+@pytest.mark.parametrize(("explicit_total", "require_parent"), [
+    (True, False), (True, True), (False, False),
+], ids=["eight-new", "eight-new-from-parent", "model-chooses-total"])
 def test_model_allocates_missing_counts_and_difficulties_without_inventing_user_constraints(
-    client, teacher, published_context, sdk_model, explicit_total,
+    client, teacher, published_context, sdk_model, explicit_total, require_parent,
 ) -> None:
     """Model allocations execute immediately while user requirements retain their original scope."""
     _, _, session_id, _ = published_context
-    requirements = {"scope": "导数", "allowed_types": ["single", "compute"],
-                    "allowed_sources": ["new"]}
+    requirements = {"scope": "导数的几何意义", "allowed_types": ["single", "compute"]}
+    total = 8 if explicit_total else 3
     if explicit_total:
-        requirements["total_count"] = 3
+        requirements["total_count"] = total
+        requirements["allowed_sources"] = ["new"]
+    if require_parent:
+        requirements["require_parent"] = True
     allocations = [
         {"target_chapter": None, "type": "single", "difficulty": "低", "count": 1},
-        {"target_chapter": None, "type": "compute", "difficulty": "高", "count": 2},
+        {"target_chapter": None, "type": "compute", "difficulty": "高", "count": total - 1},
     ]
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "requirement_updates": [{"action": "set", "requirements": requirements}],
         "question_plan": {"requirements": {}, "allocations": allocations,
-                          "reason": "用一道基础单选检查概念，两道综合计算练习方法。"},
+                          "reason": "用一道基础单选检查概念，其余综合计算练习方法。"},
     }})
     _chapter_strategy(sdk_model)
     body = {"request_id": str(uuid4()), "mode": "generate",
-            "message": ("导数出3道题，包含单选和计算，难度由你安排，全部全新命题。" if explicit_total
-                        else "导数出一些单选和计算题，数量和难度由你安排，全部全新命题。")}
+            "message": ("按导数的几何意义出8道全新题，包含单选和计算，难度由你安排。" if explicit_total
+                        else "按导数的几何意义出一些单选和计算题，数量和难度由你安排。")}
+    if require_parent:
+        body["message"] += "每题都必须基于母题。"
     response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher, json=body)
     assert response.status_code == 200, response.text
     delivery = response.json()
+    if require_parent:
+        assert delivery["delivery_reason"] == "parent_material_required"
+        assert delivery["slot_state"]["parent_confirmation_pending"]
+        assert delivery["questions"] == [] and delivery["batch_id"] is None
+        return
     assert delivery["done"] and delivery["delivery_status"] == "complete", delivery
-    assert delivery["question_plan"]["total_count"] == 3
+    assert delivery["question_plan"]["total_count"] == total
     assert delivery["question_plan"]["allocations"] == allocations
     with SessionLocal() as db:
         saved = json.loads(db.get(ChatSession, session_id).slot_state_json)["question_requirements"]
-        assert saved["total_count"] == (3 if explicit_total else None)
+        assert saved["total_count"] == (total if explicit_total else None)
+        assert saved["allowed_sources"] == (["new"] if explicit_total else None)
         assert saved["difficulties"] is None and saved["quotas"] == []
         questions = db.scalars(select(SavedQuestion)).all()
         assert Counter((question.type, question.difficulty) for question in questions) == {
-            ("single", "低"): 1, ("compute", "高"): 2,
+            ("single", "低"): 1, ("compute", "高"): total - 1,
         }
-        assert all(question.source_mode == "new" for question in questions)
+        assert all(question.source_mode == "new" and question.classification == "innovative"
+                   and question.provenance_json is None for question in questions)
     _assert_public(delivery)
     _assert_replay_and_recovery(client, teacher, session_id, body, delivery, sdk_model)
 
@@ -362,41 +376,74 @@ def test_multichapter_plan_persists_chapter_sources_and_counts_before_replay(
     _assert_replay_and_recovery(client, teacher, session_id, body, delivery, sdk_model)
 
 
+@pytest.mark.parametrize("partial_catalog", [False, True], ids=["missing-scope", "missing-chapter"])
 def test_latest_constraint_replaces_prior_instruction_without_resetting_source_permission(
-    client, teacher, published_context, sdk_model,
+    client, teacher, published_context, sdk_model, partial_catalog,
 ) -> None:
     """A later edit changes the solver instruction and retains unrelated confirmed requirements."""
-    _, _, session_id, _ = published_context
+    _, doc, session_id, _ = published_context
     base = f"/api/chat/sessions/{session_id}"
+    scope_edit = {}
+    clarification = "请补充考查范围。"
+    first_scope = "范围稍后补充"
+    if partial_catalog:
+        with SessionLocal.begin() as db:
+            db.get(Document, doc.id).chapter_contents_json = json.dumps(
+                ["第一章 导数", "第二章 积分", "第三章 级数"], ensure_ascii=False,
+            )
+        scope_edit = {"scope": "第三章 级数"}
+        clarification = "第三章的正文边界无法核验，可以改按已定位的导数知识点出题吗？"
+        first_scope = "范围为第三章级数"
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "requirement_updates": [{"action": "set", "requirements": {
+            **scope_edit,
             "total_count": 1, "allowed_types": ["compute"],
             "allowed_sources": ["new"], "maximum_original_count": 0,
             "constraints": [{"id": "solution-methods", "text": "解析给出两种解法"}],
         }}],
-        "clarification": "请补充考查范围。",
+        "clarification": clarification, "clarification_reason": "scope_unresolved",
     }})
     first = client.post(f"{base}/messages", headers=teacher, json={
         "request_id": str(uuid4()), "mode": "generate",
-        "message": "先记录一道计算题，只允许全新命题，解析给出两种解法，范围稍后补充。",
+        "message": f"先记录一道计算题，只允许全新命题，解析给出两种解法，{first_scope}。",
     })
     assert first.status_code == 200, first.text
+    assert first.json()["reply"] == clarification and not first.json()["done"]
     assert first.json()["questions"] == [] and first.json()["batch_id"] is None
+    if partial_catalog:
+        with SessionLocal() as db:
+            state = json.loads(db.get(ChatSession, session_id).slot_state_json)
+            assert state["question_requirements"]["scope"] == "第三章 级数"
+            assert "question_plan" not in state
     _assert_public(first.json())
-    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
-        "requirement_updates": [{"action": "replace", "requirements": {
-            "scope": "导数",
-            "constraints": [{"id": "solution-methods", "text": "解析只给出一种解法"}],
-        }}],
-        "question_plan": {
-            "requirements": {}, "reason": "保留一道计算题，按常规中等难度执行最新解析要求。",
-            "allocations": [{"target_chapter": None, "type": "compute",
-                             "difficulty": "中", "count": 1}],
-        },
-    }})
+    def replan(call: SdkCall) -> dict:
+        context = question_strategy_state(call)
+        assert context["task_state"] == "continuing"
+        assert context["pending_clarification"] == clarification
+        assert context["current_requirements"]["allowed_sources"] == ["new"]
+        if partial_catalog:
+            assert context["current_requirements"]["scope"] == "第三章 级数"
+            assert context["planning_material"]["catalog"]
+            assert not context["planning_material"]["catalog_complete"]
+        return {"requirements": {
+            "task_action": "continue",
+            "requirement_updates": [{"action": "replace", "requirements": {
+                "scope": "导数",
+                "constraints": [{"id": "solution-methods", "text": "解析只给出一种解法"}],
+            }}],
+            "question_plan": {
+                "requirements": {}, "reason": "保留一道计算题，按常规中等难度执行最新解析要求。",
+                "allocations": [{"target_chapter": None, "type": "compute",
+                                 "difficulty": "中", "count": 1}],
+            },
+        }}
+
+    sdk_model.on_tool("request_questions", replan)
     _chapter_strategy(sdk_model)
     second = client.post(f"{base}/messages", headers=teacher, json={
-        "request_id": str(uuid4()), "message": "范围为导数，改成解析只给出一种解法，其他要求不变。",
+        "request_id": str(uuid4()),
+        "message": ("就按你建议的范围，解析改为一种解法。" if partial_catalog else
+                    "范围为导数，解析改为一种解法，其他要求不变。"),
     })
     assert second.status_code == 200, second.text
     delivery = second.json()
@@ -407,6 +454,7 @@ def test_latest_constraint_replaces_prior_instruction_without_resetting_source_p
     with SessionLocal() as db:
         session = db.get(ChatSession, session_id)
         requirements = json.loads(session.slot_state_json)["question_requirements"]
+        assert requirements["scope"] == "导数"
         assert requirements["constraints"] == [
             {"id": "solution-methods", "text": "解析只给出一种解法"},
         ]

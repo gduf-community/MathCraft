@@ -4,21 +4,26 @@
 Fernet 加密存库）→ 部署环境变量。前两者均可覆盖模型与接口地址。
 """
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import BoundedSemaphore, Lock
-from typing import Callable, Literal, TypeVar
+from typing import Callable, Literal, TypeGuard, TypeVar, get_args
 
-from httpx import TimeoutException
-from openai import APIStatusError, APITimeoutError, OpenAI
+from httpx import TimeoutException, TransportError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
 from app.config import settings
 from app.evaluation.question_trace import trace_stage
+from app.schemas.model_diagnostic import (
+    DiagnosticKind, DiagnosticStage, FormatError, ModelDiagnostic, ProviderValue, ShapeType,
+)
 from app.services import latex_utils
 from app.services.generation_cancellation import (
     GenerationCanceled,
@@ -69,6 +74,61 @@ def run_with_model_slot(
 
 class LLMError(RuntimeError):
     """模型调用失败；只有白名单中的固定提示可直接公开。"""
+
+    def __init__(self, message: str, *, diagnostic: ModelDiagnostic | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic or ModelDiagnostic(kind=_local_kind(self, message))
+
+
+def _local_kind(exc: LLMError, message: str) -> DiagnosticKind:
+    code = getattr(exc, "code", None)
+    if code in ("invalid_termination", "turn_budget_exceeded"):
+        return code
+    kinds: dict[str, DiagnosticKind] = {
+        _INVALID_JSON: "invalid_json", CONTEXT_LIMIT: "context_limit",
+        IMAGE_UNSUPPORTED: "image_unsupported", MISSING_KEY: "missing_key",
+        _TIMEOUT_ERROR: "timeout",
+    }
+    return kinds.get(message, "model_error")
+
+
+_diagnostic_sink: ContextVar[Callable[[ModelDiagnostic, bool], None] | None] = ContextVar(
+    "model_diagnostic_sink", default=None,
+)
+
+
+@contextmanager
+def observe_diagnostics(sink: Callable[[ModelDiagnostic, bool], None]) -> Iterator[None]:
+    """Bind one run's observer, including its context-propagating generation workers."""
+    token = _diagnostic_sink.set(sink)
+    try:
+        yield
+    finally:
+        _diagnostic_sink.reset(token)
+
+
+def observe_candidate_outcome(
+    kind: Literal["candidate_schema", "no_candidates"], *, raw: str | None = None,
+    parse_error: json.JSONDecodeError | None = None,
+) -> None:
+    """Record a candidate output observation independently of transport failures."""
+    if sink := _diagnostic_sink.get():
+        diagnostic = ModelDiagnostic(kind=kind, stage="candidate")
+        if raw is not None:
+            diagnostic = format_diagnostic(
+                diagnostic, raw, parse_error,
+                "empty_candidates" if kind == "no_candidates" else "schema_mismatch",
+            )
+        sink(diagnostic, False)
+
+
+def observe_failure(exc: LLMError, stage: DiagnosticStage, *, terminal: bool = False) -> None:
+    """Keep the innermost known stage when an error passes through generation layers."""
+    if exc.diagnostic.stage is None:
+        exc.diagnostic = exc.diagnostic.model_copy(update={"stage": stage})
+    if sink := _diagnostic_sink.get():
+        sink(exc.diagnostic, terminal)
+
 
 
 MISSING_KEY = "DeepSeek API Key 未配置：请到个人中心 → API 配置中填写"
@@ -183,6 +243,142 @@ class LlmRuntime:
     def credentials(self) -> tuple[str, str, str]:
         """供客户端缓存使用的完整三元组。"""
         return self.api_key, self.base_url, self.model
+
+
+def _fingerprint(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _shape(value: object) -> ShapeType:
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "null" if value is None else "string"
+
+
+def _known_provider_value(value: object) -> TypeGuard[ProviderValue]:
+    return isinstance(value, str) and value in get_args(ProviderValue)
+
+
+def _provider_value(value: object) -> ProviderValue | None:
+    if value is None:
+        return None
+    return value if _known_provider_value(value) else "other"
+
+
+def model_failure(
+    exc: Exception, client: Literal["llm", "sdk"], runtime: LlmRuntime | None = None, *,
+    message: str | None = None, fallback: bool = False,
+) -> LLMError:
+    """Project the final attempted route and SDK metadata onto a closed error schema."""
+    safe = message or friendly_error(exc)
+    if isinstance(exc, LLMError) and exc.diagnostic.client is not None:
+        diagnostic = exc.diagnostic
+        if fallback and not diagnostic.fallback:
+            diagnostic = diagnostic.model_copy(update={"fallback": True})
+        return LLMError(safe, diagnostic=diagnostic)
+    error = LLMError(safe)
+    kind = exc.diagnostic.kind if isinstance(exc, LLMError) else error.diagnostic.kind
+    if isinstance(exc, (APITimeoutError, TimeoutException, TimeoutError)):
+        kind = "timeout"
+    elif isinstance(exc, (APIConnectionError, TransportError)):
+        kind = "connection"
+    elif isinstance(exc, APIStatusError) and kind not in ("context_limit", "image_unsupported"):
+        kind = "http"
+    body = getattr(exc, "body", None)
+    shape = {}
+    if isinstance(body, dict):
+        if "error" in body:
+            shape["error"] = _shape(body["error"])
+            body = body["error"]
+        if isinstance(body, dict):
+            shape.update({k: _shape(body[k]) for k in ("code", "message", "type", "param")
+                          if k in body})
+    status = getattr(exc, "status_code", None)
+    error.diagnostic = ModelDiagnostic.model_validate(dict(
+        kind=kind, client=client, source=runtime.source if runtime else None,
+        model_ref=_fingerprint(runtime.model) if runtime else None, fallback=fallback,
+        http_status=status if type(status) is int and 100 <= status <= 599 else None,
+        request_ref=_fingerprint(getattr(exc, "request_id", None)),
+        provider_code=_provider_value(getattr(exc, "code", None)) if not isinstance(exc, LLMError) else None,
+        provider_type=_provider_value(getattr(exc, "type", None)),
+        provider_param=_provider_value(getattr(exc, "param", None)), response_shape=shape,
+    ))
+    return error
+
+
+_JSON_SCALAR = re.compile(r'(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+
+
+def _response_fragment(content: str) -> str:
+    """Project JSON tokens to punctuation and masks. Stop at the first non-JSON token."""
+    content = content[:8192]
+    fragment: list[str] = []
+    index = 0
+    while index < len(content) and len(fragment) < 96:
+        char = content[index]
+        index += 1
+        if char.isspace():
+            continue
+        if char in "{}[]:,":
+            fragment.append(char)
+            continue
+        fragment.append("*")
+        if char == '"':
+            while index < len(content):
+                current = content[index]
+                index += 1
+                if current == "\\":
+                    index += 1
+                elif current == '"':
+                    break
+        elif scalar := _JSON_SCALAR.match(content, index - 1):
+            index = scalar.end()
+        else:
+            break
+    return "".join(fragment)
+
+
+def format_diagnostic(
+    diagnostic: ModelDiagnostic, content: str, error: json.JSONDecodeError | None,
+    category: FormatError,
+) -> ModelDiagnostic:
+    """Retain only structural tokens and the offset into the parser's JSON input."""
+    if error is not None:
+        if error.msg == "顶层必须是 JSON 对象":
+            category = "top_level_non_object"
+        elif error.pos >= len(error.doc.rstrip()) or error.msg.startswith("Unterminated string"):
+            category = "truncated"
+        else:
+            category = "invalid_syntax"
+    return diagnostic.model_copy(update={
+        "response_fragment": _response_fragment(content),
+        "format_error": category, "json_error_position": error.pos if error else None,
+    })
+
+
+def invalid_json(
+    client: Literal["llm", "sdk"], runtime: LlmRuntime, content: object, *,
+    parse_error: json.JSONDecodeError, finish_reason: object = None, fallback: bool = False,
+) -> LLMError:
+    """Describe the output envelope without retaining model text or generated JSON keys."""
+    error = model_failure(LLMError(_INVALID_JSON), client, runtime, fallback=fallback)
+    reason = finish_reason if finish_reason in ("stop", "length", "tool_calls", "content_filter",
+                                                "function_call") else None
+    error.diagnostic = error.diagnostic.model_copy(update={
+        "response_shape": {"content": _shape(content)}, "finish_reason": reason,
+    })
+    error.diagnostic = format_diagnostic(
+        error.diagnostic, parse_error.doc, parse_error, "invalid_syntax",
+    )
+    return error
 
 
 class ResolvedApiKey(str):
@@ -433,12 +629,17 @@ def _request(
         check_cancellation(cancel_check)
         fallback = platform_retry(runtime, exc)
         if fallback is None:
-            raise
+            raise model_failure(exc, "llm", runtime) from None
         check_cancellation(cancel_check)
-        response = _create(
-            {**kwargs, "model": fallback.model}, fallback, thinking_off, cancel_check,
-            thinking=thinking, model_slot_held=model_slot_held,
-        )
+        try:
+            response = _create(
+                {**kwargs, "model": fallback.model}, fallback, thinking_off, cancel_check,
+                thinking=thinking, model_slot_held=model_slot_held,
+            )
+        except GenerationCanceled:
+            raise
+        except Exception as retry_exc:
+            raise model_failure(retry_exc, "llm", fallback, fallback=True) from None
         runtime = fallback
     return response, runtime
 
@@ -457,8 +658,11 @@ def chat_json(
     budget = max_tokens
     left = retries
     escalations = 0
+    runtime = None
+    initial_source = None
     try:
         runtime = run_checked(cancel_check, resolve_llm_runtime, api_key)
+        initial_source = runtime.source
         while True:
             check_cancellation(cancel_check)
             kwargs: dict = {
@@ -493,12 +697,18 @@ def chat_json(
                         )},
                     ]
                     continue
-                raise LLMError(_INVALID_JSON) from None
+                raise invalid_json(
+                    "llm", runtime, content, parse_error=exc,
+                    finish_reason=getattr(resp.choices[0], "finish_reason", None),
+                    fallback=runtime.source != initial_source,
+                ) from None
     except GenerationCanceled:
         raise
     except Exception as exc:  # noqa: BLE001
         check_cancellation(cancel_check)
-        raise LLMError(friendly_error(exc)) from None
+        raise model_failure(
+            exc, "llm", runtime, fallback=runtime is not None and runtime.source != initial_source,
+        ) from None
 
 
 def chat_text(
@@ -512,8 +722,11 @@ def chat_text(
     *, thinking: bool | None = None,
 ) -> str:
     """返回文本，保持参数、取消传播与固定安全错误。"""
+    runtime = None
+    initial_source = None
     try:
         runtime = run_checked(cancel_check, resolve_llm_runtime, api_key)
+        initial_source = runtime.source
         kwargs: dict = {
             "model": runtime.model, "messages": messages, "temperature": temperature,
         }
@@ -521,7 +734,7 @@ def chat_text(
             kwargs["max_tokens"] = max_tokens
         if response_format:
             kwargs["response_format"] = response_format
-        resp, _ = run_checked(
+        resp, runtime = run_checked(
             cancel_check, _request, kwargs, runtime, api_key, thinking_off, cancel_check,
             thinking=thinking,
         )
@@ -530,7 +743,9 @@ def chat_text(
         raise
     except Exception as exc:  # noqa: BLE001
         check_cancellation(cancel_check)
-        raise LLMError(friendly_error(exc)) from None
+        raise model_failure(
+            exc, "llm", runtime, fallback=runtime is not None and runtime.source != initial_source,
+        ) from None
 
 
 def chat_stream(
@@ -543,15 +758,18 @@ def chat_stream(
     *, thinking: bool | None = None,
 ) -> Iterator[str]:
     """流式交付增量；等待已发起的流退出并关闭后再传播取消。"""
+    runtime = None
+    initial_source = None
     try:
         runtime = run_checked(cancel_check, resolve_llm_runtime, api_key)
+        initial_source = runtime.source
         kwargs: dict = {
             "model": runtime.model, "messages": messages, "temperature": temperature, "stream": True,
         }
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
         with model_call_slot(cancel_check):
-            resp, _ = _request(
+            resp, runtime = _request(
                 kwargs, runtime, api_key, thinking_off, cancel_check, thinking=thinking,
                 model_slot_held=True,
             )
@@ -575,4 +793,6 @@ def chat_stream(
         raise
     except Exception as exc:  # noqa: BLE001
         check_cancellation(cancel_check)
-        raise LLMError(friendly_error(exc)) from None
+        raise model_failure(
+            exc, "llm", runtime, fallback=runtime is not None and runtime.source != initial_source,
+        ) from None

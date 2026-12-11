@@ -17,7 +17,6 @@ from app.schemas.question import GenerateParams, Question, TypeCount
 from app.services import generation, question_dedup, question_review
 from app.services.rag import embeddings, llm
 from app.services.rag.prompts import HYDE_SYSTEM
-from app.services.question_review import _review_json as real_review_json
 from app.services.question_review import review_questions as real_review
 from conftest import create_bank
 from test_generation_acid import resources, session_for
@@ -209,25 +208,13 @@ def test_chat_generation_releases_review_transaction_before_models(
         observe("hyde")
         return "导数描述水量的瞬时变化率。"
 
-    shadow_result = {"tier": "低", "evidence": "匀速注水的变化率可直接从题面读取。"}
-    default_review_json = question_review._review_json
-
-    def review_json(messages: list[dict], *args, **kwargs) -> dict:
-        if messages and messages[0]["content"] == question_review.BLIND_DIFFICULTY_PROMPT:
-            return real_review_json(messages, *args, **kwargs)
-        return default_review_json(messages, *args, **kwargs)
-
-    def blind_review(_) -> str:
-        observe("shadow_judge")
-        return json.dumps(shadow_result, ensure_ascii=False)
-
     def embed(texts):
         observe("embed")
         return [[1.0] for _ in texts]
 
     sdk_model.on_tool("request_questions", requirements)
-    sdk_model.on_reply(question_review.BLIND_DIFFICULTY_PROMPT, blind_review)
-    monkeypatch.setattr(question_review, "_review_json", review_json)
+    blind_review = Mock()
+    monkeypatch.setattr(question_review, "_blind_difficulty", blind_review)
     monkeypatch.setattr(llm, "chat_stream", generate)
     monkeypatch.setattr(llm, "chat_json", model_json)
     monkeypatch.setattr(llm, "chat_text", model_text)
@@ -243,10 +230,12 @@ def test_chat_generation_releases_review_transaction_before_models(
     question, = payload["questions"]
     assert question["classification"] == "variant" and question["answer"] == "C"
     assert question["provenance"]["chunk_ids"] == [chunk_id]
-    assert question["difficultyReview"]["shadow"] == {"version": "blind-v1", **shadow_result}
+    blind_review.assert_not_called()
+    assert "shadow" not in question["difficultyReview"]
+    assert question["difficultyReview"]["judgeTotals"] == [2, 2]
     corpus.assert_called_once()
     expected = {
-        "generate", "variant", "solve", "explain", "judge", "embed", "dedup", "sdk", "shadow_judge",
+        "generate", "variant", "solve", "explain", "judge", "embed", "dedup", "sdk",
     }
     assert expected <= {stage for stage, _ in observations}
     assert [stage for stage, released in observations if not released] == []
