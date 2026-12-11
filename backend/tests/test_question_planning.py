@@ -337,7 +337,7 @@ def test_source_confirmation_keeps_new_plan_when_no_execution_checkpoint_exists(
 
 
 def test_catalog_context_is_access_checked_pinned_and_lazy(monkeypatch):
-    from app.services import rag
+    from app.services.rag import chapter_material, material_retrieval
 
     pins = []
     loads = []
@@ -355,8 +355,8 @@ def test_catalog_context_is_access_checked_pinned_and_lazy(monkeypatch):
         return SimpleNamespace(chapters=[_chapter(1)], complete=False,
                                issues=["目录尚不完整"]), {}
 
-    monkeypatch.setattr(rag, "material_retrieval", SimpleNamespace(pin_material=pin), raising=False)
-    monkeypatch.setattr(rag, "chapter_material", SimpleNamespace(load_snapshot=load), raising=False)
+    monkeypatch.setattr(material_retrieval, "pin_material", pin)
+    monkeypatch.setattr(chapter_material, "load_snapshot", load)
     ctx = SimpleNamespace(session=SimpleNamespace(bank_id="bank", document_id="doc"),
                           user=SimpleNamespace(id="user"), message="导数知识点出题",
                           slot_state={}, cancel_check=lambda: False, check_access=None)

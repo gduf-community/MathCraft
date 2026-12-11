@@ -341,7 +341,7 @@ def test_legacy_pending_text_uses_the_verified_original_suggestion(
 
 @pytest.mark.parametrize("mode", ["generate", "creative"])
 def test_normal_source_override_cannot_replace_text_requirements(
-    client, teacher, chat_context, sdk_model, monkeypatch, mode,
+    client, teacher, chat_context, sdk_model, monkeypatch, mode, db,
 ):
     """旧客户端的普通来源字段被忽略，正文抽取的来源、范围和配额仍完整保留。"""
     _, _, session_id, _ = chat_context
@@ -369,6 +369,9 @@ def test_normal_source_override_cannot_replace_text_requirements(
     assert result["slot_state"]["types"] == [quota]
     assert not result["done"] and result["batch_id"] is None and result["questions"] == []
     assert "请提供用于换背景的母题。" in result["reply"]
+    assert "章界" in result["reply"]
+    stored = json.loads(db.get(ChatSession, session_id).slot_state_json)
+    assert stored["_planning_context"]["requested_chapter_numbers"] == [2]
     history = client.get(base, headers=teacher)
     assert history.status_code == 200, history.text
     assert [item["text"] for item in history.json()["messages"] if item["role"] == "user"] == [

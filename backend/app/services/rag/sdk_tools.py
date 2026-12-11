@@ -218,7 +218,19 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             except ValueError as exc:
                 payload.pop("question_plan", None)
                 if requirements.clarification_reason != "scope_unresolved" or not requirements.clarification:
-                    payload["clarification"] = str(exc) + "。请补充章界，或确认是否改按知识点出题。"
+                    permissions = set(canonical.allowed_sources or [])
+                    has_material = (pinned.original_version or pinned.simplified_version
+                                    or ctx.images or state.get("image_exercise")
+                                    or any(item["kind"] == "attachment" for item in sources.index()))
+                    if not has_material and permissions and permissions <= {"variant_context", "variant_data"}:
+                        change = "或".join(label for mode, label in (
+                            ("variant_context", "换背景"), ("variant_data", "改数据"),
+                        ) if mode in permissions)
+                        payload["clarification"] = (
+                            f"请提供用于{change}的母题。请一并标明母题所在章节和可核验的章界。"
+                        )
+                    else:
+                        payload["clarification"] = str(exc) + "。请补充章界，或确认是否改按知识点出题。"
                 payload["clarification_reason"] = "scope_unresolved"
                 payload["_canonical_requirements"] = canonical.model_dump(mode="json")
                 payload["_planning_context"] = submission_facts
