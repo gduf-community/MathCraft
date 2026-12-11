@@ -185,6 +185,29 @@ def matches_chapter_selector(chapter_title: str, selector: str) -> bool:
     return key == _SELECTOR_SEPARATOR.sub("", chapter["title"]).casefold()
 
 
+_SCOPE_CHAPTER = re.compile(
+    rf"第\s*({_NUMBER})\s*(?:章?\s*[-~～至到—]\s*第?\s*({_NUMBER})\s*)?章"
+)
+
+
+def explicit_chapter_numbers(message: str) -> list[int]:
+    """Read numbered chapter selections and per-chapter counts in a generation request."""
+    selected: list[int] = []
+    for clause in re.split(r"[。；;！？!?\n]", _normalize(message)):
+        for match in _SCOPE_CHAPTER.finditer(clause):
+            before = clause[:match.start()].rstrip()
+            after = clause[match.end():].lstrip()
+            scope = re.search(r"(?:^|请|按|按照|依据|针对|范围为|范围是|覆盖|选取|从|[、，,和与及])$", before)
+            quota = re.match(r"(?:各|共|出)?\s*\d+\s*[道题]", after)
+            if not (scope or quota) or re.search(r"(?:不|别|不要)(?:按|包括|覆盖|选取)?$", before):
+                continue
+            start = _number(match[1])
+            end = _number(match[2]) if match[2] else start
+            if 0 < start <= end and end - start <= 100:
+                selected.extend(range(start, end + 1))
+    return list(dict.fromkeys(selected))
+
+
 def _same_chapter_title(first: str, second: str) -> bool:
     return matches_chapter_selector(first, second) and matches_chapter_selector(second, first)
 
@@ -298,7 +321,7 @@ def _append_piece(
         **row,
         "text": text,
         "section": (row["section"] or span.title) if indexable else span.title,
-        "chapter_indexable": indexable and text == row["text"],
+        "chapter_indexable": indexable,
         "chapter_body": body,
         "source_boundary": False,
     })
@@ -350,12 +373,19 @@ def _scan_original(
         overlap = _overlap(previous_text, raw)
         previous_text = raw
         lines = raw[overlap:].splitlines()
+        # Markdown chunks carry a heading path on each source paragraph. The row's
+        # section can already name the next chapter while these lines are still in the last.
+        has_paths = any(_CONTEXT.match(line.lstrip()) and " > " in line.partition("]")[0]
+                        for line in lines)
+        prior = active
+        overlap_in_prior = bool(overlap and prior and prior.original
+                                and prior.original[-1]["text"].endswith(raw[:overlap].rstrip()))
         pending: list[str] = []
         body = False
         divided = False
         for line_index, line in enumerate(lines):
             source_line, path = _line_context(
-                line.strip(), row["section"], use_section=line_index == 0,
+                line.strip(), row["section"], use_section=line_index == 0 and not has_paths,
             )
             heading = _HEADING.sub("", _normalize(source_line)).strip("*# ")
             context = next((item for part in path if (item := _chapter_heading(part))), None)
@@ -426,9 +456,14 @@ def _scan_original(
                         in_contents = False
                 pending.append(line)
         if active is not None:
+            section_chapters = [entry for part in _PATH_SEPARATOR.split(row["section"])
+                                if (entry := _chapter_heading(part))]
+            same_section = all(_same_chapter_title(title, active.title)
+                               for _, title in section_chapters)
             _append_piece(
                 active, row, pending, body,
-                indexable=not divided and not overlap and pending == lines,
+                indexable=not divided and pending == lines and same_section and
+                (not overlap or (prior is active and overlap_in_prior)),
             )
 
     _close_boundary(active)

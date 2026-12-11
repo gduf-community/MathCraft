@@ -658,6 +658,28 @@ def prepare_planning_context(
              "original_version": pinned.original_version,
              "simplified_version": pinned.simplified_version}
     requirements = requirements_from_state(ctx.slot_state)
+    prior_facts = ctx.slot_state.get("_planning_context") or {}
+    prior_numbers = prior_facts.get("requested_chapter_numbers", []) if (
+        prior_facts.get("document_id") == pinned.document_id
+    ) else []
+    requested = chapter_material.explicit_chapter_numbers(ctx.message)
+    clauses = re.split(r"[。；;，,]", ctx.message.strip(), maxsplit=2)
+    opening = clauses[0].strip()
+    confirmation = clauses[1].strip() if opening in ("同意", "确认") and len(clauses) > 1 else opening
+    changed_scope = "？" not in opening and "?" not in opening and (
+        re.match(r"^(?:请|同意|确认)?(?:不再按章节?|改按[^，。；]{1,50}知识点)", opening)
+        or (requested and re.match(r"^(?:请|同意|确认)?改(?:为)?按", opening))
+        or (ctx.slot_state.get("planning_clarification") and confirmation == "就按你建议的范围")
+    )
+    if not changed_scope:
+        requested = list(dict.fromkeys([
+            *prior_numbers,
+            *(n for ref in requirements.chapters
+              for n in chapter_material.explicit_chapter_numbers(ref.title)),
+            *requested,
+        ]))
+    if requested and not re.search(r"(?:按|覆盖|依据)(?:全书|全部章节|整本教材)", ctx.message):
+        facts["requested_chapter_numbers"] = requested
     needs_catalog = (force_catalog or requirements.all_chapters or requirements.chapters
                      or previous is not None
                      or isinstance(ctx.slot_state.get("chapter_requirements"), dict)
@@ -671,14 +693,29 @@ def prepare_planning_context(
         if temporary else chapter_material.load_snapshot(pinned, check)
     )
     return {
+        **facts,
         "catalog": [{"id": chapter.id, "title": chapter.title} for chapter in catalog.chapters],
         "catalog_complete": catalog.complete, "catalog_loaded": True,
         "catalog_issues": list(catalog.issues),
-        "bank_id": pinned.bank_id, "document_id": pinned.document_id,
         "temporary_chapters": [item.model_dump(mode="json") for item in temporary],
-        "original_version": pinned.original_version,
-        "simplified_version": pinned.simplified_version,
     }
+
+
+def bind_requested_chapters(requirements: QuestionRequirements, facts: dict) -> QuestionRequirements:
+    """Bind explicit chapter numbers to verified IDs before validating allocations."""
+    from app.services.rag.chapter_material import matches_chapter_selector
+
+    numbers = facts.get("requested_chapter_numbers", [])
+    if not numbers:
+        return requirements
+    chapters = []
+    for number in numbers:
+        matches = [row for row in facts["catalog"]
+                   if matches_chapter_selector(row["title"], str(number))]
+        if len(matches) != 1:
+            raise ValueError(f"第{number}章的正文边界尚未唯一定位，请核验章界或请用户确认改范围")
+        chapters.append(ChapterReference.model_validate(matches[0]))
+    return requirements.model_copy(update={"chapters": chapters, "all_chapters": False})
 
 
 def _submission_chapters(payload: dict) -> Iterator[dict]:
@@ -795,6 +832,7 @@ def finalize_plan(
         if isinstance(state.get("chapter_requirements"), dict):
             state = migrate_legacy_requirements(state, facts)
             requirements = requirements_from_state(state)
+        requirements = bind_requested_chapters(requirements, facts)
         if conflicts := requirement_conflicts(
             requirements, [ChapterReference.model_validate(row) for row in facts.get(
                 "catalog", proposed.catalog if proposed is not None else [],

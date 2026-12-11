@@ -126,7 +126,8 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             raise ChatCanceled()
 
     from app.services.question_planning import (
-        bind_planning_submission, finalize_plan, migrate_legacy_requirements, prepare_planning_context,
+        bind_planning_submission, bind_requested_chapters, finalize_plan, migrate_legacy_requirements,
+        prepare_planning_context,
         prepare_planning_state, requirement_conflicts, requirements_from_state,
     )
     from app.schemas.question import ChapterReference
@@ -212,6 +213,16 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             canonical = requirements_from_state(state)
             if not canonical.scope and scoped.get("scope"):
                 canonical = canonical.model_copy(update={"scope": scoped["scope"]})
+            try:
+                canonical = bind_requested_chapters(canonical, submission_facts)
+            except ValueError as exc:
+                payload.pop("question_plan", None)
+                if requirements.clarification_reason != "scope_unresolved" or not requirements.clarification:
+                    payload["clarification"] = str(exc) + "。请补充章界，或确认是否改按知识点出题。"
+                payload["clarification_reason"] = "scope_unresolved"
+                payload["_canonical_requirements"] = canonical.model_dump(mode="json")
+                payload["_planning_context"] = submission_facts
+                return payload
             state["question_requirements"] = canonical.model_dump(mode="json")
             payload["_canonical_requirements"] = state["question_requirements"]
             payload["_planning_context"] = submission_facts
