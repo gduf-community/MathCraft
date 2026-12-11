@@ -1368,3 +1368,8 @@ def test_candidate_duplicate_check_cancels_between_embedding_sub_batches(monkeyp
     with pytest.raises(GenerationCanceled):
         question_review._drop_duplicates([_q("待判重题")], corpus, cancel_check=cancel)
     assert requests == [corpus[:32]]
+
+
+def test_mathematical_asymmetry_is_not_a_draft_correction():
+    assert not question_review._has_draft_trace("可逆矩阵也可以不对称。")
+    assert question_review._has_draft_trace("答案为 2。不对，应该是 3。")

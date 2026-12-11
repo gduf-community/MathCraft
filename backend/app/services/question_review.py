@@ -1117,7 +1117,10 @@ def _ask_answer(
 
 def _has_draft_trace(analysis: str) -> bool:
     """拦截解析中的自我纠错与草稿独白。"""
-    return any(trace in analysis.lower() for trace in DRAFT_TRACES)
+    lowered = analysis.lower()
+    return bool(re.search(r"(?:^|[，。！？；：、,.!?;:\s])不对(?=$|[，。！？；：、,.!?;:\s])", analysis)) or any(
+        marker in lowered for marker in DRAFT_TRACES
+    )
 
 
 def _ask_explain(
