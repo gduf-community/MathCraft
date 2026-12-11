@@ -390,6 +390,7 @@ def review_with_refill(
     candidates: dict[str, Question] = {}
     candidate_sources: dict[str, SourceMode] = {}
     attempts: Counter[GroupKey] = Counter()
+    generation_attempts: Counter[tuple[GroupKey, SourceMode]] = Counter()
     budgets = {key: MAX_REFILL_ROUNDS * ((count + 99) // 100) * len(sources_for(key[0]))
                for key, count in quota.items()}
     total_budget = sum(budgets.values())
@@ -580,6 +581,7 @@ def review_with_refill(
 
     def generate_batch(key: GroupKey, count: int, source: SourceMode) -> None:
         nonlocal inventory, action_number
+        generation_attempts[key, source] += 1
         attempts[key] += 1
         action_number += 1
         round_number = action_number
@@ -948,16 +950,20 @@ def review_with_refill(
                 return
             while not delivery_feedback()["terminal"]:
                 before = action_number
-                for key, count in remaining().items():
+                deficits = remaining()
+                for key in sorted(deficits, key=attempts.__getitem__):
                     chapter_id, kind, difficulty = key
                     sources = sources_for(chapter_id)
-                    if (len(sources) != 1 or attempts[key] >= budgets[key]
+                    if (not sources or attempts[key] >= budgets[key]
                             or (plan.requirements.allowed_sources is None
                                 and chapter_id not in chapter_permissions)):
                         continue
+                    source = min(sources, key=lambda mode: (
+                        generation_attempts[key, mode], mode != params.source_mode,
+                    ))
                     result = apply_decision(StrategyDecision(
                         action="generate", chapter_id=chapter_id, kind=kind,
-                        difficulty=difficulty, count=min(100, count), source_mode=sources[0],
+                        difficulty=difficulty, count=min(100, deficits[key]), source_mode=source,
                     ))
                     if result["terminal"]:
                         return

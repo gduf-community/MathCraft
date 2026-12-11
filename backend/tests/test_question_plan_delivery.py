@@ -129,8 +129,40 @@ def test_invalid_strategy_stop_resumes_only_missing_new_slots(sdk_model, monkeyp
     assert stats.delivery_status == ("partial" if reject_first else "complete")
 
 
-def test_invalid_strategy_stop_without_unique_source_keeps_failure(monkeypatch):
+def test_invalid_strategy_stop_completes_authorized_mixed_groups(monkeypatch):
+    params = _params([_allocation(FIRST, count=2), _allocation(SECOND)],
+                     maximum_original_percent=30)
+    params.source_mode = "original"
+    params.question_plan.requirements.chapter_sources = [
+        ChapterSourceRequirement(target_chapter=SECOND, allowed_sources=["new"]),
+    ]
+    original = _question("original", FIRST, original=True)
+    approved = _question("approved", FIRST)
+    calls = []
+
+    def invalid(*args, **kwargs):
+        raise sdk_runtime.InvalidTermination("fixture")
+
+    def generate(pending, *_):
+        chapter = pending.target_chapter
+        calls.append((chapter, pending.source_mode))
+        if pending.source_mode == "original":
+            return [original]
+        return [_question(f"new-{chapter.id}", chapter)]
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", invalid)
+    questions, stats, groups = review_with_refill(
+        [], params, 3, [], _accept, generate, preapproved_questions=[approved],
+    )
+    assert calls == [(FIRST, "original"), (SECOND, "new"), (FIRST, "new")]
+    assert {q.id for q in questions} == {"approved", "new-chapter-first", "new-chapter-second"}
+    assert stats.delivery_status == "complete" and [g.missing for g in groups] == [0, 0]
+
+
+def test_invalid_strategy_stop_without_explicit_grant_keeps_failure(monkeypatch):
     params = _params([_allocation(FIRST), _allocation(SECOND)])
+
+    params.question_plan.requirements.allowed_sources = None
 
     def invalid(*args, **kwargs):
         raise sdk_runtime.InvalidTermination("fixture")
