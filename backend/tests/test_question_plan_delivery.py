@@ -100,8 +100,8 @@ def test_invalid_strategy_stop_resumes_only_missing_new_slots(sdk_model, monkeyp
     sdk_model.on_tool("question_strategy_step", lambda _: _generate(FIRST)[1])
     respond = sdk_model.get_response
 
-    async def stop_after_first_action(instructions, input, model_settings, tools, **kwargs):
-        return await respond(instructions, input, model_settings,
+    async def stop_after_first_action(system_instructions, input, model_settings, tools, **kwargs):
+        return await respond(system_instructions, input, model_settings,
                              [] if sdk_model.calls else tools, **kwargs)
 
     monkeypatch.setattr(sdk_model, "get_response", stop_after_first_action)
