@@ -50,6 +50,7 @@ from app.services.rag.chat_attachment_context import attachment_reference_sectio
 from app.services.rag.original_source import (
     SourceExercise,
     attachment_exercises,
+    chapter_knowledge_passages,
     complete_choice_options,
     contains_exercise_material,
     extract_source_exercises,
@@ -915,7 +916,9 @@ def _gen_for_type(
         and not params.require_parent
         and (not templates if chapter_bounded else params.allow_knowledge_only)
     )
+    scope_fallback = False
     if knowledge_only:
+        retrieved = hits
         hits = [
             hit for hit in hits
             if (hit.get("source") != "original" or (
@@ -924,8 +927,18 @@ def _gen_for_type(
             and hit.get("chunk_type") not in ("question", "answer")
             and not contains_exercise_material(hit["text"], section=hit.get("section") or "")
         ]
-    scope_fallback = (knowledge_only and scope and not chapter_bounded
-                      and (not params.permits_knowledge_fallback or names_knowledge_point(scope)))
+        if not hits and chapter_bounded:
+            for hit in retrieved:
+                if hit.get("chapter_body") and hit.get("chunk_type") == "question":
+                    passages = chapter_knowledge_passages(hit["text"])
+                    if passages:
+                        hits.append({**hit, "text": "\n\n".join(passages), "section": scope or ""})
+        if scope and params.target_chapter is None:
+            scope_fallback = not params.permits_knowledge_fallback or names_knowledge_point(scope)
+        elif (scope and params.target_chapter and scope == params.target_chapter.title
+              and params.permits_knowledge_fallback and any(hit.get("chapter_body") for hit in retrieved)):
+            topic = re.sub(r"^第\s*[一二三四五六七八九十百零〇\d]+\s*章\s*", "", scope)
+            scope_fallback = names_knowledge_point(topic)
     if not hits and not sources and not attachment_context and not scope_fallback:
         if capture_failures:
             llm.observe_candidate_outcome("no_candidates")

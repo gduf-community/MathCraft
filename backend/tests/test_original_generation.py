@@ -36,6 +36,33 @@ def _deliver(pool, params, review=None, *, preapproved_originals=None):
     )
 
 
+def test_published_mixed_chapter_separates_parent_and_knowledge(monkeypatch):
+    title = "第一章 多项式"
+    stem = "设 $f(x)=x+1$，求 $f(2)$。"
+    definition = "数域的定义\n包含零和一且对四则运算封闭的复数集合称为数域，除数须非零。"
+    block = _block(0, f"7. {stem}\n§ 1 数域\n{definition}", paragraph=1)
+    block.update(chapter_body=True, chunk_type="question", section=title)
+    chapter = {"id": "ch-1", "title": title}
+    params = GenerateParams.model_validate({
+        "kb_id": "bank", "doc_id": "doc", "scope": title, "target_chapter": chapter,
+        "types": [{"type": "compute", "count": 1}], "original_version": "src-1",
+        "source_mode": "original", "allowed_sources": ["original", "variant_data", "new"],
+    })
+    material = {"chapter_original_blocks_fn": lambda _: ([block], False),
+                "chapter_retrieve_fn": lambda *_: [block]}
+    original, = question_gen.generate_questions(params, "教材", **material)
+    assert original.stem == stem
+    batch = Mock(return_value=[])
+    monkeypatch.setattr(question_gen, "_gen_batch", batch)
+    monkeypatch.setattr(question_gen, "_plan_points", Mock(return_value=[]))
+    params = params.model_copy(update={"source_mode": "variant_data",
+                                       "types": [TypeCount(type="single", count=1)]})
+    question_gen.generate_questions(params, "教材", allow_partial=True, **material)
+    assert batch.call_args.args[1].source_mode == "new"
+    assert [hit["text"] for hit in batch.call_args.args[8]] == [definition]
+    assert "variant_source" not in batch.call_args.kwargs
+
+
 @pytest.mark.parametrize(("text", "mode"), [
     ("？", "new"),
     ("第一章 如何求导？", "variant_data"),

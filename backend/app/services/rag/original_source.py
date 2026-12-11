@@ -49,6 +49,7 @@ _GRAPHIC_REFERENCE = re.compile(
 _TEXT_TABLE = re.compile(r"^\s*\|[^\n]+\|\n\s*\|(?:\s*:?-+:?\s*\|)+", re.M)
 _OPTION_COUNT = re.compile(r"(?:下列|以下|共)\s*([二两三四五六七八2-8])\s*(?:个|项)\s*选项")
 _CHAPTER = re.compile(r"^第\s*([一二三四五六七八九十百零〇0-9]+)\s*([章节单元篇]+)")
+_SECTION_TITLE = re.compile(r"^§\s*\d+(?:[.．]\d+)*[ \t]+(?P<title>\S.{0,70})$")
 _DECIMAL_SECTION = re.compile(r"^(?:第\s*|§\s*)?(\d+(?:[.．]\d+)+)(?=\s|节|$)")
 _WHOLE_DOCUMENT = {"当前所选知识库文档覆盖的知识点", "全文", "整本文档", "全部"}
 _PAGES = re.compile(r"^(?:第\s*)?(\d+)\s*(?:[-—至到~～]\s*(\d+))?\s*页$")
@@ -264,6 +265,26 @@ def contains_exercise_material(text: str, *, section: str = "") -> bool:
     return has_attachment_exercise(text)
 
 
+def chapter_knowledge_passages(text: str) -> list[str]:
+    """Recover complete, titled statements from a chapter chunk also containing exercises."""
+    passages = []
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for title, body in zip(lines, lines[1:]):
+        if section := _SECTION_TITLE.fullmatch(title):
+            title = section["title"]
+        if (not re.fullmatch(r"[\w（）()·、 \-]{2,70}", title)
+                or re.search(r"习题|练习|答案|解析|例题|目录|解答|证明题", title)
+                or contains_exercise_material(title) or _ANSWER.match(title)):
+            continue
+        if (not body.endswith("。") or not re.search(r"称[为作]|定义|定理|当且仅当|满足", body)
+                or _QUESTION.match(body) or _SUBQUESTION.match(body) or _ANSWER.match(body)
+                or contains_exercise_material(body) or _TASK.search(body) or _PROOF_TASK.search(body)
+                or _formula_incomplete(body)):
+            continue
+        passages.append(f"{title}\n{body}")
+    return list(dict.fromkeys(passages))
+
+
 def original_source_version(params: GenerateParams) -> str | None:
     """Resolve the version for original evidence, including older original requests."""
     if params.original_version is not None:
@@ -335,7 +356,9 @@ def _kind(section: str, stem: str, options: list[OptionItem]) -> QuestionType | 
         return QuestionType.proof
     if "简答" in section or re.search(r"^(?:试说明|说明|简述|解释|论述|回答)", stem):
         return QuestionType.essay
-    if "计算" in section or re.search(r"^(?:试?求(?!证)|计算|解(?:方程|不等式))", stem):
+    if "计算" in section or re.search(
+        r"(?:^|[，,。；;]\s*)(?:试?求(?!证)|计算|解(?:方程|不等式))", stem,
+    ):
         return QuestionType.compute
     if "解答" in section or "论述" in section:
         return QuestionType.essay
@@ -571,7 +594,8 @@ def extract_source_exercises(
         solution = _ANSWER.match(body)
         exercise_section = _EXERCISE_SECTION.fullmatch(body)
         practice_heading = _PRACTICE_HEADING.fullmatch(body)
-        heading = exercise_section or practice_heading or SECTION_NO.match(body) or _CHAPTER.match(body)
+        heading = (exercise_section or practice_heading or SECTION_NO.match(body)
+                   or _CHAPTER.match(body) or _SECTION_TITLE.fullmatch(body))
         if _SOLUTIONS_SECTION.match(body) or (
             marker and solution and solution["label"] in {"答案", "解析", "解答"}
         ) or block.get("chunk_type") == "answer":
@@ -591,6 +615,7 @@ def extract_source_exercises(
             append(body[match.end():], block)
         elif (source == "simplified" and not lines and not in_answers and not in_solution
               and not heading and not marker and not solution and block.get("chunk_type") == "question"
+              and not any(_SECTION_TITLE.fullmatch(title) for title in headings.values())
               and (_TASK.search(body) or _PROOF_TASK.search(body) or _CHOICE_START.match(body))):
             number_style = "unnumbered"
             append(body, block)
