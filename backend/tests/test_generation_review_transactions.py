@@ -20,7 +20,6 @@ from app.services.rag.prompts import HYDE_SYSTEM
 from app.services.question_review import review_questions as real_review
 from conftest import create_bank
 from test_generation_acid import resources, session_for
-from test_question_review import _review_json
 
 
 def review_params():
@@ -189,21 +188,22 @@ def test_chat_generation_releases_review_transaction_before_models(
         if "is_variant" in system:
             observe("variant")
             return {"is_variant": True}
-        if "数学解题专家" in system:
+        if system.startswith("你是数学审题人"):
+            observe("judge")
+            return {"passed": True, "evidence": "题干已明确每分钟匀速注水量及所求导数。"}
+        if system.startswith("独立求解学生看到的最终数学题"):
             observe("solve")
-            return {"status": "solved", "answer": "18", "evidence": "匀速注水的变化率为 18。"}
-        if "数学阅卷讲评老师" in system:
-            observe("explain")
-            return {"analysis": "水量随时间均匀增加，每分钟增加 18 升，故导数为 18。", "conclusion": "18"}
+            return {"status": "solved", "answer": "C", "evidence": "匀速注水的变化率为 18。",
+                    "analysis": "水量随时间均匀增加，每分钟增加 18 升，故导数为 18，对应 C。"}
+        if system.startswith("你负责数学题终稿检查修复"):
+            observe("final")
+            return {"passed": True, "evidence": "导数为18且C选项为18，题干与成品一致。"}
         if "duplicate_index" in system:
             observe("dedup")
             return {"verdict": "distinct"}
         pytest.fail(f"未预期的模型请求：{system[:40]}")
 
     def model_text(messages, **kwargs):
-        if "独立数学审题人" in messages[0]["content"]:
-            observe("judge")
-            return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5}, messages=messages)
         assert messages[0]["content"] == HYDE_SYSTEM
         observe("hyde")
         return "导数描述水量的瞬时变化率。"
@@ -232,10 +232,11 @@ def test_chat_generation_releases_review_transaction_before_models(
     assert question["provenance"]["chunk_ids"] == [chunk_id]
     blind_review.assert_not_called()
     assert "shadow" not in question["difficultyReview"]
-    assert question["difficultyReview"]["judgeTotals"] == [2, 2]
+    assert question["difficultyReview"]["method"] == "simplified_review"
+    assert question["difficultyReview"]["passed"] is True
     corpus.assert_called_once()
     expected = {
-        "generate", "variant", "solve", "explain", "judge", "embed", "dedup", "sdk",
+        "generate", "variant", "solve", "final", "judge", "embed", "dedup", "sdk",
     }
     assert expected <= {stage for stage, _ in observations}
     assert [stage for stage, released in observations if not released] == []

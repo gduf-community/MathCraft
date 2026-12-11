@@ -530,7 +530,8 @@ def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch, db
     blocks = [_block(0, "# 单选题\n1. 选择正确等式。\nA. $1+1=2$ B. $1+1=3$", page=1)]
     source, = extract_source_exercises(blocks, "", lambda: None, complete_document=True)
     tc = TypeCount(type="single", count=1)
-    params = GenerateParams(kb_id="bank", doc_id="doc", source_mode="new", types=[tc])
+    params = GenerateParams(kb_id="bank", doc_id="doc", source_mode="new", types=[tc],
+                            constraints=["单选题2个选项"])
     monkeypatch.setattr(question_gen.llm, "chat_stream", Mock(return_value=iter([json.dumps({
         "questions": [{"type": "single", "stem": "下列哪个结论成立？"}],
     })])))
@@ -538,18 +539,34 @@ def test_repaired_innovation_cannot_become_its_textbook_question(monkeypatch, db
     monkeypatch.setattr(question_gen.retrieval, "retrieve_for_generation", Mock(return_value=[]))
     candidate, = question_gen.generate_questions(params, "教材.pdf")
     assert candidate.provenance == source.item.provenance
-    monkeypatch.setattr(question_review, "_check_candidate", Mock(side_effect=[
-        question_review._Finding("解析不成立", "需要修订"), None,
-    ]))
     repaired = candidate.model_copy(update={
         "stem": source.stem.removesuffix("。") + sentence_end, "options": source.options,
+        "answer": "A", "analysis": "1+1=2，因此选择A。",
     })
-    monkeypatch.setattr(question_review, "_repair", Mock(return_value=repaired))
+    repair = Mock(return_value=repaired)
+    judgments = []
+
+    def model_json(messages, **kwargs):
+        system = messages[0]["content"]
+        if system.startswith("你是数学审题人"):
+            judgments.append(json.loads(messages[-1]["content"])["stem"])
+            return {"passed": False, "evidence": "所指结论不明确，请修正题干。"}
+        if system.startswith("独立求解学生看到的最终数学题"):
+            return {"status": "solved", "answer": "A", "analysis": repaired.analysis,
+                    "evidence": "1+1等于2，不等于3。"}
+        if system.startswith("你负责数学题终稿检查修复"):
+            return {"passed": True, "evidence": "题干与答案解析一致。"}
+        pytest.fail(f"未预期的审核请求：{system[:40]}")
+
+    monkeypatch.setattr(question_review, "_repair", repair)
+    monkeypatch.setattr(question_review.llm, "chat_json", model_json)
     reviewed, stats = real_review(
         db, "teacher", [candidate], params, "教材.pdf", None, deduplicate=False,
     )
     assert reviewed == []
     assert stats.candidate_rejections[candidate.id] == "创新题与母题相同"
+    repair.assert_called_once()
+    assert judgments == [candidate.stem]
 
 
 def test_strategy_revision_to_mother_is_rechecked_even_without_review_repair(monkeypatch, db):

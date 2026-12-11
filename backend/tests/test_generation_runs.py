@@ -12,11 +12,12 @@ from app.db import SessionLocal
 from app.models import Document, GenerationBatch, OpsRun, Question as SavedQuestion
 from app.models.base import new_id
 from app.models.ops_run import RunEntrypoint
-from app.schemas.question import Question
+from app.schemas.question import OriginalPartialItem, Question, QuestionType
 from app.services import generation, question_review
 from app.services.generation_lifecycle import GenerationRun, mark_active_unknown
 from app.services.ops_runs import RunLedger
 from app.services.rag import llm, question_gen, slots
+from app.services.rag.original_source import SourceExercise
 from conftest import create_bank, fake_question_chat_json
 from sdk_model_support import question_strategy_state
 
@@ -39,9 +40,13 @@ def resources(client, teacher, monkeypatch):
     def fake_generate(*args, **kwargs):
         data = fake_question_chat_json([{"content": "必须严格为 single；数量：2"}])
         count = sum(item.count for item in args[0].types)
-        return [Question.model_validate({
+        parent = SourceExercise(
+            kind=QuestionType.single, stem="选择函数 $f(x)=x^2$ 的导数。", options=[],
+            item=OriginalPartialItem(excerpt="选择函数 $f(x)=x^2$ 的导数。"),
+        )
+        return [question_gen.QuestionWithParent.from_parent(Question.model_validate({
             **item, "classification": "variant", "source_mode": args[0].source_mode,
-        }) for item in data["questions"][:count]]
+        }), parent) for item in data["questions"][:count]]
 
     monkeypatch.setattr(question_gen, "generate_questions", fake_generate)
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **k: {

@@ -33,8 +33,8 @@ def test_five_option_repair_reenters_choice_count_gate(monkeypatch, source, cons
     failure = {"status": "insufficient_conditions", "evidence": "没有给出待判断的命题"}
     calls = _model_replies(monkeypatch, solve=failure, repair=fixed.model_dump())
     result = question_review._review_candidate(question, params, None, None)
-    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
-    assert failure["evidence"] in calls[-1][1]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
+    assert failure["evidence"] in calls[-2][1]
     if expected_count == 4:
         assert result.question is None and result.reason == "选项不合格"
     else:
@@ -97,9 +97,9 @@ def test_seat_problem_checks_repaired_answer_against_same_stem(
                            repair=repaired.model_dump())
     result = question_review._review_candidate(question, _candidate_params(
         (question.type, question.difficulty)), None, None)
-    assert [kind for kind, _ in calls] == ["judge", "conditions", "solve", "repair"]
+    assert [kind for kind, _ in calls] == ["judge", "conditions", "solve", "repair", "final_repair"]
     assert calls[1][1] == {"stem": question.stem} and calls[2][1]["toolAnswer"] == "12"
-    assert "答案不成立" in calls[-1][1]
+    assert "答案不成立" in calls[-2][1]
     if expected_method is None:
         assert result.question is None and result.reason == "答案不成立"
     else:
@@ -121,7 +121,7 @@ def test_unknown_final_comparison_keeps_ai_verification_label(monkeypatch):
     calls = _model_replies(monkeypatch, solve=_solution("三", "一加二得三。"))
     result = question_review._review_candidate(question, _candidate_params(
         (question.type, question.difficulty)), None, None)
-    assert [kind for kind, _ in calls] == ["judge", "solve"]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "final_repair"]
     assert set(compared) == {"三"}
     assert result.question.answer == "三"
     assert result.question.selfCheck["verificationMethod"] == "ai_solved"
@@ -175,12 +175,17 @@ GOOD_SCORES = {"knowledge": 4, "steps": 4, "abstraction": 4, "computation": 3, "
 LOW_SCORES = {"knowledge": 3, "steps": 2, "abstraction": 2, "computation": 2, "trap": 1, "unique": 5}
 
 
-def _model_replies(monkeypatch, *, solve, repair=None, judgment=None, conditions=None):
+def _model_replies(monkeypatch, *, solve, repair=None, judgment=None, conditions=None,
+                   final_repair=None):
     """Drive only the JSON model boundary and retain the ordered business inputs."""
     calls = []
 
     def reply(messages, api_key=None, **kwargs):
         system = messages[0]["content"]
+        if system.startswith("你负责数学题终稿检查修复"):
+            calls.append(("final_repair", json.loads(messages[-1]["content"])))
+            assert kwargs["retries"] == kwargs["budget_escalations"] == 0
+            return final_repair if final_repair is not None else {"passed": True, "evidence": "已核对成品"}
         if conditions is not None and system == question_review.CONDITIONS_PROMPT:
             calls.append(("conditions", json.loads(messages[-1]["content"])))
             return conditions
@@ -192,7 +197,7 @@ def _model_replies(monkeypatch, *, solve, repair=None, judgment=None, conditions
             payload = json.loads(messages[-1]["content"])
             calls.append(("solve", payload))
             return solve(payload) if callable(solve) else solve
-        if "下面这道题没有通过" in system:
+        if question_review.REPAIR_PROMPT.splitlines()[0] in system:
             calls.append(("repair", system))
             if repair is None:
                 pytest.fail("意外的题目修复调用")
@@ -343,7 +348,7 @@ def test_judgment_optimization_solves_only_the_revised_stem(monkeypatch):
         solve=_solution("零", "空集没有元素，所以基数为零。"),
     )
     result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
-    assert [kind for kind, _ in calls] == ["judge", "repair", "solve"]
+    assert [kind for kind, _ in calls] == ["judge", "repair", "solve", "final_repair"]
     assert "原题没有指定集合" in calls[1][1] and calls[2][1]["stem"] == revised
     assert result.repaired and result.question.stem == revised and result.question.answer == "零"
     assert q.stem != revised
@@ -409,9 +414,9 @@ def test_solver_failure_diagnostics_reach_the_single_repair(monkeypatch, failure
     fixed = q.model_copy(update={"answer": "空集是有限集。", "analysis": "它的基数为零。"})
     calls = _model_replies(monkeypatch, solve=solve, repair=fixed.model_dump())
     result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
-    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
     expected = "503" if failure == "model_error" else "无法辨认集合条件"
-    assert expected in calls[-1][1]
+    assert expected in calls[-2][1]
     assert result.repaired and result.question.analysis == fixed.analysis
 
 
@@ -910,8 +915,8 @@ def test_solve_failure_passes_counterexample_to_repair_once(db, monkeypatch, out
         existing_stems=[fixed.stem] if outcome == "duplicate" else [],
     )
     result, stats = real_review(db, "u", [q], params, "doc.md", None)
-    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
-    assert evidence in calls[-1][1] and q.stem in calls[-1][1]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
+    assert evidence in calls[-2][1] and q.stem in calls[-2][1]
     if outcome == "pass":
         assert result[0].stem == fixed.stem and result[0].analysis == fixed.analysis
         assert stats.solved == stats.repaired == 1
@@ -937,10 +942,10 @@ def test_missing_or_invalid_multiple_choice_is_never_delivered(db, monkeypatch, 
     result, stats = real_review(
         db, "u", [eligible, other_tier], _candidate_params((qtype, Difficulty.low)), "doc", None,
     )
-    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
-    assert calls[1][1]["stem"] == eligible.stem and evidence in calls[-1][1]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
+    assert calls[1][1]["stem"] == eligible.stem and evidence in calls[-2][1]
     assert not result and stats.rejections == {(qtype, Difficulty.low): {"题面缺陷": 1}}
-    assert reason in calls[-1][1]
+    assert reason in calls[-2][1]
 
 
 def _option_verdicts(options, true_labels, *, select_true=True):
@@ -1071,7 +1076,7 @@ def test_false_judgment_is_a_valid_solution(db, monkeypatch):
     result = question_review._review_candidate(question, _candidate_params(
         (question.type, question.difficulty)), None, None)
     assert result.question.answer == "B" and result.question.analysis == "取零即得反例。"
-    assert [kind for kind, _ in calls] == ["judge", "solve"]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "final_repair"]
     assert calls[1][1]["toolAnswer"] is None
 
 
@@ -1196,6 +1201,75 @@ def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
     assert stats.solved == 2 and stats.duplicates == 0 and not stats.rejections
 
 
+def test_final_repair_corrects_answer_and_analysis_before_delivery(monkeypatch):
+    question = Question(
+        type="single", stem="实向量空间的零子空间包含哪些向量？",
+        options=[OptionItem(label=label, text=text) for label, text in zip(
+            "ABCD", ("所有向量", "所有非零向量", "不含任何向量", "仅含零向量"),
+        )],
+    )
+    analysis = "零子空间仅含零向量，应选 D。"
+    draft = "将选项D改为仅含零向量。最终答案：D"
+    params = _candidate_params((question.type, question.difficulty), source_mode="original")
+    fields = question.model_dump(include={"stem", "options", "scoringPoints"})
+    corrected = {**fields, "answer": "D", "analysis": analysis, "scoringPoints": ["零子空间的定义"]}
+    calls = _model_replies(
+        monkeypatch, solve=_solution("A", draft),
+        final_repair={"passed": False, "evidence": "答案标签与解析不一致。", "question": corrected},
+    )
+    result = question_review._review_candidate(question, params, None, None)
+
+    assert [kind for kind, _ in calls] == ["judge", "solve", "final_repair"]
+    payload = calls[-1][1]
+    assert payload["scope"] == params.scope
+    assert payload["question"]["answer"] == "A" and payload["question"]["analysis"] == draft
+    assert payload["question"]["options"] == fields["options"]
+    assert result.repaired and result.question.id == question.id
+    assert result.question.model_dump(include=set(corrected)) == corrected
+
+
+@pytest.mark.parametrize("unchanged_fields", [False, True], ids=["empty", "unchanged"])
+def test_final_repair_rejects_no_effective_update(monkeypatch, unchanged_fields):
+    question = _q("说明空集是否为有限集。", QuestionType.essay)
+    answer, analysis = "是。", "空集有零个元素，故为有限集。"
+    updates = {}
+    if unchanged_fields:
+        updates = question.model_dump(include={"stem", "options", "scoringPoints"})
+        updates.update(answer=answer, analysis=analysis)
+    calls = _model_replies(
+        monkeypatch, solve=_solution(answer, analysis),
+        final_repair={"passed": False, "evidence": "需要修改。", "question": updates},
+    )
+    result = question_review._review_candidate(
+        question, _candidate_params((question.type, question.difficulty)), None, None,
+    )
+
+    assert [kind for kind, _ in calls] == ["judge", "solve", "final_repair"]
+    sent = calls[-1][1]["question"]
+    assert (sent["answer"], sent["analysis"]) == (answer, analysis)
+    assert all(sent[key] == value for key, value in updates.items())
+    assert result.question is None and result.reason == "无法验证"
+
+
+def test_final_repair_can_complete_a_still_incomplete_repair(monkeypatch):
+    question = _q("说明空集是否为有限集。", QuestionType.essay)
+    unfinished = question.model_copy(update={"answer": "是。", "analysis": ""})
+    corrected = unfinished.model_dump(include={"stem", "options", "answer", "scoringPoints"})
+    corrected["analysis"] = "空集的元素个数是零，因此是有限集。"
+    calls = _model_replies(
+        monkeypatch, solve={"status": "unverifiable", "evidence": "未完成论证。"},
+        repair=unfinished.model_dump(),
+        final_repair={"passed": False, "evidence": "补齐了判断有限性的依据。", "question": corrected},
+    )
+    result = question_review._review_candidate(
+        question, _candidate_params((question.type, question.difficulty)), None, None,
+    )
+
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
+    assert calls[-1][1]["question"]["answer"] == "是。" and calls[-1][1]["question"]["analysis"] == ""
+    assert result.repaired and result.question.model_dump(include=set(corrected)) == corrected
+
+
 @pytest.mark.parametrize("field", ["answer", "analysis"])
 def test_incomplete_ai_solution_cannot_publish_after_empty_repair(monkeypatch, field):
     q = _q("说明空集的基数。", QuestionType.essay)
@@ -1203,7 +1277,7 @@ def test_incomplete_ai_solution_cannot_publish_after_empty_repair(monkeypatch, f
     data[field] = ""
     calls = _model_replies(monkeypatch, solve=data, repair=q.model_copy(update={field: ""}).model_dump())
     result = question_review._review_candidate(q, _candidate_params((q.type, q.difficulty)), None, None)
-    assert [kind for kind, _ in calls] == ["judge", "solve", "repair"]
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
     assert result.question is None and result.reason == "题面缺陷"
 
 

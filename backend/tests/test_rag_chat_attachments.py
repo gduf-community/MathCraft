@@ -21,7 +21,7 @@ from app.models.ops_run import RunErrorCode
 from app.schemas.question import (
     GenerateParams, QuestionAllocation, QuestionPlan, QuestionRequirements, QuestionType, TypeCount,
 )
-from app.services import question_turn
+from app.services import question_review, question_turn
 from app.services.rag import (
     chat_attachment_context, chat_flow, llm, qa, question_gen, sdk_tools, skills, slots,
 )
@@ -632,11 +632,15 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
             result["image_exercise"] = stem
         return {"requirements": result}
 
+    verified = []
+
     def verify(candidate, parent, api_key, cancel_check, source_mode):
         assert parent.stem == stem and source_mode == mode
+        verified.append(candidate.id)
         return True
 
     monkeypatch.setattr(question_gen, "is_source_variant", verify)
+    monkeypatch.setattr(question_review, "is_source_variant", verify)
     sdk_model.on_tool("request_questions", read_image)
     prompts = []
     stream = llm.chat_stream
@@ -667,6 +671,8 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
         assert question["classification"] == ("innovative" if mode == "new" else "variant")
         assert question["provenance"] is None
         assert len(prompts) >= 2 and all(stem in prompt for prompt in prompts)
+        if mode == "variant_context":
+            assert verified.count(question["id"]) >= 2
     else:
         assert body["slot_state"]["parent_confirmation_pending"] and not prompts
 

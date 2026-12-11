@@ -82,37 +82,47 @@ def test_early_delivery_cannot_bypass_missing_quota_and_turn_budget(sdk_model, f
     assert any(state["error"] for state in feedback)
 
 
-def test_revision_must_pass_fresh_review(sdk_model):
+def test_rejected_revision_requires_generated_replacement(sdk_model):
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-doc", types=[TypeCount(type="blank", count=1)],
     )
     candidate = Question(id="repair", type="blank", stem="计算 2+3", answer="4", analysis="错误答案")
+    replacement = Question(id="replacement", type="blank", stem="计算 3+3", answer="6",
+                           analysis="由两数相加得6")
     reviews = []
+    observations = []
+    generations = []
 
     def decide(call):
         state = question_strategy_state(call)
-        if state["missing"]:
+        observations.append(state)
+        if len(observations) == 1:
             return {"decision": {"action": "revise", "candidate_id": candidate.id,
                                  "revision": {"stem": candidate.stem, "options": [],
                                               "answer": "5", "analysis": "由两数相加得5"}}}
-        return {"decision": {"action": "deliver"}}
+        return {"decision": {"action": "generate", "kind": "blank", "difficulty": "中"}}
 
     sdk_model.on_tool("question_strategy_step", decide)
 
     def review(pool, *_):
         reviews.extend(pool)
-        if pool[0].answer == "5":
+        if pool[0].id == replacement.id:
             return pool, ReviewStats()
         return [], ReviewStats(
             candidate_rejections={candidate.id: "题面缺陷"},
             rejections={(candidate.type, candidate.difficulty): Counter({"题面缺陷": 1})},
         )
 
-    questions, stats, _ = review_with_refill(
-        [candidate], params, 1, [], review, lambda *_: pytest.fail("本例应修订候选"),
-    )
-    assert [q.answer for q in reviews] == ["4", "5"]
-    assert questions[0].answer == "5"
+    def generate(pending, *_):
+        generations.append(pending)
+        return [replacement]
+
+    questions, stats, _ = review_with_refill([candidate], params, 1, [], review, generate)
+    assert [q.id for q in reviews] == [candidate.id, replacement.id]
+    assert questions[0].answer == "6" and len(generations) == 1
+    assert len(observations) == 2 and "generate" in observations[1]["error"]
+    assert observations[1]["groups"] == observations[0]["groups"]
+    assert observations[1]["candidate_rejections"] == observations[0]["candidate_rejections"]
     assert stats.delivery_status == "complete"
     assert candidate.answer == "4"
 
@@ -228,33 +238,47 @@ def test_strategy_reads_injected_authorized_material_before_first_generation(sdk
     assert routes == [runtime]
 
 
-def test_original_revision_reenters_review_and_records_actual_source(sdk_model):
+def test_original_revision_requires_replacement_and_records_actual_source(sdk_model):
     params = GenerateParams(
         kb_id="fake-bank", doc_id="fake-doc", source_mode="original",
         types=[TypeCount(type="blank", count=1)],
     )
     candidate = Question(id="original", type="blank", stem="计算2+3", answer="4", analysis="错解",
                          classification="original")
+    replacement = Question(id="replacement-original", type="blank", stem="计算2+4", answer="6",
+                           analysis="相加得到6", classification="original")
     reviews = []
+    observations = []
+    generations = []
 
     def decide(call):
-        return {"decision": {"action": "revise", "candidate_id": candidate.id,
-                             "revision": {"stem": candidate.stem, "answer": "5", "analysis": "相加"}}}
+        observations.append(question_strategy_state(call))
+        if len(observations) == 1:
+            return {"decision": {"action": "revise", "candidate_id": candidate.id,
+                                 "revision": {"stem": candidate.stem,
+                                              "answer": "5", "analysis": "相加"}}}
+        return {"decision": {"action": "generate", "kind": "blank", "difficulty": "中",
+                             "source_mode": "original"}}
 
     sdk_model.on_tool("question_strategy_step", decide)
 
     def review(pool, *_):
         reviews.extend(pool)
-        if pool[0].answer == "5":
-            sdk_model.on_tool("question_strategy_step", lambda _: {"decision": {"action": "deliver"}})
+        if pool[0].id == replacement.id:
             return pool, ReviewStats()
         return [], ReviewStats(candidate_rejections={candidate.id: "题面缺陷"})
 
-    questions, stats, _ = review_with_refill(
-        [candidate], params, 1, [], review, lambda *_: pytest.fail("只应修订原题解析"),
-    )
-    assert [q.answer for q in reviews] == ["4", "5"]
-    assert questions[0].source_mode == "original"
+    def generate(pending, *_):
+        generations.append(pending.source_mode)
+        return [replacement]
+
+    questions, stats, _ = review_with_refill([candidate], params, 1, [], review, generate)
+    assert [q.id for q in reviews] == [candidate.id, replacement.id]
+    assert generations == ["original"]
+    assert questions[0].source_mode == "original" and questions[0].id == replacement.id
+    assert "generate" in observations[1]["error"]
+    assert observations[1]["groups"] == observations[0]["groups"]
+    assert candidate.answer == "4"
     assert stats.delivery_status == "complete"
 
 

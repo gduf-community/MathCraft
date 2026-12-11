@@ -204,6 +204,20 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
     """JSON 调用桩：解题分两步，求解只给答案，讲解给解析与干扰项。"""
     system = (messages or [{}])[0].get("content", "") if messages else ""
     user = messages[-1].get("content", "") if messages else ""
+    if system.startswith("判断候选题是否由指定原题改编"):
+        payload = json.loads(user)
+        original = payload["original"]["stem"]
+        candidate = payload["candidate"]["stem"]
+        power = r"f\(x\)\s*=\s*x\^\{?(\d+)"
+        old_power = re.search(power, original)
+        new_power = re.search(power, candidate)
+        return {"is_variant": bool(
+            payload["requested_transformation"].startswith("variant_data")
+            and "导数" in original and "导数" in candidate
+            and old_power and new_power and old_power[1] != new_power[1]
+        )}
+    if system.startswith("你负责数学题终稿检查修复"):
+        return {"passed": True, "evidence": "已核对测试题终稿。"}
     if system.startswith("你是数学审题人"):
         return {"passed": True, "evidence": "已核对测试题的条件与所求。"}
     if system.startswith("独立求解学生看到的最终数学题"):
@@ -289,8 +303,9 @@ def fake_models(monkeypatch):
     def review_json(messages, api_key=None, **options):
         if messages and messages[0].get("content") == question_review.BLIND_DIFFICULTY_PROMPT:
             return {"tier": "低", "evidence": "测试题可直接按定义求解。"}
-        if (options.get("temperature") != 0.2
-                or messages[0]["content"].startswith("你是数学审题人")):
+        if (options.get("temperature") != 0.2 or messages and messages[0]["content"].startswith(
+            ("你是数学审题人", "你负责数学题终稿检查修复"),
+        )):
             return llm.chat_json(messages, api_key=api_key, **options)
         from app.services import latex_utils
 
