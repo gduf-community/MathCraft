@@ -17,6 +17,40 @@ from app.services.question_review import review_questions as real_review
 _REAL_EMBED_TEXTS = question_review.embeddings.embed_texts
 
 
+def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monkeypatch):
+    stem = "各排座位数构成等差数列，第3排有26个座位，第8排有51个座位。第几排有71个座位？"
+    question = Question(
+        type=QuestionType.single, stem=stem, answer="A", analysis="生成器声称选 A",
+        blueprint={"预期答案": "A"}, options=[
+            OptionItem(label=k, text=v) for k, v in zip("ABCD", ("11", "10", "12", "13"))
+        ],
+    )
+    conditions = {
+        "conditions": [
+            {"kind": "progression", "quote": "各排座位数构成等差数列"},
+            {"kind": "term", "index": 3, "value": 26, "quote": "第3排有26个座位"},
+            {"kind": "term", "index": 8, "value": 51, "quote": "第8排有51个座位"},
+        ],
+        "target": {"kind": "index_of_term", "value": 71, "quote": "第几排有71个座位"},
+    }
+
+    def extract(messages, **kwargs):
+        assert json.loads(messages[-1]["content"]) == {"stem": stem}
+        return conditions
+
+    monkeypatch.setattr(question_review, "_review_json", extract)
+    result, finding = question_review._read_and_solve_conditions(
+        question, None, None, question_review._trace_fields(question, 0),
+    )
+    assert finding is None and result is not None and result.answer == "12"
+    rejected = question_review._accept_candidate(question, result, "", None, None)
+    assert rejected is not None and rejected.reason == "答案不成立"
+    question.answer = "C"
+    question.options[3].text = "12.0"
+    rejected = question_review._accept_candidate(question, result, "", None, None)
+    assert rejected is not None and rejected.reason == "选项不合格"
+
+
 def _vec(text: str) -> list[float]:
     """按文本哈希生成确定性单位向量：相同文本完全一致，不同文本正交。"""
     vec = [0.0] * 256

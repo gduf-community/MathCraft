@@ -46,6 +46,10 @@ from app.services.rag.question_gen import (
     is_source_variant,
 )
 from app.services import latex_utils
+from app.services.question_counterexample import proof_counterexample
+from app.services.question_conditions import CONDITIONS_PROMPT, ConditionResult, verify_conditions
+from app.services.question_linear_conditions import LINEAR_CONDITIONS_PROMPT, verify_linear_conditions
+from app.services.question_template import verified_template
 from app.services.question_symbolic import SymbolicResult, verify_symbolic
 from app.services.rag.sdk_validation_tools import solve_candidate_symbolically
 from app.services.rag_runtime import with_snapshot
@@ -252,6 +256,7 @@ class _SolveResult:
     answer: str = ""
     confidence: str = "mid"
     symbolic: SymbolicResult | None = None
+    conditions: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -598,6 +603,13 @@ def _judge_once(
     )
     if independent is not None:
         joint_prompt = JOINT_PROMPT
+        if independent.conditions is not None:
+            joint_prompt += (
+                "\n程序已从提取的条件计算唯一解。对照最终题干逐句检查以下条件、"
+                "所求量、单位、取值范围，有遗漏或读错须指出原句并拒绝。"
+                "根据程序验算核对选项、解析步骤和难度。\n"
+                + json.dumps(independent.conditions, ensure_ascii=False)
+            )
         if detailed_analysis:
             joint_prompt += (
                 "\n本题要求详细参考答案。按以下要求检查 analysisValid。"
@@ -1294,13 +1306,17 @@ def _solve_one(
             return False
         analysis, distractors, conclusion = explained
         agreement = None
+        if solved.conditions is not None and conclusion:
+            comparison = _verify_read_conditions(question.stem, (conclusion,), solved.conditions)
+            if comparison.status in ("solved", "invalid_options"):
+                agreement = comparison.status == "solved"
         if solved.symbolic is not None and conclusion and not corrects[1:]:
             agreement = verify_symbolic(
                 solved.symbolic, conclusion, (), cancel_check,
             ).answer_matches
         if agreement is False or (
             agreement is None and not _answers_agree(
-                conclusion, answer_text, exact=bool(targeted_reason),
+                conclusion, answer_text, exact=bool(targeted_reason or solved.conditions),
             )
         ):
             _record_review_failure("answer_conflict")
@@ -1432,6 +1448,60 @@ def _symbolic_solve(
         return _SolveResult(SolveStatus.SOLVED, "由 SymPy 独立验算。", answer, "high", symbolic), None
 
 
+def _verify_read_conditions(stem: str, options: tuple[str, ...], payload: dict) -> ConditionResult:
+    """Use the same verifier when rechecking a completed answer or reordered options."""
+    if payload.get("family") == "linear":
+        return verify_linear_conditions(stem, options, payload)
+    return verify_conditions(stem, options, payload)
+
+
+def _read_and_solve_conditions(
+    question: Question, api_key: str | None, cancel_check: Callable[[], None] | None,
+    fields: _QuestionTraceFields,
+) -> tuple[_SolveResult | None, _Finding | None]:
+    """从最终题面提取约束，交给本地求解器计算并核对选项。"""
+    if question.type not in (QuestionType.single, QuestionType.compute, QuestionType.blank):
+        return None, None
+    if re.search(r"等差|公差|相邻|每一?[层排]", question.stem):
+        instructions = CONDITIONS_PROMPT
+    elif re.search(r"票价|购[买票]|单价|售价|每[张件斤]|相向|相遇|路程|时速|千米|总价", question.stem):
+        instructions = LINEAR_CONDITIONS_PROMPT
+    else:
+        return None, None
+    with trace.question_stage("condition_solve", **fields) as stage:
+        try:
+            payload = run_checked(
+                cancel_check, _review_json,
+                [{"role": "system", "content": instructions},
+                 {"role": "user", "content": json.dumps({"stem": question.stem},
+                                                        ensure_ascii=False)}],
+                api_key=api_key, thinking=False, temperature=0.0, max_tokens=1800,
+                retries=0, budget_escalations=0, **cancellation_kwargs(cancel_check),
+            )
+        except GenerationCanceled:
+            raise
+        except llm.LLMError as exc:
+            _trace_model_failure(exc)
+            stage.decision("skipped")
+            return None, None
+        options = tuple(option.text for option in question.options)
+        result = _verify_read_conditions(question.stem, options, payload)
+        if result.status == "unsupported":
+            stage.decision("skipped", "symbolic_unsupported")
+            return None, None
+        if result.status != "solved":
+            reason = {
+                "contradictory": "条件矛盾", "insufficient": "题设不足", "invalid_options": "选项不合格",
+            }[result.status]
+            stage.decision("rejected", reason)
+            return None, _Finding(reason, result.explanation)
+        answer = options[result.indices[0]] if options and result.indices else result.answer
+        stage.decision("passed")
+        return _SolveResult(
+            SolveStatus.SOLVED, result.explanation, answer, "high", conditions=payload,
+        ), None
+
+
 def _check_candidate(
     question: Question, scope: str, api_key: str | None,
     cancel_check: Callable[[], None] | None, *, repaired: bool,
@@ -1445,7 +1515,28 @@ def _check_candidate(
         if not question.stem.strip() or _latex_issue(question.stem):
             stage.decision("rejected", "题面缺陷")
             return _Finding("题面缺陷", "题干为空或数学公式定界有误")
+        if question.type == QuestionType.proof:
+            check_cancellation(cancel_check)
+            if witness := proof_counterexample(question.stem):
+                status = SolveStatus.FALSE_PROPOSITION
+                stage.decision("rejected", status.value)
+                return _Finding(_SOLVE_REASONS[status], witness)
+        check_cancellation(cancel_check)
+        if (revision is None and not difficulty_shadow and not detailed_analysis
+                and verified_template(question)):
+            question.difficultyScore = 1.0
+            question.difficultyReview = {
+                "method": "fixed_equation", "tier": Difficulty.low.value, "total": 1.0,
+                "passed": True, "evidence": "移项并除以非零系数，程序核对唯一解与完整解析。",
+            }
+            trace.question_decision("template_solve", "passed", **fields)
+            stage.decision("passed")
+            return None
         independent, symbolic_finding = _symbolic_solve(question, fields, cancel_check)
+        if independent is None and symbolic_finding is None:
+            independent, symbolic_finding = _read_and_solve_conditions(
+                question, api_key, cancel_check, fields,
+            )
         if symbolic_finding is not None:
             stage.decision("rejected", symbolic_finding.reason)
             return symbolic_finding
@@ -1542,6 +1633,22 @@ def _accept_candidate(
     """验收成品的答案、解析、选项和难度。"""
     if not question.answer.strip() or _latex_issue(question.answer):
         return _Finding("答案不成立", "成品答案为空或数学公式定界有误")
+    if independent.conditions is not None:
+        options = tuple(item.text for item in question.options)
+        checked = _verify_read_conditions(
+            question.stem, options or (question.answer,), independent.conditions,
+        )
+        if checked.status == "unsupported":
+            independent = _ask_answer(
+                question, api_key, structured=True, **cancellation_kwargs(cancel_check),
+            )
+            if independent.status != SolveStatus.SOLVED:
+                return _Finding(_SOLVE_REASONS[independent.status], independent.evidence)
+        elif checked.status != "solved" or not checked.indices or len(checked.indices) != 1:
+            reason = "选项不合格" if options else "答案不成立"
+            return _Finding(reason, checked.explanation or "成品未能与从题面求出的唯一解匹配")
+        elif options and question.options[checked.indices[0]].label != question.answer:
+            return _Finding("答案不成立", "成品答案标签与程序验算的唯一正确项不一致")
     if independent.symbolic is not None:
         finding = _check_symbolic_answer(question, independent.symbolic, cancel_check)
         if finding is not None:

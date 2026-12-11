@@ -30,6 +30,7 @@ from app.services.generation_cancellation import GenerationCanceled
     ],
 )
 def test_exact_operation_families(stem: str, answer: str, expected: str) -> None:
+    assert symbolic.supports_symbolic_input(stem, "compute")
     assert _process(stem, answer, []) == {
         "status": "solved",
         "answer": expected,
@@ -192,3 +193,22 @@ def test_worker_failure_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     script.write_text("raise SystemExit(3)\n", encoding="utf-8")
     monkeypatch.setattr(symbolic, "_WORKER_PATH", script)
     assert symbolic.solve_symbolic("1+2", "compute").status == "error"
+
+
+@pytest.mark.parametrize(
+    ("stem", "kind"),
+    [
+        ("上三角矩阵的对角元是2和3，其行列式是多少？", "single"),
+        ("已知 $A$ 是可逆矩阵，下列结论哪些成立？", "multiple"),
+        ("Which operations preserve the determinant?", "blank"),
+        ("计算 $1+2$，并说明理由。", "compute"),
+        ("1+2", "proof"),
+        ("1+2", "essay"),
+    ],
+)
+def test_inapplicable_stems_skip_worker(
+    stem: str, kind: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject the entire unsupported stem before acquiring a worker slot."""
+    monkeypatch.setattr(symbolic, "_run", lambda *args: pytest.fail("unexpected SymPy worker"))
+    assert symbolic.solve_symbolic(stem, kind).status == "unsupported"

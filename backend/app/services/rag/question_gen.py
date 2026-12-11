@@ -7,7 +7,7 @@
 - existing_stems 用于跨请求全局去重：prompt 约束 + 生成后按归一化题干过滤
 - progress_cb 用于向调用方上报真实生成进度（百分比 + 阶段文案）
 - api_key 为当前用户的 DeepSeek 密钥；retrieve_fn 可注入检索实现（测试用）
-- 解题在评审链路的最后一步独立进行（question_review._solve_all），命题侧不产答案
+- 模型命题交由评审独立解题，固定句式的数据变式在生成时提供可确定性复核的解答
 """
 import json
 import re
@@ -44,6 +44,7 @@ from app.services.generation_cancellation import (
     run_checked,
 )
 from app.services.question_dedup import QuestionKey, normalize_stem, question_key
+from app.services.question_template import make_equation_variant, verified_template
 from app.services.rag import llm, retrieval, sdk_runtime
 from app.services.rag.chat_attachment_context import attachment_reference_section
 from app.services.rag.original_source import (
@@ -429,6 +430,10 @@ def is_source_variant(
     cancel_check: Callable[[], None] | None, source_mode: str = "variant_data",
 ) -> bool:
     """Verify the relationship between the candidate and the specified source exercise."""
+    if (source_mode == "variant_data" and isinstance(question, QuestionWithParent)
+            and verified_template(question)):
+        check_cancellation(cancel_check)
+        return question.parent == source
     payload = {
         "requested_transformation": SOURCE_LABELS[source_mode],
         "original": {"stem": source.stem, "options": [o.model_dump() for o in source.options]},
@@ -550,6 +555,33 @@ def _gen_batch(
             material.append(Material(kind="attachment", text=attachment))
     if capture_active and source_prompt_text:
         material.append(Material(kind="source_exercise", text=source_prompt_text))
+    if (params.source_mode == "variant_data" and variant_source is not None
+            and difficulty == Difficulty.low and count == 1 and not mixed_difficulty
+            and not (directive or params.constraints or params.refill_reasons)
+            and hint in ("", "一元一次方程", "解一元一次方程")
+            and (not scope or scope in ("一元一次方程", "全文", "全部", "整本文档", "当前所选知识库文档覆盖的知识点")
+                 or params.target_chapter is not None and scope == params.target_chapter.title)):
+        fixed = make_equation_variant(
+            variant_source, kind=tc.type, score=DEFAULT_SCORES[tc.type], avoid_stems=avoid_snapshot,
+        )
+        if fixed is not None:
+            candidate = QuestionWithParent.from_parent(fixed, variant_source)
+            candidate.id = f"q-{uuid.uuid4().hex[:10]}"
+            candidate.docName = doc_name
+            candidate.target_chapter = params.target_chapter
+            if verified_template(candidate):
+                trace.question_decision(
+                    "nomination", "formed", candidate_id=candidate.id,
+                    kind=tc.type.value, difficulty=difficulty.value,
+                )
+                if capture_active:
+                    record(Nomination(
+                        method="template", kind=tc.type.value, difficulty=difficulty.value,
+                        attempt=1, outcome="produced", material=material,
+                        candidates=[candidate_snapshot(candidate)],
+                        source_provenance=candidate.provenance,
+                    ))
+                return [candidate]
     user_prompt = QUESTION_USER_TEMPLATE.format(
         context=context,
         type_label=type_label,

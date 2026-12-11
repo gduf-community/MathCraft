@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 if __name__ == "__main__" and sys.platform != "win32":
@@ -19,7 +20,14 @@ if __name__ == "__main__" and sys.platform != "win32":
 
 import sympy as sp  # noqa: E402
 
-_VAR = r"[a-z]"
+if __name__ == "__main__":
+    # -I excludes the script directory. Load helpers only from this checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from app.services._question_symbolic_syntax import (
+    Unsupported, normalize, parse_stem, split_arguments,
+)
+
 _NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
 _TOKEN = re.compile(rf"{_NUMBER}|[A-Za-z]+|\*\*|[()+*/-]")
 _CONSTANTS = {"pi": sp.pi, "e": sp.E, "E": sp.E}
@@ -27,16 +35,9 @@ _FUNCTIONS = {"sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos, "exp": sp.exp}
 _SYMBOLS = {name: sp.Symbol(name, real=True) for name in "abcdefghijklmnopqrstuvwxyz"
             if name not in _CONSTANTS}
 _INFINITIES = {"oo": sp.oo, "-oo": -sp.oo, "+oo": sp.oo}
-_IGNORED_LATEX = re.compile(r"\\(?:left|right|quad|qquad)(?![A-Za-z])|\\[,;! ]")
 _MAX_DEGREE = 12
 _MAX_NODES = 100
 _INTEGRATION_CONSTANT = sp.Symbol("C", real=True)
-_FULL_WIDTH = str.maketrans({chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)})
-_SUPERSCRIPT = str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "+-0123456789")
-
-
-class Unsupported(ValueError):
-    """The operation or its full domain is outside the supported grammar."""
 
 
 @dataclass(frozen=True)
@@ -59,38 +60,6 @@ class Solution:
         if self.mode == "primitive":
             return f"{self.value} + C" if self.value != 0 else "C"
         return str(self.value)
-
-
-def _matrix_latex(match: re.Match[str]) -> str:
-    rows = [row.split("&") for row in match[2].split("\\\\")]
-    return "[" + ",".join("[" + ",".join(row) + "]" for row in rows) + "]"
-
-
-def _normalize(text: str) -> str:
-    text = text.translate(_FULL_WIDTH).strip().removesuffix("。").strip()
-    text = re.sub(r"[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^{" + m[0].translate(_SUPERSCRIPT) + "}", text)
-    text = re.sub(r"\$\$([^$]+)\$\$|\$([^$]+)\$", lambda m: m[1] or m[2], text)
-    text = re.sub(r"\\\((.*?)\\\)|\\\[(.*?)\\\]", lambda m: m[1] or m[2] or "", text)
-    text = re.sub(r"\\begin\{([bp]?matrix)\}(.*?)\\end\{\1\}", _matrix_latex, text, flags=re.S)
-    text = _IGNORED_LATEX.sub("", text)
-    text = re.sub(r"\\(?:mathrm|text)\{d\}", "d", text)
-    text = re.sub(r"\\(?:cdot|times)(?![A-Za-z])|[×·]", "*", text)
-    text = re.sub(r"\\div(?![A-Za-z])|÷", "/", text)
-    text = re.sub(r"\\(?:to|rightarrow)(?![A-Za-z])|→", "->", text)
-    text = re.sub(r"\\infty(?![A-Za-z])|∞", "oo", text)
-    text = re.sub(r"\\(lim|int|pi|sin|cos|exp)(?![A-Za-z])", r"\1", text)
-    text = re.sub(r"\\pm(?![A-Za-z])", "±", text)
-    text = re.sub(r"\\([{}])", r"\1", text)
-    text = text.replace("−", "-").replace("√", "sqrt").replace("π", "pi")
-    text = re.sub(r"\\(?:dfrac|tfrac)(?![A-Za-z])", lambda _: r"\frac", text)
-    text = re.sub(r"\^\{\s*([+-]?[0-9]+)\s*\}", r"^(\1)", text)
-    for _ in range(8):
-        changed = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"((\1)/(\2))", text)
-        changed = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", changed)
-        if changed == text:
-            break
-        text = changed
-    return " ".join(text.split())
 
 
 def _parse(
@@ -270,28 +239,6 @@ def _defined_everywhere(expr: Expression, x: sp.Symbol) -> None:
         raise Unsupported
 
 
-def _split(text: str, separators: str = ",") -> list[str]:
-    parts = []
-    openings = []
-    pairs = {")": "(", "]": "[", "}": "{"}
-    start = 0
-    for index, char in enumerate(text):
-        if char in "([{":
-            openings.append(char)
-        elif char in pairs:
-            if not openings or openings.pop() != pairs[char]:
-                raise Unsupported
-        elif char in separators and not openings:
-            parts.append(text[start:index].strip())
-            start = index + 1
-    if openings:
-        raise Unsupported
-    parts.append(text[start:].strip())
-    if any(not part for part in parts):
-        raise Unsupported
-    return parts
-
-
 def _function(expr_text: str, variable: str, point_text: str, *, derivative: bool) -> Solution:
     x = _variable(variable)
     expr = _expr(expr_text, x)
@@ -323,7 +270,7 @@ def _simplify(text: str) -> Solution:
 
 
 def _equation(text: str, *, select_roots: bool = False) -> Solution:
-    sides = _split(text, "=")
+    sides = split_arguments(text, "=")
     names = _variables(text)
     if len(sides) != 2 or len(names) != 1:
         raise Unsupported
@@ -384,14 +331,14 @@ def _integral(expr_text: str, variable: str, *bounds: str) -> Solution:
 def _matrix(text: str) -> sp.MatrixBase:
     if not text.startswith("[") or not text.endswith("]"):
         raise Unsupported
-    rows = _split(text[1:-1])
+    rows = split_arguments(text[1:-1])
     if len(rows) > 4:
         raise Unsupported
     entries = []
     for row in rows:
         if not row.startswith("[") or not row.endswith("]"):
             raise Unsupported
-        entries.append([_number(entry) for entry in _split(row[1:-1])])
+        entries.append([_number(entry) for entry in split_arguments(row[1:-1])])
     if not (0 < len(entries[0]) <= 4 and all(len(row) == len(entries[0]) for row in entries)):
         raise Unsupported
     if any(not isinstance(entry, sp.Rational) for row in entries for entry in row):
@@ -432,22 +379,17 @@ def _matrix_operation(operation: str, arguments: list[str]) -> Solution:
             raise Unsupported
 
 
-_FUNCTION_STEM = re.compile(
-    rf"(?:求(?:函数)?\s*)?(?:f\(({_VAR})\)|y)\s*=\s*(.*?)"
-    rf"(?:\s*在\s*({_VAR})\s*=\s*(.*?)\s*处)?\s*的(导数(?:值)?|(?:函?数)?值)"
-)
-_INTEGRAL_STEM = re.compile(
-    rf"int\s*(?:_\s*(\{{[^{{}}]+\}}|[+-]?[0-9]+)\s*"
-    rf"\^\s*(\{{[^{{}}]+\}}|\([+-]?[0-9]+\)|[+-]?[0-9]+))?\s*(.+?)\s*d\s*({_VAR})"
-)
-_MATRIX_OPERATIONS = {
-    "行列式": "det", "秩": "rank", "逆矩阵": "inverse", "转置": "transpose",
-}
-
-
-def _operation_call(operation: str, text: str) -> Solution:
-    arguments = _split(text)
+def _solve(stem: str) -> Solution:
+    operation, arguments = parse_stem(stem)
     match operation, arguments:
+        case "equation", [expr]:
+            return _equation(expr)
+        case "select_roots", [expr]:
+            return _equation(expr, select_roots=True)
+        case "simplify", [expr]:
+            return _simplify(expr)
+        case "scalar", [expr]:
+            return Solution("scalar", _number(expr))
         case "diff", [expr, variable]:
             return _function(expr, variable, "", derivative=True)
         case "diff", [expr, variable, point]:
@@ -458,61 +400,10 @@ def _operation_call(operation: str, text: str) -> Solution:
             return _limit(expr, variable, point, *side)
         case "integral", [expr, variable, *bounds]:
             return _integral(expr, variable, *bounds)
-        case operation, _ if operation in (*_MATRIX_OPERATIONS.values(), "matadd", "matmul"):
+        case operation, _ if operation in {"det", "rank", "transpose", "inverse", "matadd", "matmul"}:
             return _matrix_operation(operation, arguments)
         case _:
             raise Unsupported
-
-
-def _solve(stem: str) -> Solution:
-    text = _normalize(stem)
-    if match := re.fullmatch(r"下列(?:哪些(?:选项)?|哪一项)是方程\s*(.+?)\s*的(?:实数)?解[?]?", text):
-        return _equation(match[1], select_roots=True)
-    if match := re.fullmatch(r"select_roots\((.+)\)", text):
-        return _equation(match[1], select_roots=True)
-    if match := re.fullmatch(r"(?:化简\s*|[Ss]implify\s+)(.+)", text):
-        return _simplify(match[1])
-    if match := _FUNCTION_STEM.fullmatch(text):
-        variable, expr, point_variable, point, operation = match.groups()
-        if operation == "导数值" and not point:
-            raise Unsupported
-        if variable is not None and point_variable is not None and variable != point_variable:
-            raise Unsupported
-        return _function(
-            expr, variable or point_variable or "x", point or "",
-            derivative=operation.startswith("导数"),
-        )
-    if match := re.fullmatch(rf"已知\s*f\(({_VAR})\)\s*=\s*(.*?),\s*求\s*f\((.*)\)\s*的值", text):
-        return _function(match[2], match[1], match[3], derivative=False)
-    text = re.sub(r"^(?:计算|求(?:解)?|Calculate\s+|Find\s+)\s*", "", text)
-    if match := re.fullmatch(
-        r"(diff|value|limit|integral|det|rank|transpose|inverse|matadd|matmul)\((.*)\)", text,
-    ):
-        return _operation_call(match[1], match[2])
-    limit = re.fullmatch(
-        rf"lim_\{{\s*({_VAR})\s*->\s*((?:[^{{}}]|\{{[+-]\}})+)\}}\s*(.+)",
-        re.sub(r"^极限\s*", "", text),
-    )
-    if limit:
-        point = re.fullmatch(r"(.*?)\s*\^\{?([+-])\}?", limit[2])
-        if point:
-            return _limit(limit[3], limit[1], point[1], point[2])
-        return _limit(limit[3], limit[1], limit[2])
-    integral_text = re.sub(r"^(?:定积分|不定积分|积分)\s*", "", text)
-    if match := _INTEGRAL_STEM.fullmatch(integral_text):
-        lower, upper, expr, variable = match.groups()
-        if (text.startswith("不定积分") and lower is not None
-                or text.startswith("定积分") and lower is None):
-            raise Unsupported
-        bounds = () if lower is None else (lower.strip("{}"), upper.strip("{}"))
-        return _integral(expr, variable, *bounds)
-    if match := re.fullmatch(r"矩阵\s*(\[.*\])\s*的(行列式|秩|逆矩阵|转置)", text):
-        return _matrix_operation(_MATRIX_OPERATIONS[match[2]], [match[1]])
-    if "=" in text:
-        equation = re.sub(r"^(?:方程\s*|solve\s+)", "", text)
-        equation = re.sub(r"\s*的(?:实数)?(?:解|解集)$", "", equation)
-        return _equation(equation)
-    return Solution("scalar", _number(re.sub(r"\s*的值$", "", text)))
 
 
 def _equal(left: sp.Expr, right: sp.Expr) -> bool | None:
@@ -533,7 +424,7 @@ def _root_answer(text: str, x: sp.Symbol) -> tuple[sp.Expr, ...]:
     if text.startswith("{") and text.endswith("}"):
         text = text[1:-1]
     roots = []
-    for part in _split(text.replace("或", ","), ",;"):
+    for part in split_arguments(text.replace("或", ","), ",;"):
         value = re.sub(rf"^{x.name}(?:_(?:[1-4]|\{{[1-4]\}}))?\s*=\s*", "", part)
         if value.startswith("±"):
             positive = _number(value[1:])
@@ -588,7 +479,7 @@ def _compare_primitive(text: str, expected: sp.Expr, x: sp.Symbol) -> bool:
 
 
 def _compare(solution: Solution, answer: str) -> bool | None:
-    text = _normalize(answer)
+    text = normalize(answer)
     expected, x = solution.value, solution.variable
     if isinstance(expected, tuple) and x is not None:
         return _compare_roots(expected, _root_answer(text, x))
@@ -623,7 +514,7 @@ def _compare_root_options(
     option_matches = []
     for option in options:
         try:
-            root, = _root_answer(_normalize(option), solution.variable)
+            root, = _root_answer(normalize(option), solution.variable)
         except ValueError:
             option_matches.append(None)
             continue

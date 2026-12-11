@@ -15,6 +15,8 @@ from threading import BoundedSemaphore
 from time import monotonic
 from typing import Literal
 
+from app.services._question_symbolic_syntax import may_solve
+
 SymbolicStatus = Literal["solved", "unsupported", "timeout", "error"]
 CancellationCheck = Callable[[], bool | None]
 
@@ -40,8 +42,8 @@ class SymbolicResult:
 
 
 def supports_symbolic_input(stem: str, kind: str) -> bool:
-    """Check the verifier's input bounds before requesting symbolic evidence."""
-    return kind in {"single", "multiple", "blank", "compute"} and _bounded(stem)
+    """Check bounds and stem syntax before acquiring a worker slot."""
+    return kind in {"single", "multiple", "blank", "compute"} and _bounded(stem) and may_solve(stem)
 
 
 def solve_symbolic(

@@ -41,7 +41,7 @@ _STAGES = frozenset({
     "planning", "nomination", "generation", "refill", "candidate_review", "independent_solve",
     "solution_completion", "repair", "re_review", "final_acceptance", "corpus_dedup",
     "finished_dedup", "delivery", "summary", "symbolic_solve", "retrieval", "answer",
-    "difficulty_shadow",
+    "difficulty_shadow", "condition_solve", "template_solve",
 })
 _QUESTION_DECISIONS = frozenset({
     "formed", "passed", "rejected", "repaired", "failed", "selected", "skipped", "committed",

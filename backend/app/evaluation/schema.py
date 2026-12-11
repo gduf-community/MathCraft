@@ -70,7 +70,7 @@ class Candidate(Record):
 class Nomination(Record):
     """One nomination attempt or a direct extraction of an original question."""
 
-    method: Literal["model", "extraction"]
+    method: Literal["model", "extraction", "template"]
     kind: str
     difficulty: str
     attempt: int = Field(ge=1)
