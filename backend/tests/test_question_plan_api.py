@@ -490,11 +490,14 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
         "question_plan": plan,
     }})
     generated = []
+    integral_chapter_available = False
 
     def generate(call: SdkCall) -> str:
         prompt = str(call.messages()[-1]["content"])
         chapter = "第二章 积分" if "第二章 积分" in prompt else "第一章 导数"
         generated.append(chapter)
+        if chapter == "第二章 积分" and not integral_chapter_available:
+            return '{"questions":[]}'
         stem = ("计算定积分 $\\int_0^1 x^{29}\\,dx$。" if chapter == "第二章 积分"
                 else "求函数 $f(x)=x^{17}$ 的导数。")
         return json.dumps({"questions": [{"type": "compute", "stem": stem}]})
@@ -502,17 +505,6 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     sdk_model.on_reply("考研数学命题专家", generate)
     sdk_model.on_reply("duplicate_index", lambda _: '{"verdict":"distinct","duplicate_index":null}')
 
-    def publish_partial(call: SdkCall) -> dict:
-        state = question_strategy_state(call)
-        if state["approved"]:
-            return {"decision": {"action": "deliver"}}
-        group = state["groups"][0]
-        return {"decision": {
-            "action": "generate", "chapter_id": group["chapter_id"], "kind": group["type"],
-            "difficulty": group["difficulty"], "count": 1, "source_mode": "new",
-        }}
-
-    sdk_model.on_tool("question_strategy_step", publish_partial)
     base = f"/api/chat/sessions/{session_id}"
     first_body = {"request_id": str(uuid4()), "mode": "generate",
                   "message": "整本教材每章出1道中等计算题，总共2道，全部全新命题。"}
@@ -520,6 +512,8 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     assert first.status_code == 200, first.text
     partial = first.json()
     assert partial["delivery_status"] == "partial" and partial["batch_id"], partial
+    assert partial["delivery_reason"] == "generation_budget_exhausted"
+    assert "第二章 积分" in generated
     first_question, = partial["questions"]
     assert first_question["target_chapter"] == chapters[0]
     _assert_public(partial)
@@ -529,7 +523,8 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {
         "task_action": "continue",
     }})
-    _chapter_strategy(sdk_model)
+    integral_chapter_available = True
+    generated.clear()
     second_body = {"request_id": str(uuid4()), "message": "继续补足尚未完成的章节，其他要求不变。"}
     second = client.post(f"{base}/messages", headers=teacher, json=second_body)
     assert second.status_code == 200, second.text
@@ -539,7 +534,7 @@ def test_partial_publication_continues_from_saved_rows_without_republishing_firs
     assert second_question["target_chapter"] == chapters[1]
     assert second_question["id"] != first_question["id"]
     assert complete["batch_id"] != partial["batch_id"]
-    assert generated == ["第一章 导数", "第二章 积分"]
+    assert generated == ["第二章 积分"]
     _assert_public(complete)
     calls_before = len(sdk_model.calls)
     assert client.post(f"{base}/messages", headers=teacher, json=first_body).json() == partial
@@ -638,10 +633,13 @@ def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_origi
 
     sdk_model.on_tool("read_source", read)
     prompts = []
+    integral_chapter_available = resume_mode != "continue"
 
     def generate(call):
         prompt = str(call.messages()[-1]["content"])
         prompts.append(prompt)
+        if "第五章 积分" in prompt and not integral_chapter_available:
+            return '{"questions":[]}'
         stem = ("计算定积分 $\\int_0^1 x^{29}\\,dx$。" if "第五章 积分" in prompt
                 else "求函数 $f(x)=x^{17}$ 的导数。")
         return json.dumps({"questions": [{"type": "compute", "stem": stem}]})
@@ -649,16 +647,6 @@ def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_origi
     sdk_model.on_reply("考研数学命题专家", generate)
     sdk_model.on_reply("duplicate_index", lambda _: '{"verdict":"distinct","duplicate_index":null}')
 
-    def partial(call):
-        state = question_strategy_state(call)
-        if state["approved"]:
-            return {"decision": {"action": "deliver"}}
-        group = state["groups"][0]
-        return {"decision": {"action": "generate", "chapter_id": group["chapter_id"],
-                             "kind": "compute", "difficulty": "中", "count": 1,
-                             "source_mode": "new"}}
-
-    sdk_model.on_tool("question_strategy_step", partial)
     base = f"/api/chat/sessions/{session_id}"
     first_id = str(uuid4())
     approve = question_turn.approve_candidates
@@ -689,6 +677,7 @@ def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_origi
     assert pages_read == [1, 2, 3]
     assert submitted_anchors == ["不存在的章末", "求函数的导数。"]
     if resume_mode == "continue":
+        assert delivery["delivery_reason"] == "generation_budget_exhausted"
         assert "已定位范围出题，尚未确认全书覆盖" in delivery["reply"]
     _assert_public(delivery)
     with SessionLocal.begin() as db:
@@ -705,7 +694,8 @@ def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_origi
         assert chapters[0]["title"] == local["title"] and chapters[0]["id"] != local["id"]
         assert chapters[1] == official
         if resume_mode == "continue":
-            assert delivery["questions"][0]["target_chapter"] == chapters[0]
+            published, = delivery["questions"]
+            assert published["target_chapter"] == chapters[0]
         assert saved["original_version"] == "temporary-v1"
         assert saved["requirements"]["all_chapters"] and not saved["catalog_complete"]
         db.get(Document, doc.id).original_version = "temporary-v2"
@@ -717,7 +707,7 @@ def test_sdk_temporary_chapter_submission_executes_and_continues_on_pinned_origi
             db.add(ChatMessage(id=new_id("msg"), session_id=session_id, role="user",
                                content="后来一轮的新要求", created_at=session.last_message_at))
     sdk_model.on_tool("request_questions", lambda _: {"requirements": {"task_action": "continue"}})
-    _chapter_strategy(sdk_model)
+    integral_chapter_available = True
     retry_id = str(uuid4())
     planning_calls = sum("request_questions" in call.tools for call in sdk_model.calls)
     resumed = client.post(f"{base}/messages", headers=teacher, json=(
