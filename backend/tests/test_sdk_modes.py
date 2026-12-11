@@ -10,7 +10,7 @@ from app.models.bank import DocumentChunk
 from app.models.chat import ChatSession
 from app.models.base import new_id
 from app.schemas.question import Question
-from app.services import question_turn
+from app.services import question_turn, run_events
 from app.services.question_review import ReviewStats
 from app.services.rag import material_retrieval, qa, retrieval, sdk_runtime
 from sdk_model_support import question_strategy_state
@@ -78,12 +78,19 @@ def test_qa_protocol_failure_without_attachments_is_not_completed(
         raise error("fixture protocol failure")
 
     sdk_model.on_tool("answer_from_material", fail)
-    response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
-                           json={"message": "解释一下导数", "mode": "qa"})
+    lines: list[str] = []
+    run_events.configure(sink=lines.append)
+    try:
+        response = client.post(f"/api/chat/sessions/{session_id}/messages", headers=teacher,
+                               json={"message": "解释一下导数", "mode": "qa"})
+    finally:
+        run_events.shutdown()
     assert response.status_code == 200, response.text
     body = response.json()
     assert not body["done"] and body["questions"] == []
     assert body["error"]["code"] == "MODEL_ERROR"
+    root, = (event for line in lines if (event := json.loads(line))["stage"] == "run")
+    assert root["status"] == "error" and root["error_code"] == body["error"]["code"]
     assert any("answer_from_material" in call.tools for call in sdk_model.calls)
 
 

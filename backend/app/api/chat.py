@@ -1814,6 +1814,8 @@ def _commit_turn(
         run.committed()
         if batch_id is None:
             mark_run_error(run_id, failure_code or RunErrorCode.NO_PERSISTABLE_QUESTIONS)
+    elif failed and failure_code is not None:
+        mark_run_error(run_id, failure_code)
     return response
 
 
