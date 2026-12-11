@@ -853,13 +853,14 @@ def _repair(
     question: Question, finding: _Finding, target: Difficulty, api_key: str | None,
     cancel_check: Callable[[], None] | None = None,
     *, scope: str = "", original: bool = False, detailed_analysis: bool = False,
+    option_count: int | None = None,
 ) -> Question | None:
     """依据具体缺陷修订一次，保留候选身份与交付档位。"""
     if finding.completion_answer is not None:
         fixed = question.model_copy(deep=True)
         if _solve_one(
             fixed, api_key, independent=finding.completion_answer, scope=scope,
-            targeted_reason=finding.evidence,
+            targeted_reason=finding.evidence, option_count=option_count or 4,
             detailed_analysis=detailed_analysis,
             **cancellation_kwargs(cancel_check),
         ):
@@ -870,6 +871,8 @@ def _repair(
         "原题模式须逐字保留题干及成品已有的选项，只可修正答案、解析及评分点。"
         if original else "保留题型与核心考点，只修正必要内容。"
     )
+    if option_count is not None:
+        restriction += f"成品必须有 {option_count} 个选项，核对答案标签与解析。"
     template = EXPLANATION_REPAIR_PROMPT if finding.explanation_only else REPAIR_PROMPT
     if detailed_analysis:
         template = _DETAILED_ANALYSIS_REQUIREMENTS + "\n\n" + template
@@ -978,7 +981,7 @@ def _polish_analysis(text: str) -> str | None:
 def _assign_options(
     correct_texts: list[str], distractors: list[str],
 ) -> tuple[list[OptionItem], str]:
-    """随机排列四个已验证的选项，正确答案与标签同时产生。"""
+    """随机排列已验证的选项，正确答案与标签同时产生。"""
     import random
 
     entries = [(text, True) for text in correct_texts] + [
@@ -987,10 +990,10 @@ def _assign_options(
     random.shuffle(entries)
     options = [
         OptionItem(label=label, text=text)
-        for label, (text, _correct) in zip("ABCD", entries)
+        for label, (text, _correct) in zip("ABCDEFGH", entries)
     ]
     answer = "".join(
-        label for label, (_text, correct) in zip("ABCD", entries) if correct
+        label for label, (_text, correct) in zip("ABCDEFGH", entries) if correct
     )
     return options, answer
 
@@ -1056,8 +1059,8 @@ def _ask_answer(
     )
     if question.type == QuestionType.multiple:
         prompt += (
-            "多选题固定四个选项：answer 必须为 2~3 个互异正确项文本的数组，"
-            "保留 1~2 个干扰项位置。不要输出选项字母。"
+            "多选题 answer 必须为 2~3 个互异正确项文本的数组，"
+            "至少保留一个干扰项位置。不要输出选项字母。"
         )
     elif question.type == QuestionType.single:
         prompt += "单选题 answer 为唯一正确选项文本的字符串，不要输出字母或数组。"
@@ -1140,7 +1143,7 @@ def _ask_explain(
     cancel_check: Callable[[], None] | None = None,
     correct_texts: list[str] | None = None,
     *, scope: str = "", fixed_options: bool = False, targeted_reason: str = "",
-    detailed_analysis: bool = False,
+    detailed_analysis: bool = False, option_count: int = 4,
 ) -> tuple[str, list[str], str] | None:
     """核验候选答案后写成品解析与干扰项，格式错误或草稿泄漏时重试。"""
     prompt = (
@@ -1161,9 +1164,9 @@ def _ask_explain(
             [option.model_dump() for option in question.options], ensure_ascii=False,
         )
     if choice and not fixed_options:
-        prompt += "输出 analysis、conclusion 与 distractors，正确项与干扰项合计恰好四项。"
+        prompt += f"输出 analysis、conclusion 与 distractors，正确项与干扰项合计恰好 {option_count} 项。"
         if question.type == QuestionType.multiple:
-            prompt += "多选有 2~3 个正确项，配 1~2 个互异干扰项；conclusion 按候选项顺序用；连接。"
+            prompt += "多选保留已确认的正确项，补足互异干扰项；conclusion 按候选项顺序用；连接。"
     else:
         prompt += "输出 analysis 与 conclusion。"
     if targeted_reason:
@@ -1179,7 +1182,7 @@ def _ask_explain(
         retry = (
             "\n上次返回格式不合格。只返回合法 JSON，按要求填写所有字段并检查公式定界。"
             if targeted_reason else
-            "\n上次讲解不合格：请检查字段类型、公式、四项唯一性和草稿痕迹，"
+            "\n上次讲解不合格：请检查字段类型、公式、选项唯一性和草稿痕迹，"
             "只输出成立的推导与真实结论。"
         ) if attempt else ""
         try:
@@ -1235,7 +1238,8 @@ def _ask_explain(
                 continue
             corrects = correct_texts or [answer_text]
             keys = [_option_key(item) for item in corrects + distractors]
-            if len(keys) != 4 or any(not key for key in keys) or len(set(keys)) != 4:
+            if (not distractors or len(keys) != option_count
+                    or any(not key for key in keys) or len(set(keys)) != option_count):
                 _record_review_failure("invalid_distractors")
                 if targeted_reason:
                     return None
@@ -1273,7 +1277,7 @@ def _solve_one(
     question: Question, api_key: str | None,
     cancel_check: Callable[[], None] | None = None,
     *, independent: _SolveResult | None = None, scope: str = "", targeted_reason: str = "",
-    detailed_analysis: bool = False,
+    detailed_analysis: bool = False, option_count: int = 4,
 ) -> bool:
     """两步解题并核对结论，整题验证和取消检查通过后才回写。"""
     check_cancellation(cancel_check)
@@ -1299,6 +1303,7 @@ def _solve_one(
         explained = _ask_explain(
             question, answer_text, api_key, correct_texts=corrects,
             scope=scope, fixed_options=fixed_options, targeted_reason=targeted_reason,
+            option_count=option_count,
             detailed_analysis=detailed_analysis,
             **cancellation_kwargs(cancel_check),
         )
@@ -1507,7 +1512,7 @@ def _check_candidate(
     cancel_check: Callable[[], None] | None, *, repaired: bool,
     revision: RevisionReviewContext | None = None,
     detailed_analysis: bool = False,
-    difficulty_shadow: bool = False,
+    difficulty_shadow: bool = False, option_count: int | None = None,
 ) -> _Finding | None:
     """独立求解完整题面，再验收实际交付字段与难度。"""
     fields = _trace_fields(question, int(repaired or revision is not None))
@@ -1515,6 +1520,9 @@ def _check_candidate(
         if not question.stem.strip() or _latex_issue(question.stem):
             stage.decision("rejected", "题面缺陷")
             return _Finding("题面缺陷", "题干为空或数学公式定界有误")
+        if option_count is not None and question.options and len(question.options) != option_count:
+            stage.decision("rejected", "选项不合格")
+            return _Finding("选项不合格", f"应有 {option_count} 个选项，实际有 {len(question.options)} 个。")
         if question.type == QuestionType.proof:
             check_cancellation(cancel_check)
             if witness := proof_counterexample(question.stem):
@@ -1557,7 +1565,7 @@ def _check_candidate(
             token = _completion_failures.set(failures)
             try:
                 solved = _solve_one(
-                    question, api_key, independent=independent, scope=scope,
+                    question, api_key, independent=independent, scope=scope, option_count=option_count or 4,
                     detailed_analysis=detailed_analysis,
                     **cancellation_kwargs(cancel_check),
                 )
@@ -1800,6 +1808,25 @@ def _review_source_classification(
     return None
 
 
+def _required_option_count(question: Question, params: GenerateParams, original: bool) -> int | None:
+    """Resolve an explicit choice width for this type, or the four-option new-question default."""
+    if original or question.type not in (QuestionType.single, QuestionType.multiple):
+        return None
+    counts: set[int] = set()
+    for constraint in params.constraints:
+        for clause in re.split(r"[，,；;。\n]", constraint):
+            own, other = ("单选", "多选") if question.type == QuestionType.single else ("多选", "单选")
+            if other in clause and own not in clause:
+                continue
+            for n in re.findall(r"(?<!\d)([2-8二三四五六七八])\s*个?\s*选项", clause.replace("两", "二")):
+                counts.add(int(n) if n.isdecimal() else "〇一二三四五六七八".index(n))
+    if counts:
+        return counts.pop() if len(counts) == 1 else None
+    if question.classification == "innovative" or (params.source_mode == "new" and not question.options):
+        return 4
+    return None
+
+
 def _review_candidate(
     question: Question, params: GenerateParams, api_key: str | None,
     cancel_check: Callable[[], None] | None,
@@ -1822,6 +1849,7 @@ def _review_candidate(
     original = question.classification == "original" or (
         question.classification is None and params.source_mode == "original"
     )
+    option_count = _required_option_count(question, params, original)
     if original and params.requires_variant:
         return _CandidateResult(reason="无法核对变式出处")
     if (original and question.type in (QuestionType.single, QuestionType.multiple)
@@ -1853,7 +1881,7 @@ def _review_candidate(
 
     try:
         finding = _check_candidate(
-            candidate, scope, api_key, cancel_check, repaired=False,
+            candidate, scope, api_key, cancel_check, repaired=False, option_count=option_count,
             detailed_analysis=params.detailed_analysis, difficulty_shadow=difficulty_shadow,
         )
         if finding is None:
@@ -1873,7 +1901,7 @@ def _review_candidate(
             details.update(candidate_id=question.id, mode=repair_mode,
                            reason=trace._reason_code(finding.reason))
             fixed = _repair(
-                candidate, finding, question.difficulty, api_key, scope=scope, original=original,
+                candidate, finding, question.difficulty, api_key, scope=scope, original=original, option_count=option_count,
                 detailed_analysis=params.detailed_analysis, **cancellation_kwargs(cancel_check),
             )
             details["produced"] = fixed is not None
@@ -1892,7 +1920,7 @@ def _review_candidate(
               trace_stage("review.recheck") as details):
             details["candidate_id"] = question.id
             finding = _check_candidate(
-                fixed, scope, api_key, cancel_check, repaired=True,
+                fixed, scope, api_key, cancel_check, repaired=True, option_count=option_count,
                 detailed_analysis=params.detailed_analysis, difficulty_shadow=difficulty_shadow,
             )
             if finding is not None:

@@ -17,6 +17,40 @@ from app.services.question_review import review_questions as real_review
 _REAL_EMBED_TEXTS = question_review.embeddings.embed_texts
 
 
+@pytest.mark.parametrize(("source", "constraints", "expected_count"), [
+    ("new", ["每题设置 A、B、C、D 四个选项，并给出答案与解析。"], 4),
+    ("new", [], 4),
+    ("new", ["单选题四个选项，多选题五个选项"], 5),
+    ("original", ["每题四个选项"], None),
+])
+def test_five_option_repair_reenters_choice_count_gate(monkeypatch, source, constraints, expected_count):
+    options = [OptionItem(label=k, text=f"命题{k}") for k in "ABCDE"]
+    question = Question(type="multiple", stem="判断给定命题", difficulty="高",
+                        options=options if source == "original" else [], answer="ABE", analysis="逐项核验")
+    fixed = question.model_copy(update={"options": options})
+    params = _candidate_params((question.type, question.difficulty), source_mode=source)
+    params.constraints = constraints
+    solved = question_review._SolveResult(
+        question_review.SolveStatus.SOLVED,
+        answer=question_review._MULTI_SEP.join(o.text for o in options if o.label in "ABE"),
+    )
+    responses = [solved]
+    if source != "original":
+        responses.insert(0, question_review._SolveResult(question_review.SolveStatus.INSUFFICIENT,
+                                                        "题干未给出必要条件"))
+    monkeypatch.setattr(question_review, "_ask_answer", lambda *a, **kw: responses.pop(0))
+    monkeypatch.setattr(question_review, "_repair", lambda *a, **kw: fixed)
+    monkeypatch.setattr(question_review, "evaluate", lambda *a, **kw: {
+        "total": 4, "unknown": False, "passed": True, "tier": "高",
+    })
+    result = question_review._review_candidate(question, params, None, None)
+    if expected_count == 4:
+        assert result.question is None and result.reason == "选项不合格" and result.repaired
+    else:
+        assert result.question is not None and result.question.options == options
+        assert result.question.answer == "ABE"
+
+
 def test_condition_reader_sees_only_final_stem_and_rechecks_published_label(monkeypatch):
     stem = "各排座位数构成等差数列，第3排有26个座位，第8排有51个座位。第几排有71个座位？"
     question = Question(
@@ -375,7 +409,8 @@ def test_latex_issue_and_repair():
     assert question_review._latex_issue(r"裸的 \frac{1}{2} 命令") == "存在未用 $ 包裹的数学命令"
 
 
-def test_independent_solver_assigns_random_options(monkeypatch):
+@pytest.mark.parametrize("count", [4, 5])
+def test_independent_solver_assigns_random_options(monkeypatch, count):
     """选择题先由解题模型解出答案，再依该答案生成干扰项，代码随机分配选项位。"""
     calls = []
 
@@ -387,16 +422,16 @@ def test_independent_solver_assigns_random_options(monkeypatch):
             return {"answer": "$18$", "confidence": "low"}
         assert system == question_review.SOLVE_EXPLAIN_SYSTEM
         return {"analysis": r"由 \(x=2\) 可得答案 $18$。",
-                "distractors": ["$-18$", "$81$", "$8.1$"], "confidence": "low"}
+                "distractors": ["$-18$", "$81$", "$8.1$", "$1.8$"][:count - 1], "confidence": "low"}
 
     monkeypatch.setattr(question_review.llm, "chat_json", solve)
     question = _q("独立求解 JSON 回归题目")
-    result = question_review._solve_one(question, "fake-model-key")
+    result = question_review._solve_one(question, "fake-model-key", option_count=count)
     assert result is True
     assert len(calls) == 2  # 先求解、再讲解，两步分开
     labels = {o.label: o.text for o in question.options}
-    assert set(labels) == {"A", "B", "C", "D"}
-    assert len(set(labels.values())) == 4  # 四个选项互不相同
+    assert set(labels) == set("ABCDE"[:count])
+    assert len(set(labels.values())) == count
     correct = [lbl for lbl, txt in labels.items() if txt == "$18$"]
     assert len(correct) == 1  # 正确答案恰好占一个选项位
     assert question.answer == correct[0]
