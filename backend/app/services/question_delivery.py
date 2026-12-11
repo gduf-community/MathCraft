@@ -390,6 +390,7 @@ def review_with_refill(
     candidates: dict[str, Question] = {}
     candidate_sources: dict[str, SourceMode] = {}
     attempts: Counter[GroupKey] = Counter()
+    exhausted_originals: set[GroupKey] = set()
     generation_attempts: Counter[tuple[GroupKey, SourceMode]] = Counter()
     budgets = {key: MAX_REFILL_ROUNDS * ((count + 99) // 100) * len(sources_for(key[0]))
                for key, count in quota.items()}
@@ -599,7 +600,8 @@ def review_with_refill(
         with trace.question_round(round_number), trace.question_stage(
             "refill", kind=key[1].value, difficulty=key[2].value,
         ) as observation, trace_stage("delivery.refill", count=count) as details:
-            details["round"] = round_number
+            details.update(round=round_number, chapter_id=key[0], source_mode=source,
+                           type=key[1].value, difficulty=key[2].value)
             failure: str | None = None
 
             def record_failure(kind: QuestionType, difficulty: Difficulty, reason: str) -> None:
@@ -612,6 +614,8 @@ def review_with_refill(
                 except NeedConfirmError:
                     has_non_model_outcome = True
                     failure = "可用原题不足"
+                    if source == "original":
+                        exhausted_originals.add(key)
                 except llm.LLMError as exc:
                     llm.observe_failure(exc, "refill")
                     failure = llm.friendly_error(exc)
@@ -653,6 +657,8 @@ def review_with_refill(
                 refill_params, list(exclusions),
             )
             if isinstance(fresh, OriginalCandidates):
+                if len(fresh) < count:
+                    exhausted_originals.add(key)
                 inventories[key[0]] = fresh
                 if inventory is None:
                     inventory = fresh
@@ -918,7 +924,28 @@ def review_with_refill(
             )
         return snapshot()
 
-    def execute_allocations(*, fixed_new: bool = False) -> bool:
+    def original_capacity(key: GroupKey, count: int) -> int:
+        """Limit the next request against confirmed chapter and whole-plan quotas."""
+        assert plan is not None
+        capacity = count
+        for chapter_id, limit in [
+            (None, params), (None, plan.requirements),
+            *((item.target_chapter.id, item) for item in plan.requirements.chapter_sources
+              if item.target_chapter.id == key[0]),
+        ]:
+            if limit.maximum_original_count is None and limit.maximum_original_percent is None:
+                continue
+            used = sum(q.classification == "original" for q in accepted
+                       if chapter_id is None or question_group(q)[0] == chapter_id)
+            if limit.maximum_original_count is not None:
+                capacity = min(capacity, limit.maximum_original_count - used)
+            if limit.maximum_original_percent is not None:
+                total = sum(n for group, n in quota.items()
+                            if chapter_id is None or group[0] == chapter_id)
+                capacity = min(capacity, total * limit.maximum_original_percent // 100 - used)
+        return max(0, capacity)
+
+    def execute_allocations(*, fixed_new: bool = False, mixed_book: bool = False) -> bool:
         """Run authorized allocations within the remaining generation budgets."""
         assert plan is not None
         while not delivery_feedback()["terminal"]:
@@ -927,21 +954,41 @@ def review_with_refill(
             pending_review: list[Question] = []
             for key in sorted(deficits, key=attempts.__getitem__):
                 chapter_id, kind, difficulty = key
-                sources = sources_for(chapter_id)
+                sources: list[SourceMode] = sources_for(chapter_id)
                 if (not sources or attempts[key] >= budgets[key]
                         or (plan.requirements.allowed_sources is None
                             and chapter_id not in chapter_permissions)):
                     continue
-                source = min(sources, key=lambda mode: (
-                    generation_attempts[key, mode], mode != params.source_mode,
-                ))
                 count = min(100, deficits[key])
+                original_count = original_capacity(key, count) if mixed_book else count
+                if (mixed_book or len(sources) > 1) and (
+                    key in exhausted_originals or not original_count
+                ):
+                    sources = [mode for mode in sources if mode != "original"]
+                if not sources:
+                    continue
+                if mixed_book:
+                    # Prefer an evidenced original until one is accepted. Then give the
+                    # other authorized modes a turn, without imposing a source ratio.
+                    prefer_original = not any(q.classification == "original" for q in accepted)
+                    source = min(sources, key=lambda mode: (
+                        generation_attempts[key, mode], (mode == "original") != prefer_original,
+                        mode == "new",
+                    ))
+                else:
+                    source = min(sources, key=lambda mode: (
+                        generation_attempts[key, mode], mode != params.source_mode,
+                    ))
+                if source == "original":
+                    count = original_count
                 if fixed_new:
                     try:
                         generate_batch(key, count, source, pending_review=pending_review)
                     except ParentRequired:
                         review_pool(pending_review, action_number, source)
                         raise
+                elif mixed_book:
+                    generate_batch(key, count, source)
                 else:
                     result = apply_decision(StrategyDecision(
                         action="generate", chapter_id=chapter_id, kind=kind,
@@ -985,14 +1032,15 @@ def review_with_refill(
                     isinstance(output, dict) and output.get("terminal") is True
                 ),
             )
-        except sdk_runtime.InvalidTermination:
+        except (sdk_runtime.InvalidTermination, sdk_runtime.TurnBudgetExceeded) as exc:
             if workflow_interrupt is not None:
                 raise workflow_interrupt
-            if plan is None:
+            if plan is None or (isinstance(exc, sdk_runtime.TurnBudgetExceeded)
+                                and not mixed_book):
                 raise
             if stats.delivery_status == "waiting_input":
                 return
-            if not execute_allocations():
+            if not execute_allocations(mixed_book=mixed_book):
                 enforce_original_share()
                 if any(
                     plan.requirements.allowed_sources is None and key[0] not in chapter_permissions
@@ -1018,7 +1066,22 @@ def review_with_refill(
                 and (plan.requirements.allowed_sources is not None or key[0] in chapter_permissions)
                 for key in quota
             )
-            if not fixed_new_chapters:
+            mixed_book = bool(
+                plan and plan.requirements.all_chapters and not original_mode
+                and len({key[0] for key in quota}) > 1
+                and any(len(sources_for(key[0])) > 1 for key in quota)
+            )
+            explicit_groups = all(
+                key[0] is not None and sources_for(key[0]) and (
+                    plan is not None and plan.requirements.allowed_sources is not None
+                    or key[0] in chapter_permissions
+                ) for key in quota
+            )
+            if mixed_book and explicit_groups:
+                if not execute_allocations(mixed_book=True):
+                    stats.delivery_status = "partial" if accepted else "budget_exhausted"
+                    stats.delivery_reason = "generation_budget_exhausted"
+            elif not fixed_new_chapters:
                 run_strategy(initial)
             elif not execute_allocations(fixed_new=True):
                 run_strategy(snapshot())

@@ -157,6 +157,34 @@ def test_fixed_new_chapters_run_only_missing_slots(sdk_model, reject_first):
     assert stats.delivery_status == ("partial" if reject_first else "complete")
 
 
+def test_confirmed_mixed_book_switches_source_after_inventory_miss(monkeypatch):
+    params = _params([_allocation(FIRST), _allocation(SECOND)],
+                     maximum_original_count=1, all_chapters=True)
+    params.question_plan.requirements.chapter_sources = [
+        ChapterSourceRequirement(target_chapter=SECOND, maximum_original_percent=30),
+    ]
+    attempts = []
+
+    def generate(pending, *_):
+        chapter, mode = pending.target_chapter, pending.source_mode
+        attempts.append((chapter, mode))
+        if mode == "original":
+            assert chapter == FIRST
+            return OriginalCandidates(has_source=True)
+        return [_question(f"new-{chapter.id}-{len(attempts)}", chapter)]
+
+    def review(pool, *_):
+        if pool[0].target_chapter == FIRST and attempts.count((FIRST, "new")) == 1:
+            return [], ReviewStats(candidate_rejections={pool[0].id: "题设不足"})
+        return _accept(pool)
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", lambda *_a, **_k: pytest.fail("重复规划"))
+    questions, stats, groups = review_with_refill([], params, 2, [], review, generate)
+    assert attempts == [(FIRST, "original"), (SECOND, "new"), (FIRST, "new"), (FIRST, "new")]
+    assert [group.missing for group in groups] == [0, 0]
+    assert stats.delivery_status == "complete" and not validate_actual(params.question_plan, questions)
+
+
 def test_invalid_strategy_stop_completes_authorized_mixed_groups(monkeypatch):
     params = _params([_allocation(FIRST, count=2), _allocation(SECOND)],
                      maximum_original_percent=30)
