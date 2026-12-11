@@ -52,6 +52,10 @@ def flatten_display_math(text: str) -> str:
 def _latex_to_omml(latex: str):
     """LaTeX → MathML → OMML；任一步失败返回 None，由调用方降级为文本。"""
     try:
+        # latex2mathml 支持无编号的 align*，独立公式可用它保留 aligned 的行与对齐列。
+        aligned = re.fullmatch(r"\\begin\{aligned\}(?!\s*\[)(.*)\\end\{aligned\}", latex, re.S)
+        if aligned:
+            latex = r"\begin{align*}" + aligned[1] + r"\end{align*}"
         mathml = latex2mathml.converter.convert(latex)
         omml = mathml2omml.convert(mathml)
         if not omml or "oMath" not in omml:
@@ -108,6 +112,7 @@ def _add_section_title(doc: DocumentType, text: str) -> None:
     """题型标题与文末节标题：四号加粗。"""
     paragraph = doc.add_paragraph()
     _styled_run(paragraph, text, HEADING_PT, True)
+    paragraph.paragraph_format.keep_with_next = True
     paragraph.paragraph_format.space_before = 8
     paragraph.paragraph_format.space_after = 4
 
