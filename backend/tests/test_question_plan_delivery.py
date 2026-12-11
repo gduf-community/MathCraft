@@ -13,6 +13,7 @@ from app.services.question_dedup import QuestionDeduper
 from app.services.question_delivery import review_with_refill
 from app.services.question_planning import params_from_plan, validate_actual
 from app.services.question_review import ReviewStats
+from app.services.rag import sdk_runtime
 from app.services.rag.original_source import SourceExercise, original_candidate_id
 from app.services.rag.question_gen import (
     NeedConfirmError, OriginalCandidates, ParentRequired, QuestionWithParent,
@@ -90,6 +91,53 @@ def _generate(chapter=FIRST, *, count=1, source="new", kind="blank"):
 
 
 DELIVER = ("question_strategy_step", {"decision": {"action": "deliver"}})
+
+
+@pytest.mark.parametrize("reject_first", [False, True])
+def test_invalid_strategy_stop_resumes_only_missing_new_slots(sdk_model, monkeypatch, reject_first):
+    params = _params([_allocation(FIRST), _allocation(SECOND, kind="single")])
+    params.question_plan.requirements.allowed_sources = ["new"]
+    sdk_model.on_tool("question_strategy_step", lambda _: _generate(FIRST)[1])
+    respond = sdk_model.get_response
+
+    async def stop_after_first_action(instructions, input, model_settings, tools, **kwargs):
+        return await respond(instructions, input, model_settings,
+                             [] if sdk_model.calls else tools, **kwargs)
+
+    monkeypatch.setattr(sdk_model, "get_response", stop_after_first_action)
+    chapters = []
+
+    def generate(pending, *_):
+        chapter = pending.target_chapter
+        chapters.append(chapter)
+        assert pending.source_mode == "new" and pending.allowed_sources == ["new"]
+        group, = pending.types
+        assert group.count == 1 and group.difficulty == "中"
+        return [_question(f"candidate-{len(chapters)}", chapter, kind=group.type)]
+
+    def review(pool, *_):
+        if reject_first and pool[0].target_chapter == FIRST:
+            return [], ReviewStats(candidate_rejections={pool[0].id: "题设不足"})
+        return _accept(pool)
+
+    questions, stats, groups = review_with_refill([], params, 2, [], review, generate)
+    assert len(sdk_model.calls) == 2
+    assert chapters.count(FIRST) == (3 if reject_first else 1)
+    assert chapters.count(SECOND) == 1
+    assert [g.missing for g in groups] == [int(reject_first), 0]
+    assert len(questions) == (1 if reject_first else 2)
+    assert stats.delivery_status == ("partial" if reject_first else "complete")
+
+
+def test_invalid_strategy_stop_without_unique_source_keeps_failure(monkeypatch):
+    params = _params([_allocation(FIRST), _allocation(SECOND)])
+
+    def invalid(*args, **kwargs):
+        raise sdk_runtime.InvalidTermination("fixture")
+
+    monkeypatch.setattr(sdk_runtime, "run_agent", invalid)
+    with pytest.raises(sdk_runtime.InvalidTermination):
+        review_with_refill([], params, 2, [], _accept, lambda *_: pytest.fail("来源有歧义"))
 
 
 def test_chapters_share_strategy_but_count_only_actual_tagged_candidates(sdk_model, monkeypatch):

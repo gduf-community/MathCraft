@@ -911,10 +911,8 @@ def review_with_refill(
             )
         return snapshot()
 
-    try:
-        review_pool(pool, 0)
-        initial = snapshot() if remaining() else delivery_feedback()
-        if not initial["terminal"]:
+    def run_strategy(initial: dict[str, object]) -> None:
+        try:
             sdk_runtime.run_agent(
                 "question_batch_strategy",
                 "你是数学出题批策略 Agent。已确认的题型、数量、难度、范围、来源是硬约束。"
@@ -941,6 +939,43 @@ def review_with_refill(
                     isinstance(output, dict) and output.get("terminal") is True
                 ),
             )
+        except sdk_runtime.InvalidTermination:
+            if workflow_interrupt is not None:
+                raise workflow_interrupt
+            if plan is None:
+                raise
+            if stats.delivery_status == "waiting_input":
+                return
+            while not delivery_feedback()["terminal"]:
+                before = action_number
+                for key, count in remaining().items():
+                    chapter_id, kind, difficulty = key
+                    sources = sources_for(chapter_id)
+                    if (len(sources) != 1 or attempts[key] >= budgets[key]
+                            or (plan.requirements.allowed_sources is None
+                                and chapter_id not in chapter_permissions)):
+                        continue
+                    result = apply_decision(StrategyDecision(
+                        action="generate", chapter_id=chapter_id, kind=kind,
+                        difficulty=difficulty, count=min(100, count), source_mode=sources[0],
+                    ))
+                    if result["terminal"]:
+                        return
+                    if action_number >= total_budget:
+                        break
+                if action_number == before:
+                    enforce_original_share()
+                    if not accepted or not remaining():
+                        raise
+                    stats.delivery_status = "partial"
+                    stats.delivery_reason = "invalid_termination"
+                    return
+
+    try:
+        review_pool(pool, 0)
+        initial = snapshot() if remaining() else delivery_feedback()
+        if not initial["terminal"]:
+            run_strategy(initial)
     except ParentRequired as exc:
         exc.approved_questions = [q for q in accepted if q.id not in published_ids]
         raise
