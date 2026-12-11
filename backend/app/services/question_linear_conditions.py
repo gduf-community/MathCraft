@@ -11,14 +11,16 @@ LINEAR_CONDITIONS_PROMPT = """只阅读当前完整题干一次。题面明确�
 "domain":"nonnegative_integer","quote":"成人票和学生票共20张"},{"id":"b","meaning":"学生票",
 "unit":"张","domain":"nonnegative_integer","quote":"成人票和学生票共20张"}],
 "equations":[{"quote":"成人票和学生票共20张","coefficients":{"a":"1","b":"1"},
-"unit":"张","rates":{},"rhs":"20"},{"quote":"成人票比学生票多4张","coefficients":{"a":"1","b":"-1"},
-"unit":"张","rates":{},"rhs":"4"}],
+"unit":"张","rates":{},"rhs":"20"},{"quote":"成人票每张6元，学生票每张3元，共90元",
+"coefficients":{"a":"6","b":"3"},"unit":"元","rates":{"a":"元/张","b":"元/张"},"rhs":"90"}],
 "target":{"quote":"成人票多少张","coefficients":{"a":"1"},"rates":{},"unit":"张"}}
 示例只展示字段。每个变量均须声明，id 用 a 至 d。meaning 和 quote 逐字引用题面。
 domain 为 real、positive、nonnegative、integer、positive_integer 或 nonnegative_integer。
 方程表示各系数乘变量之和等于 rhs。目标同样是线性组合。系数和右端用有界整数字面量、
 小数或分数字符串。数值必须出自该行引用，允许移项变号、结构系数 ±1 和齐次右端 0。
-变量单位与行单位不同时，rates 按变量 id 写出系数的单位，如 元/张、千米/小时。
+逐行检查 equations 和 target：对 coefficients 中每个变量，若变量单位与行单位不同，
+在 rates 中按其 id 填写“行单位 ÷ 变量单位”化简后的单位。两个变量费率单位相同也要分别填写；
+只有该行所有参与变量都与行单位相同时，rates 才是 {}。
 变量单位与行单位使用题面原单位，目标单位明确，纯数用 1。不要自行缩放、化简或换单位。
 equations 的 quote 按原文顺序完整覆盖每一项条件，target.quote 接续并完整覆盖设问。
 每个等式单独一行；同句涉及多个等式可连续重复同一引文。跨句系数可把相邻原句合并为一段引用。
