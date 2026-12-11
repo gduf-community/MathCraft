@@ -481,6 +481,16 @@ def _gen_batch(
     type_label = TYPE_LABELS[tc.type]
     difficulty = tc.difficulty or params.difficulty
     extra = f"- 知识点范围：{scope}" if scope else ""
+    if params.source_mode == "new" and tc.type == QuestionType.multiple:
+        extra += (
+            "\n- 新编多选先写出可独立求解的题干，指明要判断的对象和性质。"
+            "在选项尚未生成时，解题者也应能推得至少两个可分别核验的正确结论。"
+        )
+        if difficulty == Difficulty.low:
+            extra += (
+                "低档题选一个知识点，让各项共用同一次直接计算或定义判定。"
+                "给足所需条件，避免额外的参数分类、取值范围讨论和多步推导。"
+            )
     if scope and tc.count >= HIGH_PRESSURE_THRESHOLD:
         extra += (
             f"\n- 主题锁定（执行层硬约束）：本题必须严格围绕知识点范围「{scope}」命制，"
