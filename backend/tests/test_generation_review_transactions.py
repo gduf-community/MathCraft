@@ -203,7 +203,7 @@ def test_chat_generation_releases_review_transaction_before_models(
     def model_text(messages, **kwargs):
         if "独立数学审题人" in messages[0]["content"]:
             observe("judge")
-            return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5})
+            return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5}, messages=messages)
         assert messages[0]["content"] == HYDE_SYSTEM
         observe("hyde")
         return "导数描述水量的瞬时变化率。"

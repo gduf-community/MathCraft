@@ -87,6 +87,10 @@ def test_revision_solves_blindly_and_judges_the_actual_patch(revision_db, monkey
             "optionsValid": True,
             "answerValid": True,
             "analysisValid": outcome != "bad_analysis",
+            "analysisChecks": [{
+                "passage": 1, "basis": [1], "status": "missing_step" if outcome == "bad_analysis" else "supported",
+                "reason": "缺少负因数相乘的依据。",
+            }],
             "revisionValid": outcome != "out_of_scope",
         })
 

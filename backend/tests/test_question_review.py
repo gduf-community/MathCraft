@@ -103,7 +103,16 @@ def _q(stem: str, qtype: QuestionType = QuestionType.single) -> Question:
     )
 
 
-def _review_json(scores: dict, passed: bool = True, defects=None, suggestion="") -> str:
+def _passing_analysis_checks(messages):
+    prompt = next(m["content"] for m in messages if '"analysisPassages":' in m["content"])
+    payload = json.loads(prompt[prompt.rfind('{"type":'):])
+    return [
+        {"passage": int(number), "basis": [int(number)], "reason": "已经核验推导。", "status": "supported"}
+        for number in payload["analysisPassages"]
+    ]
+
+
+def _review_json(scores: dict, passed: bool = True, defects=None, suggestion="", *, messages=None) -> str:
     return json.dumps({
         "independentAnswer": "B",
         "scores": scores,
@@ -115,6 +124,7 @@ def _review_json(scores: dict, passed: bool = True, defects=None, suggestion="")
         "passed": passed,
         **dict.fromkeys(question_review._JOINT_FIELDS, True),
         "verifiable": True,
+        "analysisChecks": _passing_analysis_checks(messages) if messages else [],
         "evidence": "对多项式直接求导并代入验证。",
     }, ensure_ascii=False)
 
@@ -145,7 +155,9 @@ class FakeLLM:
             if "独立数学审题人" in system:
                 idx = min(self.eval_calls, len(self.reviews) - 1)
                 self.eval_calls += 1
-                return self.reviews[idx]
+                report = json.loads(self.reviews[idx])
+                report["analysisChecks"] = _passing_analysis_checks(messages)
+                return json.dumps(report)
             if prompt.startswith("下面这道题没有通过"):
                 self.repair_calls += 1
                 item = self.repair_items[min(self.repair_calls - 1, len(self.repair_items) - 1)]
@@ -731,7 +743,7 @@ def test_review_releases_read_transaction_before_models_and_progress(db, monkeyp
 
     def judge(messages, **kwargs):
         checks.append(not db.in_transaction())
-        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5})
+        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 2), "unique": 5}, messages=messages)
 
     def progress(percent, stage):
         checks.append(not db.in_transaction())
@@ -912,7 +924,7 @@ def test_counterexample_repair_restarts_complete_review(db, monkeypatch, outcome
             assert counterexample in prompt
             return repaired.model_dump_json()
         joint_calls.append(prompt)
-        report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}))
+        report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}, messages=messages))
         if original:
             report.update(
                 scopeValid=False, explanationScopeOnly=False, passed=False, evidence=counterexample,
@@ -921,6 +933,7 @@ def test_counterexample_repair_restarts_complete_review(db, monkeypatch, outcome
             assert repaired.stem in prompt and repaired.analysis in prompt
             if outcome == "bad_analysis":
                 report.update(analysisValid=False, passed=False, evidence="解析未覆盖小问。")
+                report["analysisChecks"][0].update(status="missing_step", reason=report["evidence"])
         return json.dumps(report, ensure_ascii=False)
 
     if original:
@@ -1025,7 +1038,7 @@ def test_joint_gate_checks_original_choice_options(db, monkeypatch, outcome):
         for option in question.options:
             assert json.dumps(option.text, ensure_ascii=False) in prompt
         score = 3 if outcome == "wrong_tier" else 2
-        report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, score), "unique": 5}))
+        report = json.loads(_review_json({**dict.fromkeys(question_review._SCORE_KEYS, score), "unique": 5}, messages=messages))
         report["independentAnswer"] = "B" if outcome == "partial_labels" else "BA"
         if outcome == "undefined_option":
             report.update(optionsValid=False, passed=False, evidence="选项 C 在实数域无定义。")
@@ -1123,7 +1136,7 @@ def test_false_judgment_is_a_valid_solution(db, monkeypatch):
         payload = messages[-1]["content"]
         assert '"answer": "B"' in payload
         assert '平方等于零' in payload
-        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5})
+        return _review_json({**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}, messages=messages)
 
     monkeypatch.setattr(question_review.llm, "chat_json", solve)
     monkeypatch.setattr(question_review.llm, "chat_text", verify)
@@ -1163,7 +1176,7 @@ def test_candidate_requires_exact_selected_answer_texts(
         if prompt.startswith("下面这道题没有通过"):
             repair_prompts.append(prompt)
             return question.model_dump_json()
-        report = json.loads(_review_json(scores))
+        report = json.loads(_review_json(scores, messages=messages))
         report["independentAnswer"] = "AB" if qtype == QuestionType.multiple else solved
         return json.dumps(report)
 
@@ -1221,7 +1234,7 @@ def test_explanation_only_repair_keeps_original_content_and_rechecks(
             if outcome == "changed_answer":
                 update["answer"] = "B"
             return json.dumps(update, ensure_ascii=False)
-        report = json.loads(_review_json(dict.fromkeys(question_review._SCORE_KEYS, 1)))
+        report = json.loads(_review_json(dict.fromkeys(question_review._SCORE_KEYS, 1), messages=messages))
         report["scores"]["unique"] = 5
         if revised_analysis in prompt:
             revision_judgments.append(prompt)
@@ -1264,7 +1277,7 @@ def test_shared_review_bypasses_legacy_dedup(db, monkeypatch):
     monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: {
         "status": "solved", "answer": "1", "evidence": "计算结果为 1。",
     })
-    monkeypatch.setattr(question_review.llm, "chat_text", lambda *a, **k: _review_json(GOOD_SCORES))
+    monkeypatch.setattr(question_review.llm, "chat_text", lambda messages, **k: _review_json(GOOD_SCORES, messages=messages))
     result, stats = real_review(
         db, "u", [question, question], _candidate_params(key, existing_stems=[question.stem]),
         "doc.md", None, deduplicate=False,
@@ -1294,7 +1307,7 @@ def test_missing_answer_attempts_completion_before_acceptance(db, monkeypatch, c
 
     monkeypatch.setattr(question_review.llm, "chat_json", solve_or_explain)
     scores = {**dict.fromkeys(question_review._SCORE_KEYS, 1), "unique": 5}
-    monkeypatch.setattr(question_review.llm, "chat_text", lambda *a, **k: _review_json(scores))
+    monkeypatch.setattr(question_review.llm, "chat_text", lambda messages, **k: _review_json(scores, messages=messages))
     result, stats = real_review(
         db, "u", [question], _candidate_params(key), "doc.md", None, deduplicate=False,
     )
@@ -1342,7 +1355,7 @@ def test_empty_completion_targets_analysis_repair(db, monkeypatch, outcome):
         payload = json.loads(prompt[prompt.rfind('{"type":'):])
         assert payload["analysis"] == revised_analysis
         assert payload["answer"] == confirmed_answer
-        report = json.loads(_review_json(scores))
+        report = json.loads(_review_json(scores, messages=messages))
         retry = len(messages) > 1
         if retry:
             assert "answerValid" in messages[-1]["content"]
@@ -1402,7 +1415,7 @@ def test_symbolic_review_bypasses_llm_solve_and_rejects_equivalent_single_option
     def judge_or_repair(messages, **_):
         if messages[-1]["content"].startswith("下面这道题没有通过"):
             return ambiguous.model_dump_json()
-        return _review_json(scores)
+        return _review_json(scores, messages=messages)
 
     monkeypatch.setattr(question_review.llm, "chat_json", explain)
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
@@ -1458,14 +1471,15 @@ def test_candidate_keeps_verified_defect_when_peer_judge_is_unavailable(db, monk
             repairs.append(prompt)
             return repaired.model_dump_json()
         if repaired.analysis in prompt:
-            return _review_json(scores)
+            return _review_json(scores, messages=messages)
         with lock:
             if completed:
                 raise RuntimeError("fake judge unavailable")
             completed = True
-        report = json.loads(_review_json(scores))
+        report = json.loads(_review_json(scores, messages=messages))
         if has_defect:
             report.update(analysisValid=False, passed=False, evidence=evidence)
+            report["analysisChecks"][0].update(status="missing_step", reason=evidence)
         return json.dumps(report)
 
     monkeypatch.setattr(question_review.llm, "chat_text", judge_or_repair)
@@ -1516,3 +1530,55 @@ def test_candidate_duplicate_check_cancels_between_embedding_sub_batches(monkeyp
 def test_mathematical_asymmetry_is_not_a_draft_correction():
     assert not question_review._has_draft_trace("可逆矩阵也可以不对称。")
     assert question_review._has_draft_trace("答案为 2。不对，应该是 3。")
+
+
+@pytest.mark.parametrize(("analysis", "status", "reason", "correction"), [
+    (
+        "仅当 $n=2$ 或 $|A|=1$ 时才等于 $A$；例如 $n=3,A=2E$ 时 "
+        r"$(A^*)^*=16E\neq A$，故 B 不恒成立。",
+        "incorrect", "四阶对角矩阵 diag(-1,1,1,1) 的行列式平方等于 1。",
+        r"它等于 $A$ 的充要条件是 $\det(A)^{n-2}=1$。",
+    ),
+    (
+        "C：这是第二行元素乘第一行代数余子式，属于异行展开，由异乘变零定理应为 $0$，"
+        "不等于 $D$，C 错误。",
+        "missing_step", "解析没有给出 D 非零的依据。",
+        r"第一行代数余子式依次为 $6,-5,-20$，故 $D=2\cdot6+1\cdot(-5)+3\cdot(-20)=-53\ne0$。",
+    ),
+])
+def test_joint_review_requires_product_evidence(monkeypatch, analysis, status, reason, correction):
+    question = _q("核对各项所述矩阵性质", QuestionType.multiple)
+    question.analysis = analysis
+    independent = question_review._SolveResult(
+        question_review.SolveStatus.SOLVED, "独立求解 D=-53，独立反例 A=2E。", "AC",
+    )
+    responses = iter(("omitted", "invented", "defect", "corrected"))
+
+    def judge(messages, api_key=None, **_):
+        response = next(responses)
+        report = json.loads(_review_json(GOOD_SCORES, messages=messages))
+        checks = report["analysisChecks"]
+        if response == "omitted":
+            checks.pop(0)
+        elif response == "invented":
+            checks[0]["basis"] = ["D=-53"]
+        elif response == "defect":
+            # A stale top-level pass must not hide a specific grounded defect.
+            checks[0].update(status=status, reason=reason)
+        return report
+
+    monkeypatch.setattr(question_review, "_review_json", judge)
+
+    def assess():
+        return question_review._judge_once(
+            question, question.difficulty, "", None, independent=independent, detailed_analysis=True,
+        )
+
+    assert assess() is None  # missing passage
+    assert assess() is None  # source of the claimed derivation is the independent evidence
+    finding = assess()["finding"]
+    assert finding.explanation_only and finding.reason == "解析不成立"
+    assert reason in finding.evidence
+    question.analysis = correction
+    assert assess()["finding"] is None
+    assert list(responses) == []

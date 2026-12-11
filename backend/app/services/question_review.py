@@ -205,6 +205,19 @@ JOINT_PROMPT = """
 - answerValid：成品答案回应所有小问且与独立求解相符，包括判断题正误与选项标签。
 - analysisValid：成品推导和结论成立，证明完成题目要求，选择题说明各项正误，
   判断为错须给反例或反证。
+复用独立解题的答案检查选项。只对成品中每个关键断言核查必要依据，无需另写完整解法。
+先输出 analysisChecks，最后再判 analysisValid 和 passed。analysisPassages 是当前解析的原句，
+按原顺序每句一项 {"passage":句号编号,"basis":[依据句号编号],"reason":"数学核查结果",
+"status":"supported 或 missing_step 或 incorrect"}。编号从 1 起，basis 仅引用成品原句。
+本句已有运算或定理可引用本句。只重述结论不能充当依据。
+每句须核查所有关键推断，尤其是并不影响所选答案的附加断言。遇必要条件或充要条件，
+在 reason 中实际检验逆向或尝试漏列情形，包括零、负值和奇偶性。例如由幂等于 1
+推出底数只能为 1，先检查偶次幂。一个否定全称命题的反例无法证明附加的必要条件。
+对于“左边为零，故不等于右边”，必须在 basis 引用成品证明右边非零的原句编号。
+题干给了数值、独立解答求得数值、评委能自行算出，都不等于成品已写明这一步。
+找不到依据就填 missing_step，basis 填空数组，reason 指出缺口。发现错误填 incorrect，
+在 reason 写反例或矛盾。整小问遗漏可在最相关的一句指出。任一句有缺陷即
+analysisValid=false，答案另行判定。若用其他充分推导达到了同一结论，也应通过。
 额外输出 evidence 字符串。通过时简述支持验收的关键依据，失败时给出具体反例、
 缺失条件、越界定理或不成立的步骤。仅解析越界时说明可用的范围内方法。
 另输出 explanationScopeOnly 布尔字段。仅当题目本身可用指定范围内的方法作答，
@@ -500,13 +513,14 @@ def _review_json(
 
 
 def _chat_json_low(
-    messages: list[dict], api_key: str | None, max_tokens: int = 4800,
-    cancel_check: Callable[[], None] | None = None,
+    messages: list[dict], api_key: str | None, max_tokens: int | None = None,
+    cancel_check: Callable[[], None] | None = None, *, thinking: bool = False,
 ) -> dict:
     """Run a judge/repair request, leaving format retries to the domain validator."""
     return run_checked(
-        cancel_check, _review_json, messages, api_key, retries=0, max_tokens=max_tokens,
-        thinking=False, temperature=0.2, budget_escalations=0, **cancellation_kwargs(cancel_check),
+        cancel_check, _review_json, messages, api_key, retries=0,
+        max_tokens=4800 if max_tokens is None else max_tokens,
+        thinking=thinking, temperature=0.2, budget_escalations=0, **cancellation_kwargs(cancel_check),
     )
 
 
@@ -532,7 +546,7 @@ _ParsedOutput = TypeVar("_ParsedOutput")
 def _request_validated_output(
     prompt: str | list[dict[str, object]], api_key: str | None, parse: Callable[[dict], _ParsedOutput],
     cancel_check: Callable[[], None] | None,
-    *, system: str = "", max_tokens: int | None = None,
+    *, system: str = "", max_tokens: int | None = None, thinking: bool = False,
 ) -> _ParsedOutput:
     """Retry one invalid model response with the original input and a correction instruction."""
     messages: list[dict] = [{"role": "system", "content": system}] if system else []
@@ -540,7 +554,7 @@ def _request_validated_output(
     for attempt in range(2):
         try:
             return parse(_chat_json_low(
-                messages, api_key, **({"max_tokens": max_tokens} if max_tokens is not None else {}),
+                messages, api_key, thinking=thinking, max_tokens=max_tokens,
                 **cancellation_kwargs(cancel_check),
             ))
         except (ValueError, llm.LLMError) as exc:
@@ -593,6 +607,29 @@ def parse_review(data: dict, target: Difficulty) -> dict:
     }
 
 
+def _analysis_defects(passages: list[str], checks: object) -> list[str] | None:
+    """Return grounded defects, or None when the judge supplied insufficient evidence."""
+    if not passages or not isinstance(checks, list) or len(checks) != len(passages):
+        return None
+    defects = []
+    for number, check in enumerate(checks, 1):
+        if (not isinstance(check, dict) or type(check.get("passage")) is not int
+                or check["passage"] != number):
+            return None
+        reason = check.get("reason")
+        refs = check.get("basis")
+        if (not isinstance(reason, str) or not reason.strip() or not isinstance(refs, list)
+                or any(type(ref) is not int or not 1 <= ref <= len(passages) for ref in refs)):
+            return None
+        status = check.get("status")
+        if status == "supported" and refs:
+            continue
+        if status not in ("missing_step", "incorrect"):
+            return None
+        defects.append(f"「{passages[number - 1]}」{reason.strip()}")
+    return defects
+
+
 def _judge_once(
     question: Question, target: Difficulty, scope: str, api_key: str | None,
     cancel_check: Callable[[], None] | None = None,
@@ -605,7 +642,10 @@ def _judge_once(
     prompt: str | list[dict[str, object]] = (
         template.replace("__SCOPE__", scope or "未限定").replace("__STEM__", question.stem)
     )
+    passages: list[str] = []
     if independent is not None:
+        passages = [part.strip() for part in re.split(r"(?<=[。；])|\n\s*\n", question.analysis)
+                    if part.strip()]
         joint_prompt = JOINT_PROMPT
         if independent.by_label:
             joint_prompt += (
@@ -630,6 +670,7 @@ def _judge_once(
         content_fields = {"type", "stem", "options", "answer", "analysis"}
         payload = {
             **question.model_dump(include=content_fields),
+            "analysisPassages": dict(enumerate(passages, 1)),
             "independentAnswer": independent.answer.replace(_MULTI_SEP, "；"),
             "independentEvidence": independent.evidence,
         }
@@ -684,8 +725,13 @@ def _judge_once(
                     raise _OutputFormatError("explanationScopeOnly 必须是布尔值。")
                 if explanation_scope_only:
                     finding = _Finding("解析方法超出范围", evidence, explanation_only=True)
-            elif other_fields_valid and data["scopeValid"] and not data["analysisValid"]:
-                finding = _Finding("解析不成立", evidence, explanation_only=True)
+            elif other_fields_valid and data["scopeValid"]:
+                defects = _analysis_defects(passages, data.get("analysisChecks"))
+                if defects is None or (not defects and not data["analysisValid"]):
+                    _record_review_failure("missing_evidence")
+                    return None
+                if defects:
+                    finding = _Finding("解析不成立", " ".join(defects), explanation_only=True)
             if finding is None and independent.by_label and not _same_choice_labels(
                 data.get("independentAnswer"), independent.answer,
             ):
@@ -700,7 +746,11 @@ def _judge_once(
         return review
 
     try:
-        return _request_validated_output(prompt, api_key, parse, cancel_check, system=system)
+        return _request_validated_output(
+            prompt, api_key, parse, cancel_check, system=system,
+            thinking=detailed_analysis and independent is not None,
+            max_tokens=12000 if detailed_analysis and independent is not None else None,
+        )
     except _OutputFormatError:
         return None
     except GenerationCanceled:
