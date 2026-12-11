@@ -211,7 +211,7 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   "difficulty": "整体难度：用户未按题型区分难度时填写（低|中|高），否则 null",
   "mixed_difficulty": true/false,
   "source_mode": "original|variant_data|variant_context|new|conflict 或 null",
-  "allowed_sources": ["用户明确允许的 original|variant_data|variant_context|new；未说明填 null"],
+  "allowed_sources": ["用户明确允许的 original|variant_data|variant_context|new；未说明时填 [\"variant_data\", \"variant_context\"]"],
   "maximum_original_percent": "用户明确的原题占比上限（0 到 100 整数），未说明填 null",
   "maximum_original_count": "原题至多 N 道的非负整数上限（可为 0），未说明填 null",
   "clear_original_limits": ["本轮明确解除的 maximum_original_percent 或 maximum_original_count；未解除填 null"],
@@ -252,6 +252,8 @@ SLOT_EXTRACT_SYSTEM = """你是出题助手的信息抽取模块。把用户消�
   同轮明确给出新上限时，新数值优先；0 仍是有效硬上限，不表示解除。
   原题道数和比例只写结构化字段，不在 constraints 重复，也不把解除指令写成新硬约束。
   明确改为单一来源时仅填该 source_mode；不得由历史或前端旧选择补出本轮意图。
+  用户未指定交付方式时，默认允许改数据和换背景，填写
+  allowed_sources=["variant_data", "variant_context"]，source_mode 填 null。
 10 只用明确的知识点或章节填写 scope。用户仅说「按附件内容」或「按当前文档」时，scope 填 null。
 11 章节名仅作为普通 scope，不输出章节专用字段。每章至少、逐章配额等条件逐字保留到 constraints；
   不能擅自把每章数量变成全局总量，未明确的总量或各题型数量留空，由规划模型依据教材安排，

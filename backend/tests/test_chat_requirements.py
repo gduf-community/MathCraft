@@ -449,8 +449,10 @@ def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_ser
     complete_state.pop("source_mode")
     extract.return_value = complete_state
     first = _chat({})
-    _assert_followup(first, generate)
-    assert "全新命题" in first["reply"]
+    assert first["generation_ready"] and not first["done"]
+    assert first["generation_params"].allowed_sources == [
+        "variant_data", "variant_context",
+    ]
     extract.return_value = {}
     extract.return_value = {"source_mode": "variant_data"}
     result = chat_flow.handle_chat(
@@ -458,6 +460,7 @@ def test_source_mode_prompt_preserves_completed_slots(complete_state, mocked_ser
     )
     assert result["generation_ready"] and not result["done"]
     assert result["generation_params"].source_mode == "variant_data"
+    assert result["generation_params"].allowed_sources == ["variant_data"]
     generate.assert_not_called()
 
 
