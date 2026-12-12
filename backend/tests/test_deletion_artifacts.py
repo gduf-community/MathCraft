@@ -35,7 +35,8 @@ def test_delete_removes_retained_generations_and_partial_ocr(
         (ocr_dir / "part_01" / "full.md").write_text("partially written OCR")
         db.add(Document(
             id=material_id, bank_id=bank_id, uploader_id=owner.id, name=original.name,
-            format="PDF", status="failed", size_bytes=8, storage_path=str(original),
+            format="PDF", status="failed", size_bytes=8,
+            storage_path=f"data/uploads/{bank_id}/{original.name}",
         ))
         paths.append((original, ocr_dir))
 
@@ -112,8 +113,9 @@ def test_delete_removes_retained_generations_and_partial_ocr(
 
 
 
+@pytest.mark.parametrize("relative_path", [False, True])
 def test_legacy_bank_file_stage_recovers_ocr_and_historical_vectors(
-    client, teacher, db, monkeypatch, tmp_path,
+    client, teacher, db, monkeypatch, tmp_path, relative_path,
 ):
     bank_id = create_bank(client, teacher)["id"]
     doc_id = "doc_0123456789abcdef"
@@ -145,7 +147,8 @@ def test_legacy_bank_file_stage_recovers_ocr_and_historical_vectors(
     assert {collection.name for collection in chroma.list_collections()} == set()
     assert all(path.exists() for path in (upload, outside, ocr_dir))
 
-    operation.paths_json = json.dumps({"paths": [str(upload)], "all_vectors_deleted": True})
+    stored_path = f"data/uploads/{bank_id}/{upload.name}" if relative_path else str(upload)
+    operation.paths_json = json.dumps({"paths": [stored_path], "all_vectors_deleted": True})
     db.commit()
     assert banks.recover_pending_deletions(db) == 1
     assert not ocr_dir.exists()

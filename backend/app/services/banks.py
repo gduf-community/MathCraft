@@ -194,6 +194,17 @@ def _artifact_directory(root: Path, resource_id: str) -> Path:
     return directory
 
 
+def _upload_artifact(bank_dir: Path, value: str) -> Path:
+    """Resolve legacy default upload paths against the configured storage root."""
+    path = Path(value)
+    legacy_root = Path("data/uploads")
+    if not path.is_absolute() and path.is_relative_to(legacy_root):
+        path = settings.upload_path() / path.relative_to(legacy_root)
+    else:
+        path = BASE_DIR / path
+    return _checked_artifact(bank_dir, path)
+
+
 def _document_paths(doc: Document) -> list[str]:
     """Capture upload artifacts before SQL removes the document row."""
     bank_dir = _artifact_directory(settings.upload_path(), doc.bank_id)
@@ -201,7 +212,8 @@ def _document_paths(doc: Document) -> list[str]:
         raise ValueError("invalid document ID")
     simplified = bank_dir / f"{doc.id}_simplified.md"
     return [
-        doc.storage_path, (bank_dir / f"{doc.id}.pdf").as_posix(), simplified.as_posix(),
+        _upload_artifact(bank_dir, doc.storage_path).as_posix(),
+        (bank_dir / f"{doc.id}.pdf").as_posix(), simplified.as_posix(),
         simplified.with_suffix(".manifest.json").as_posix(),
         *(path.as_posix() for path in bank_dir.glob(f"{doc.id}_src_*.md")),
     ]
@@ -232,7 +244,7 @@ def _legacy_bank_ocr_documents(paths: list[str], bank_dir: Path) -> set[str]:
     """Recover OCR ownership for old bank records whose SQL rows are gone."""
     document_ids = set()
     for value in paths:
-        path = _checked_artifact(bank_dir, BASE_DIR / value)
+        path = _upload_artifact(bank_dir, value)
         match = re.fullmatch(r"(doc_[0-9a-f]{16})(?:_.*)?\.[^.]+", path.name)
         if match:
             document_ids.add(match[1])
@@ -421,7 +433,7 @@ def resume_deletion(db: Session, operation_id: str) -> None:
                     if child.status != "completed":
                         paths.update(child_record["paths"])
                     child_records.append((child, child_record))
-            uploads = [_checked_artifact(bank_dir, BASE_DIR / value) for value in sorted(paths)]
+            uploads = [_upload_artifact(bank_dir, value) for value in sorted(paths)]
             ocr_root = settings.ocr_path()
             ocr_dirs = [_artifact_directory(ocr_root, doc_id) for doc_id in sorted(ocr_documents)]
             for path in uploads:
