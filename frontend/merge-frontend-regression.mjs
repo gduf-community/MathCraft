@@ -497,7 +497,9 @@ async function prepareConfirmation(page, entity, action = 'delete') {
           throw new TypeError('synthetic connection loss')
         }
         h.retryPayload = JSON.parse(body)
-        return h.chatReply({user_message:h.saved, reply:'重试成功'})
+        return new Promise(resolve => {
+          h.finishRetry = () => resolve(h.chatReply({user_message:h.saved, reply:'重试成功'}))
+        })
       }
       h.saved = {id:'saved-user', role:'user', text:'', attachments:[{
         id:'notes', filename:'notes.md', kind:'document', mime_type:'text/markdown', size_bytes:5,
@@ -512,7 +514,13 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     await page.getByRole('button', {name:'发送', exact:true}).click()
     await page.getByRole('alert').filter({hasText:'模型执行失败'}).waitFor()
     await page.getByRole('button', {name:'重试本轮'}).click()
+    await page.waitForFunction(() => Boolean(window.mergeHarness.finishRetry))
+    const oldError = page.getByRole('alert').filter({hasText:'模型执行失败'})
+    assert.equal(await oldError.count(), 0)
+    assert.equal(await page.getByRole('button', {name:'重试本轮'}).count(), 0)
+    await page.evaluate(() => window.mergeHarness.finishRetry())
     await page.getByText('重试成功', {exact:true}).first().waitFor()
+    assert.equal(await oldError.count(), 0)
     const { originalId, retryPayload, userMessageCount } = await page.evaluate(() => ({
       originalId:window.mergeHarness.originalId, retryPayload:window.mergeHarness.retryPayload,
       userMessageCount:window.mergeApp.messages.filter(message => message.role === 'user').length,

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import * as api from '../api/backend'
 import * as banksApi from '../api/banks'
@@ -503,6 +503,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const sessionsRequestVersion = useRef(0)
   const [chatProgress, setChatProgress] = useState<{ percent: number; stage: string } | null>(null)
   const [chatStartedAt, setChatStartedAt] = useState<number | null>(null)
+  const [retryingMessageId, setRetryingMessageId] = useState<string>()
   const [botThinking, setBotThinking] = useState(false)
   const [chatPauseStatus, setChatPauseStatus] = useState<'pending' | 'failed' | null>(null)
   const [chatDrafts, setChatDrafts] = useState(() => new Map<string, ChatDraft>())
@@ -516,7 +517,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ? sessionDraftKey(activeSessionId)
     : documentDraftKey(selectedKbId, selectedDocId)
   const { text: inputDraft, attachments: chatAttachments } = chatDrafts.get(draftKey) ?? EMPTY_CHAT_DRAFT
-  const failedChatTurns = activeSessionId ? chatFailures.get(activeSessionId) : undefined
+  const failedChatTurns = useMemo(() => {
+    if (!activeSessionId) return undefined
+    const failures = chatFailures.get(activeSessionId)
+    const pendingId = unconfirmedChatTurns.get(activeSessionId)?.turn.retryMessageId ?? retryingMessageId
+    if (!pendingId || !failures?.has(pendingId)) return failures
+    const visible = new Map(failures)
+    visible.delete(pendingId)
+    return visible
+  }, [activeSessionId, chatFailures, retryingMessageId, unconfirmedChatTurns])
   const chatStatusUnconfirmed = activeSessionId !== null && unconfirmedChatTurns.has(activeSessionId)
   const updateDraft = useCallback((key: string, update: (draft: ChatDraft) => ChatDraft) => {
     const current = draftStore.current
@@ -733,6 +742,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     chatBusyRef.current = false
     if (chatPollRef.current !== null) window.clearInterval(chatPollRef.current)
     chatPollRef.current = null
+    setRetryingMessageId(undefined)
     setBotThinking(false)
     setSessionLoading(false)
     setConfirmBusy(false)
@@ -1545,6 +1555,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       turn = sending
       activeChatTurn.current = sending
+      setRetryingMessageId(sending.retryMessageId)
       if (revision) revisionTurnStorage(sessionId, requestId)
       else storeChatRequest(userId, sessionId, { turn: sending })
       const finished = new Promise<void>(resolve => { finish = resolve })
@@ -1685,6 +1696,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         chatBusyRef.current = false
         setChatProgress(null)
         setChatStartedAt(null)
+        setRetryingMessageId(undefined)
         setBotThinking(false)
       }
       if (isCurrent()) void loadSessions()
@@ -1806,6 +1818,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const isActive = () => sessionIsCurrent() && !controller.signal.aborted
       && chatPauseController.current === controller
     setBotThinking(true)
+    setRetryingMessageId(turn.retryMessageId)
     setChatPauseStatus('pending')
     try {
       if (chatPauseKey) {
@@ -1885,8 +1898,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ?? (saved && state.status !== 'done' ? '本轮处理已结束，可以重试。' : undefined)
       acknowledgeChatMessage(turn, saved, visible, !failure && Boolean(result))
       if (!turn.revision && saved && failure) setChatTurnFailure(turn.sessionId, saved.id, { requestId: turn.requestId, message: failure })
+      if (result && !failure && turn.retryMessageId) {
+        setChatTurnFailure(turn.sessionId, turn.retryMessageId, null)
+      }
       if (visible && result && !failure) {
-        if (saved && turn.retryOf) setChatTurnFailure(turn.sessionId, saved.id, null)
         setSessionConfirm(turn.sessionId, result.confirm ?? null)
         if (!turn.revision) applyChatResult(result, previewVersion, !restoring)
         showToast('本轮已完成，已恢复结果')
@@ -1905,6 +1920,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       storeChatRequest(userId, turn.sessionId)
       pendingChatPause.current = null
       chatBusyRef.current = false
+      setRetryingMessageId(undefined)
       setChatPauseStatus(null)
       setBotThinking(false)
       void loadSessions()
