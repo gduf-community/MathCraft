@@ -1,8 +1,9 @@
 """Recover chapter starts from verified OCR headers without changing source paragraphs."""
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from operator import itemgetter
 from typing import NamedTuple
 
 
@@ -23,6 +24,13 @@ class OcrContentBlock(NamedTuple):
         if self.kind == "equation" and not text.strip().startswith("$$"):
             text = f"$$ {text} $$"
         return text
+
+
+class _Passage(NamedTuple):
+    number: int
+    matches: list[tuple[int, int]]
+    lo: int
+    hi: int
 
 
 def locate_paragraph_pages(
@@ -49,7 +57,7 @@ def locate_paragraph_pages(
         ends[offset + len(text)] = index
         offset += len(text) + 1
     stream = " ".join(text for text, _ in fragments)
-    boundaries = {start: index for index, start in enumerate(starts)}
+    start_indices = {start: index for index, start in enumerate(starts)}
     cached: dict[str, list[tuple[int, int]]] = {}
     candidates: list[tuple[int, list[tuple[int, int]]]] = []
     for number, paragraph in enumerate(paragraphs, 1):
@@ -59,8 +67,8 @@ def locate_paragraph_pages(
             position = stream.find(key)
             while position >= 0:
                 end = position + len(key)
-                if position in boundaries and end in ends:
-                    matches.append((boundaries[position], ends[end] + 1))
+                if position in start_indices and end in ends:
+                    matches.append((start_indices[position], ends[end] + 1))
                 position = stream.find(key, position + 1)
             cached[key] = matches
         if cached[key]:
@@ -80,33 +88,36 @@ def locate_paragraph_pages(
     located = dict(anchors)
     anchor_numbers = [number for number, _ in anchors]
     boundaries = [(0, (0, 0)), *anchors, (len(paragraphs) + 1, (len(fragments), len(fragments)))]
-    groups: list[list[tuple[int, list[tuple[int, int]]]]] = [[] for _ in boundaries[:-1]]
+    groups: list[list[_Passage]] = [[] for _ in boundaries[:-1]]
+    # Each list matches one fixed-length string, so both endpoints increase together.
+    by_start, by_end = itemgetter(0), itemgetter(1)
     for number, matches in candidates:
         if number in located:
             continue
         group = bisect_left(anchor_numbers, number)
         lower, upper = boundaries[group][1][1], boundaries[group + 1][1][0]
-        bounded = [match for match in matches if lower <= match[0] and match[1] <= upper]
-        if bounded:
-            groups[group].append((number, bounded))
+        lo = bisect_left(matches, lower, key=by_start)
+        hi = bisect_right(matches, upper, lo, key=by_end)
+        if lo < hi:
+            groups[group].append(_Passage(number, matches, lo, hi))
     for group, passages in enumerate(groups):
         earliest: dict[int, tuple[int, int]] = {}
         latest: dict[int, tuple[int, int]] = {}
         cursor = boundaries[group][1][1]
-        for number, matches in passages:
-            index = bisect_left(matches, (cursor, -1))
-            if index == len(matches):
+        for number, matches, lo, hi in passages:
+            index = bisect_left(matches, cursor, lo, hi, key=by_start)
+            if index == hi:
                 break
             earliest[number] = matches[index]
             cursor = matches[index][1]
         else:
             cursor = boundaries[group + 1][1][0]
-            for number, matches in reversed(passages):
-                match = next((match for match in reversed(matches) if match[1] <= cursor), None)
-                if match is None:
+            for number, matches, lo, hi in reversed(passages):
+                index = bisect_right(matches, cursor, lo, hi, key=by_end) - 1
+                if index < lo:
                     break
-                latest[number] = match
-                cursor = match[0]
+                latest[number] = matches[index]
+                cursor = matches[index][0]
             else:
                 located.update({number: bounds for number, bounds in earliest.items()
                                 if latest[number] == bounds})

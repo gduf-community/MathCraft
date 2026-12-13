@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+import tracemalloc
 from contextlib import closing
 from pathlib import Path
 
@@ -94,6 +95,9 @@ def test_native_generic_overlap_keeps_previous_page_and_unknown_sources(monkeypa
     (["same"], [("same", 0), ("same", 2)], {}),
     (["start unknown end"], [("start", 1), ("unknown", 0), ("end", 2)], {}),
     (["same"], [("same", 1), ("same", 2)], {}),
+    (["left", "a b", "right"],
+     [("a b", 1), ("left", 2), ("a", 2), ("b", 3), ("right", 3), ("a b", 4)],
+     {1: (2, 2), 2: (2, 3), 3: (3, 3)}),
     (["before", "same", "after"],
      [("before", 1), ("same", 1), ("after", 2), ("same", 3)],
      {1: (1, 1), 2: (1, 1), 3: (2, 2)}),
@@ -108,6 +112,29 @@ def test_ocr_page_mapping_requires_unambiguous_ordered_evidence(paragraphs, bloc
     """Repeated, missing, reordered and cross-page material is resolved without nearest matches."""
     structured = [ocr_structure.OcrContentBlock("text", text, page) for text, page in blocks]
     assert ocr_structure.locate_paragraph_pages(paragraphs, structured) == expected
+
+
+def test_ocr_ten_thousand_repeated_paragraphs_share_candidate_storage() -> None:
+    """A complete repeated sequence has one alignment and must fit a modest memory budget."""
+    count = 10_000
+    paragraphs = ["重复段落"] * count
+    blocks = [
+        ocr_structure.OcrContentBlock("text", text, page)
+        for page, text in enumerate(paragraphs, 1)
+    ]
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        _, previous_peak = tracemalloc.get_traced_memory()
+        located = ocr_structure.locate_paragraph_pages(paragraphs, blocks)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    assert peak - previous_peak < 64 * 1024**2
+    assert located == {page: (page, page) for page in range(1, count + 1)}
 
 
 def _publish_part(path: Path, markdown: str, identity: dict, blocks: list[dict]) -> None:
