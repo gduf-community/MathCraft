@@ -2,7 +2,8 @@ import type { ChatMessage } from '../types'
 
 type BatchMessage = Pick<ChatMessage, 'role' | 'batch_id' | 'text'>
 
-const deliveryReceipt = /^(?:本轮新增 (\d+) 道，累计 (\d+) 道。\n)?出题完成，共 (\d+) 道（请求 (\d+) 道，缺额 (\d+) 道）。(?:\n-|$)/
+// The server may insert a provider notice before the group breakdown.
+const deliveryReceipt = /^(?:本轮新增 (\d+) 道，累计 (\d+) 道。\n)?出题完成，共 (\d+) 道（请求 (\d+) 道，缺额 (\d+) 道）。(?:\n|$)/
 
 export function batchReceipt(text: string) {
   const paragraph = text.trim().replace(/\r\n/g, '\n').split('\n\n').pop() ?? ''

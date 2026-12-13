@@ -22,11 +22,12 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
   await providerCase('cross-batch preview exports a continued task and isolates a fresh request', async page => {
     await page.evaluate(() => {
       const h = window.mergeHarness
-      const first = '出题完成，共 4 道（请求 8 道，缺额 4 道）。'
-      const continuation = '本轮新增 4 道，累计 8 道。\n出题完成，共 8 道（请求 8 道，缺额 0 道）。'
+      const first = '出题完成，共 4 道（请求 16 道，缺额 12 道）。'
+      const notice = n => `\n模型响应超时，请稍后重试\n- 单选题（基础档） 请求 16 道，交付 ${n} 道，缺额 ${16 - n} 道`
+      const continuation = '本轮新增 4 道，累计 8 道。\n出题完成，共 8 道（请求 16 道，缺额 8 道）。'
       const messages = [
         {batch_id:'legacy', text:'旧版交付'}, {batch_id:'old', text:first},
-        {batch_id:'first', text:first}, {batch_id:'more', text:continuation},
+        {batch_id:'first', text:first + notice(4)}, {batch_id:'more', text:continuation},
       ].map(row => ({...row, role:'assistant', id:row.batch_id}))
       const rows = batch => Array.from({length:4}, (_, index) => ({
         id:batch + index, stem:batch + index, type:'single', options:[], difficulty:'基础', score:2,
@@ -34,7 +35,14 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
       }))
       h.backend.getChatSession = () => ({mode:'generate', messages})
       h.backend.listQuestions = ({batch_id}) => ({items:rows(batch_id), total:4})
-      h.backend.sendChatMessage = () => h.chatReply({batch_id:'fresh', questions:rows('fresh'), reply:first})
+      h.backend.sendChatMessage = () => {
+        if (messages.at(-1).batch_id === 'more') {
+          const reply = '本轮新增 4 道，累计 12 道。\n出题完成，共 12 道（请求 16 道，缺额 4 道）。' + notice(12)
+          messages.push({role:'assistant', id:'last', batch_id:'last', text:reply})
+          return h.chatReply({batch_id:'last', questions:rows('last'), reply})
+        }
+        return h.chatReply({batch_id:'fresh', questions:rows('fresh'), reply:first})
+      }
     })
     await page.evaluate(target => window.mergeApp.openSession(target), target)
     await settleRender(page)
@@ -50,7 +58,10 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     }
     await page.route('**/api/export/docx', route => route.fulfill({status:200, body:'synthetic'}))
     await exportPreview(stems('first','more'))
-    await page.evaluate(() => window.mergeApp.sendChat('另外出八题'))
+    await page.evaluate(() => window.mergeApp.sendChat('继续补齐'))
+    await page.waitForFunction(() => window.mergeApp.questions.length === 12)
+    await exportPreview(stems('first','more','last'))
+    await page.evaluate(() => window.mergeApp.sendChat('另外出十六题'))
     await page.waitForFunction(() => window.mergeApp.questions[0]?.id === 'fresh0')
     await exportPreview(stems('fresh'))
     await page.getByText('选择历史批次', {exact:true}).click()
