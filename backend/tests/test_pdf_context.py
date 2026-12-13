@@ -47,6 +47,134 @@ async def _invoke(tool, **args):
 
 
 @pytest.mark.asyncio
+async def test_correction_binds_exact_viewed_range_not_latest_read(pdf_turn, monkeypatch):
+    scope, owner, _ = pdf_turn
+
+    def read(scope, ref, start, count, **kwargs):
+        return {**_result(scope), "start_page": start, "page_count": count, "images": [PNG] * count}
+
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", read)
+    with pdf_context.use_material(scope, owner, None) as state:
+        read_tool, correct = pdf_context.tools_for(state)
+        pdf_context.reference(_hit(scope))
+        for start, count in [(13, 2), (14, 1)]:
+            await _invoke(read_tool, reference_id="chunk-test", start_page=start, page_count=count)
+        proposal = {"reference_id": "chunk-test", "original_text": "x2",
+                    "corrected_text": "x²", "reason": "上标"}
+        for start, count in [(12, 1), (13, 1)]:
+            rejected = await _invoke(correct, **proposal, start_page=start, page_count=count)
+            assert rejected["reason"] == "page_not_viewed"
+        result = await _invoke(correct, **proposal, start_page=13, page_count=2)
+        assert result["status"] == "proposed"
+        assert [(row.start_page, row.corrected_text) for row in state.evidence] == [
+            (13, "x²"), (14, ""),
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_tool", [True, False])
+async def test_legacy_correction_requires_unique_viewed_range(pdf_turn, monkeypatch, via_tool):
+    scope, owner, _ = pdf_turn
+
+    def read(scope, ref, start, count, **kwargs):
+        return {**_result(scope), "start_page": start, "page_count": count, "images": [PNG] * count}
+
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", read)
+    saved = []
+    with pdf_context.use_material(scope, owner, None, on_change=saved.append) as state:
+        read_tool, correct = pdf_context.tools_for(state)
+        pdf_context.reference(_hit(scope))
+
+        async def propose(**coordinates):
+            proposal = {"reference_id": "chunk-test", "original_text": "x2",
+                        "corrected_text": "x²", "reason": "上标", **coordinates}
+            if via_tool:
+                result = await _invoke(correct, **proposal)
+                if result["status"] == "unavailable":
+                    return result["reason"]
+                return result["start_page"], result["page_count"]
+            try:
+                return pdf_context.apply_corrections(state, [proposal], expected_scope=scope)[0]
+            except ValueError as exc:
+                return str(exc)
+
+        assert await propose() == "page_not_viewed"
+        await _invoke(read_tool, reference_id="chunk-test", start_page=13, page_count=2)
+        assert await propose() == (13, 2)
+        assert saved[-1][0]["corrected_text"] == "x²"
+        assert await propose(page_count=1) == "page_not_viewed"
+        await _invoke(read_tool, reference_id="chunk-test", start_page=14)
+        assert await propose() == "ambiguous_page_range"
+        assert await propose(page_count=1) == "ambiguous_page_range"
+        assert await propose(start_page=13) == (13, 2)
+        await _invoke(read_tool, reference_id="chunk-test", start_page=13)
+        before = state.snapshot()
+        writes = len(saved)
+        assert await propose(start_page=13) == "ambiguous_page_range"
+        assert state.snapshot() == before and len(saved) == writes
+        assert await propose(start_page=13, page_count=1) == (13, 1)
+        assert saved[-1][-1]["corrected_text"] == "x²"
+
+
+@pytest.mark.asyncio
+async def test_eviction_requires_exact_range_even_after_restore(pdf_turn, monkeypatch):
+    scope, owner, _ = pdf_turn
+
+    def read(scope, ref, start, count, **kwargs):
+        return {**_result(scope), "start_page": start}
+
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", read)
+    proposal = {"reference_id": "chunk-test", "original_text": "x2",
+                "corrected_text": "x²", "reason": "上标"}
+    saved = []
+    with pdf_context.use_material(scope, owner, None, on_change=saved.append) as state:
+        read_tool, correct = pdf_context.tools_for(state)
+        pdf_context.reference(_hit(scope))
+        await _invoke(read_tool, reference_id="chunk-test", start_page=13)
+        for i in range(15):
+            ref = f"other-{i}"
+            pdf_context.reference({**_hit(scope), "chunk_id": ref})
+            await _invoke(read_tool, reference_id=ref, start_page=13)
+        assert (await _invoke(correct, **proposal))["start_page"] == 13
+        await _invoke(read_tool, reference_id="chunk-test", start_page=14)
+        assert [row.start_page for row in state.evidence if row.reference_id == "chunk-test"] == [14]
+        assert (await _invoke(correct, **proposal))["reason"] == "ambiguous_page_range"
+        assert (await _invoke(correct, **proposal, start_page=14, page_count=1))[
+            "status"] == "proposed"
+        assert saved[-1] == state.snapshot()
+
+    legacy = [{k: v for k, v in row.items() if k != "history_truncated"} for row in saved[-1]]
+    for checkpoint in (saved[-1], legacy):
+        with pdf_context.use_material(scope, owner, None, saved=checkpoint) as state:
+            read_tool, correct = pdf_context.tools_for(state)
+            await _invoke(read_tool, reference_id="chunk-test", start_page=14)
+            for coords in ({}, {"start_page": 14}):
+                with pytest.raises(ValueError, match="ambiguous_page_range"):
+                    pdf_context.apply_corrections(state, [{**proposal, **coords}], expected_scope=scope)
+            assert (await _invoke(correct, **proposal))["reason"] == "ambiguous_page_range"
+            assert (await _invoke(correct, **proposal, start_page=14, page_count=1))[
+                "status"] == "proposed"
+            pdf_context.reset_evidence()
+            pdf_context.reference(_hit(scope))
+            await _invoke(read_tool, reference_id="chunk-test", start_page=13)
+            assert (await _invoke(correct, **proposal))["start_page"] == 13
+
+
+@pytest.mark.asyncio
+async def test_partial_replay_does_not_make_reference_unique(pdf_turn, monkeypatch):
+    scope, owner, _ = pdf_turn
+    saved = [{**_result(scope), "reference_id": "chunk-test", "start_page": page}
+             for page in (13, 14)]
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", lambda *a, **k: _result(scope))
+    with pdf_context.use_material(scope, owner, None, saved=saved) as state:
+        read_tool, correct = pdf_context.tools_for(state)
+        await _invoke(read_tool, reference_id="chunk-test", start_page=13)
+        result = await _invoke(correct, reference_id="chunk-test", original_text="x2",
+                               corrected_text="x²", reason="上标")
+        assert result["reason"] == "ambiguous_page_range"
+
+
+@pytest.mark.asyncio
 async def test_page_tools_require_read_reference_and_preserve_handoff_evidence(pdf_turn, monkeypatch):
     scope, owner, _ = pdf_turn
     calls = []
@@ -64,10 +192,12 @@ async def test_page_tools_require_read_reference_and_preserve_handoff_evidence(p
         pdf_context.reference(_hit(scope))
         result = await _invoke(read_tool, reference_id="chunk-test", start_page=13)
         assert isinstance(result[1], ToolOutputImage) and result[1].image_url == PNG
-        denied = await _invoke(correction_tool, reference_id="chunk-test", original_text="伪造原文",
+        denied = await _invoke(correction_tool, reference_id="chunk-test", start_page=13,
+                               original_text="伪造原文",
                                corrected_text="随意替换", reason="不成立的依据")
         assert denied["reason"] == "original_text_mismatch"
-        result = await _invoke(correction_tool, reference_id="chunk-test", original_text="x2",
+        result = await _invoke(correction_tool, reference_id="chunk-test", start_page=13,
+                               original_text="x2",
                                corrected_text="x^2", reason="原页中 2 为上标")
         assert result["status"] == "proposed"
         instructions, messages, tools = pdf_context.prepare_agent(
@@ -216,7 +346,8 @@ def test_qa_page_read_and_correction_are_saved_in_internal_request_checkpoint(
     monkeypatch.setattr(pdf_pages, "read_pdf_pages", lambda *args, **kwargs: _result(scope))
     steps = iter([
         ("read_original_pdf_pages", {"reference_id": "chunk-test", "start_page": 13}),
-        ("record_pdf_correction", {"reference_id": "chunk-test", "original_text": "x2",
+        ("record_pdf_correction", {"reference_id": "chunk-test", "start_page": 13,
+                                   "original_text": "x2",
                                    "corrected_text": "x^2", "reason": "原页中 2 是上标"}),
         ("answer_from_material", {"related": True, "answer": "按原页核对，是 x²。", "coverage": ""}),
     ])

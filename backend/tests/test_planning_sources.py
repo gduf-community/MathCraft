@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 from agents.tool_context import ToolContext
 
+from app.models.bank import DocumentChunk
 from app.models.chat import ChatMessage, ChatSession
 from app.services.rag import (
     chapter_material, chat_attachment_context, material_retrieval, pdf_context, pdf_pages, retrieval,
@@ -37,6 +38,68 @@ async def invoke(tool, **kwargs):
 def block(scope, n, **fields):
     return {"chunk_id": f"c{n}", "paragraph": n, "source": "original", "source_version": "v1",
             "document_id": scope.document_id, "text": f"chapter {n}", "page": None, **fields}
+
+
+@pytest.mark.asyncio
+async def test_native_pdf_continuation_preserves_physical_pages(planner, db, monkeypatch):
+    ctx, scope = planner
+    scope = replace(scope, simplified_version="v1")
+    for index, page in enumerate([3, 3, 5]):
+        db.add(DocumentChunk(
+            id=f"native-{index}", bank_id=scope.bank_id, document_id=scope.document_id,
+            source_version="v1", chunk_index=index, page=page, paragraph=None,
+            has_original=True, has_simplified=True, text=f"slice {index}", tokens="", char_count=7,
+        ))
+    db.commit()
+    hit = retrieval._fetch_chunks(
+        ["native-1"], scope.bank_id, scope.document_id, source="simplified", version="v1",
+    )["native-1"]
+    monkeypatch.setattr(material_retrieval, "search_pinned", lambda *a, **k: MaterialHits("v1", [hit]))
+    sources = PlanningSources(ctx, scope, {})
+    search, read = sources.tools()
+    root = sources.index()[0]["reference_id"]
+    first = await invoke(read, reference_id=root, limit=1)
+    assert first["paragraphs"][0]["text"] == "slice 0" and first["next_paragraph"] == 2
+    match, = (await invoke(search, query="slice", source="simplified"))["hits"]
+    second = await invoke(read, reference_id=match["reference_id"], limit=1)
+    assert second["paragraphs"][0]["text"] == "slice 1"
+    assert second["paragraphs"][0]["pdf_references"][0]["page"] == 3
+    last = await invoke(read, reference_id=root, start_paragraph=second["next_paragraph"])
+    assert last["status"] == "ok" and last["paragraphs"][0]["pages"] == [5]
+    assert last["next_paragraph"] is None
+    exhausted = await invoke(read, reference_id=root, start_paragraph=4)
+    assert exhausted["status"] == "empty_range" and exhausted["last_paragraph"] == 3
+    assert exhausted["next_paragraph"] is None and not exhausted["paragraphs"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blocks", "reason"), [
+    ([], "empty_material"),
+    ([{"paragraph": 1, "text": "  "}], "empty_material"),
+    ([{"paragraph": None, "text": "有正文但缺少定位"}], "original_mapping_unavailable"),
+])
+async def test_unreadable_book_is_not_end_of_pagination(planner, monkeypatch, blocks, reason):
+    ctx, scope = planner
+    monkeypatch.setattr(retrieval, "ordered_blocks", lambda *a, **k: blocks)
+    sources = PlanningSources(ctx, scope, {})
+    result = await invoke(sources.tools()[1], reference_id=sources.index()[0]["reference_id"])
+    assert result["status"] == "unavailable" and result["reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_unmapped_hit_never_reads_next_available_paragraph(planner, monkeypatch):
+    ctx, scope = planner
+    hit = block(scope, 1, paragraph=None)
+    monkeypatch.setattr(retrieval, "ordered_blocks", lambda *a, **k: [hit, block(scope, 2)])
+    monkeypatch.setattr(material_retrieval, "search_pinned", lambda *a, **k: MaterialHits("v1", [hit]))
+    sources = PlanningSources(ctx, scope, {})
+    search, read = sources.tools()
+    match, = (await invoke(search, query="chapter"))["hits"]
+    for options in ({}, {"start_paragraph": 2}):
+        result = await invoke(read, reference_id=match["reference_id"], **options)
+        assert result == {"status": "unavailable", "reason": "original_mapping_unavailable"}
+    book = await invoke(read, reference_id=sources.index()[0]["reference_id"])
+    assert book["status"] == "ok" and book["paragraphs"][0]["paragraph"] == 2
 
 
 @pytest.mark.asyncio

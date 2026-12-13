@@ -293,7 +293,12 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                 if isinstance(prior_plan, dict):
                     proposal = QuestionPlan.model_validate(prior_plan)
             plan = finalize_plan(state, proposal, submission_facts)
-            sources.apply_corrections(corrections)
+            try:
+                sources.apply_corrections(corrections)
+            except ValueError as exc:
+                return {"validation_errors": [str(exc)],
+                        "instruction": "核对 PDF 物理起页和页数，使用对应读页回执的 reference_id "
+                                       "提交纠错，保留原计划。"}
             payload["question_plan"] = plan.model_dump(mode="json")
             payload.pop("clarification", None)
             payload.pop("clarification_reason", None)

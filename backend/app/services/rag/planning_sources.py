@@ -38,7 +38,11 @@ class _Source:
 class _Paragraphs:
     def __init__(self, blocks: list[dict]) -> None:
         self.rows: dict[int, list[dict]] = {}
+        self.has_text = False
         for block in blocks:
+            if not (block.get("text") or "").strip():
+                continue
+            self.has_text = True
             n = block.get("paragraph")
             if type(n) is int and n > 0:
                 self.rows.setdefault(n, []).append(block)
@@ -207,14 +211,17 @@ class PlanningSources:
                 )
             return {"status": "ok", "text": context.text if isinstance(context, AttachmentContext)
                     else context}
-        if ref.hit.get("source") == "simplified":
+        if (ref.hit.get("source") == "simplified"
+                and book.scope.simplified_version != book.scope.original_version):
             hit = ref.hit
             anchor = hit.get("original_paragraph_start")
             if (type(anchor) is not int or anchor < 1 or not book.scope.original_version
                     or hit.get("original_source_version") != book.scope.original_version):
                 return {"status": "unavailable", "reason": "original_mapping_unavailable"}
         else:
-            anchor = ref.hit.get("paragraph") or 1
+            anchor = 1 if ref.kind == "textbook" else ref.hit.get("paragraph")
+            if type(anchor) is not int or anchor < 1:
+                return {"status": "unavailable", "reason": "original_mapping_unavailable"}
         if book.scope.original_version is None:
             return {"status": "unavailable", "reason": "original_version_unavailable"}
         paragraphs = (_Paragraphs(book.chapters[ref.chapter_id].original_blocks)
@@ -225,6 +232,15 @@ class PlanningSources:
         with self.lock:
             if book is not self.book:
                 return {"status": "unavailable", "reason": "scope_changed"}
+            if ref.kind != "textbook" and anchor not in paragraphs.rows:
+                return {"status": "unavailable", "reason": "original_mapping_unavailable"}
+            if not paragraphs.positions:
+                reason = "original_mapping_unavailable" if paragraphs.has_text else "empty_material"
+                return {"status": "unavailable", "reason": reason}
+            if not positions:
+                return {"status": "empty_range", "original_version": book.scope.original_version,
+                        "paragraphs": [], "next_paragraph": None,
+                        "last_paragraph": paragraphs.positions[-1]}
             excerpts = []
             for n in positions[:limit]:
                 blocks = paragraphs.rows[n]
@@ -238,7 +254,7 @@ class PlanningSources:
             next_paragraph = positions[limit] if len(positions) > limit else None
             return {"status": "ok", "original_version": book.scope.original_version,
                     "paragraphs": excerpts, "next_paragraph": next_paragraph,
-                    "last_paragraph": next(reversed(paragraphs.positions), None)}
+                    "last_paragraph": paragraphs.positions[-1]}
 
     async def read_source(
         self, reference_id: str, mode: Literal["text", "pdf"] = "text",
