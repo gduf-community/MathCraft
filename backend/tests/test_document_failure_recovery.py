@@ -452,8 +452,10 @@ def test_source_reprocess_repairs_original_then_simplified(
     assert original["ocr_status"] == "done"
 
     doc = db.get(Document, original["id"])
-    result_dir = Path(doc.ocr_result_path)
-    file_path = Path(doc.storage_path)
+    from app.config import BASE_DIR
+
+    result_dir = BASE_DIR / doc.ocr_result_path
+    file_path = BASE_DIR / doc.storage_path
     identity = mineru._cache_identity(file_path, 1)
 
     def regenerate(text, name, progress, *, api_key, source_ranges, chapter_starts=None):
