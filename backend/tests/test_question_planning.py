@@ -195,6 +195,32 @@ def test_eight_new_choices_preserve_six_required_pairs_and_two_free_difficulties
         validate_plan(plan)
 
 
+@pytest.mark.parametrize("structured", [True, False])
+def test_append_adds_only_to_the_matching_quota(structured):
+    row = {"type": "single", "difficulty": "高", "count": 2}
+    scoped = {**row, "target_chapter": _chapter(1).model_dump()}
+    state = {"question_requirements": {"quotas": [{**row, "count": 3}, scoped, row]}}
+    delta = {**row, "count": 1}
+    edit = {"requirement_updates": [
+        {"action": "append", "requirements": {"quotas": [delta]}},
+    ]} if structured else {"types_action": "append", "types": [delta]}
+    result = merge_requirements(state, edit)
+    assert result.quotas == [RequirementQuota(**{**row, "count": 6}), RequirementQuota(**scoped)]
+    assert not requirement_conflicts(result, [_chapter(1)])
+
+
+def test_repeated_chapter_does_not_double_the_minimum():
+    chapter = _chapter(1)
+    req = QuestionRequirements(chapters=[chapter, chapter], minimum_per_chapter=2, total_count=2)
+    assert not requirement_conflicts(req, [chapter])
+    result = merge_requirements({"question_requirements": req.model_dump()}, {
+        "requirement_updates": [{"action": "append", "requirements": {
+            "chapters": [chapter.model_dump()],
+        }}],
+    })
+    assert result.chapters == [chapter]
+
+
 def test_strict_sdk_nullable_patch_does_not_clear_unmentioned_hard_requirements():
     requirements = QuestionRequirements(
         scope="极限", total_count=10, allowed_sources=["variant_data"],
@@ -534,6 +560,8 @@ def test_catalog_chapter_quota_without_explicit_selection_remains_unrestricted()
     }),
     (QuestionRequirements(scope="导数"), False, {"clarification_reason": "material_missing"}),
     (QuestionRequirements(scope="导数"), False, {"clarification_reason": "scope_unresolved"}),
+    (QuestionRequirements(scope="导数", quotas=[RequirementQuota(type="single", count=100)]),
+     False, {"types_action": "append", "types": [{"type": "single", "count": 1}]}),
     (QuestionRequirements(scope="导数", maximum_original_count=0, constraints=[
         RequirementConstraint(id="original-required", text="至少需要一道原题"),
     ]), True, {"clarification": "原题最多零道与至少一道原题冲突，请选择保留哪项。",
@@ -586,6 +614,9 @@ def test_real_sdk_terminal_tool_clarifies_hard_conflicts_but_retries_missing_ai_
         assert "validation_errors" in result and "clarification" not in result
         if "question_plan" in request_kwargs:
             assert "来源" in result["validation_errors"][0]
+        if request_kwargs.get("types_action") == "append":
+            assert "追加后不能超过 100 道" in result["validation_errors"][0]
+            assert "question_plan" not in result
 
 
 def _mixed_chapter_source_plan() -> QuestionPlan:
@@ -694,3 +725,46 @@ def test_blank_scope_edits_preserve_confirmed_scope(canonical, structured):
         "action": "remove", "requirements": {"scope": "导数的定义"},
     }]})
     assert requirements_from_state(cleared).scope == ""
+
+
+def test_new_task_reloads_existing_plan_material_outside_event_loop(monkeypatch):
+    import asyncio
+    import json
+    import threading
+
+    from agents.tool_context import ToolContext
+    from app.models import ChatSession, User
+    from app.services import question_planning
+    from app.services.rag import sdk_tools
+    from app.services.rag.skills import ChatContext
+
+    previous = _plan()
+    ctx = ChatContext(
+        db=None, user=User(id="user"), session=ChatSession(bank_id="bank", document_id="doc"),
+        doc_name="教材", message="重新出题", history=[], existing_stems=[], api_key=None,
+        hyde_text=None, images=None, progress_cb=lambda *a: None, cancel_check=lambda: False,
+        slot_state={"question_plan": previous.model_dump(mode="json"),
+                    "question_progress": {"active": True}},
+    )
+    loop_thread = threading.get_ident()
+
+    def query(context, **kwargs):
+        continuing = "question_plan" in context.slot_state
+        if not continuing:
+            assert threading.get_ident() != loop_thread
+        return {"catalog": [], "catalog_complete": True,
+                "original_version": "old" if continuing else "fresh"}
+
+    def run(mode, instructions, items, key, tools, **kwargs):
+        terminal = next(tool for tool in tools if tool.name == "request_questions")
+        arguments = json.dumps({"requirements": {"task_action": "new"}})
+        result = asyncio.run(terminal.on_invoke_tool(
+            ToolContext(context=None, tool_name=terminal.name, tool_call_id="new-plan",
+                        tool_arguments=arguments), arguments,
+        ))
+        return result if isinstance(result, dict) else json.loads(result)
+
+    monkeypatch.setattr(question_planning, "prepare_planning_context", query)
+    monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", run)
+    result = sdk_tools.plan_turn(ctx, "generate")
+    assert result["planning_material"]["original_version"] == "fresh"

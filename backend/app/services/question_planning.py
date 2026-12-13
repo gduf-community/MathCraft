@@ -231,7 +231,10 @@ def _identify_constraints(requirements: QuestionRequirements) -> QuestionRequire
         "id": item.id or "constraint_" + sha256(item.text.encode()).hexdigest()[:24],
     })
                    for item in requirements.constraints]
-    return requirements.model_copy(update={"constraints": constraints})
+    chapters = {(row.id, row.title): row for row in requirements.chapters}
+    return requirements.model_copy(update={
+        "constraints": constraints, "chapters": list(chapters.values()),
+    })
 
 
 def requirements_from_state(state: dict) -> QuestionRequirements:
@@ -352,14 +355,14 @@ def requirement_conflicts(
     referenced = [q.target_chapter for q in req.quotas if q.target_chapter is not None]
     referenced.extend(row.target_chapter for row in req.chapter_sources)
     chapters = list({chapter.id: chapter for chapter in [*selected, *referenced]}.values())
-    chapter_ids = [chapter.id for chapter in selected]
+    chapter_ids = list(dict.fromkeys(chapter.id for chapter in selected))
     # Unrestricted chapter quotas may coexist with ordinary unchaptered allocations.
     chapter_domain = chapter_ids or list(dict.fromkeys([
         *(chapter.id for chapter in catalog),
         *(chapter.id for chapter in referenced), "__unscoped__",
     ]))
-    domains = (chapter_domain, list(req.allowed_types or QuestionType),
-               list(req.difficulties or Difficulty))
+    domains = (chapter_domain, list(dict.fromkeys(req.allowed_types or QuestionType)),
+               list(dict.fromkeys(req.difficulties or Difficulty)))
     quotas = list(req.quotas)
     quotas.extend(RequirementQuota(target_chapter=chapter, minimum=req.minimum_per_chapter or 1)
                   for chapter in selected)
@@ -458,6 +461,37 @@ def prepare_planning_state(state: dict, *, new_task: bool = False) -> dict:
     return result
 
 
+def _append_quotas(
+    existing: list[RequirementQuota], additions: list[RequirementQuota],
+) -> list[RequirementQuota]:
+    def key(row: RequirementQuota) -> tuple[str | None, str | None, QuestionType | None,
+                                            Difficulty | None, bool]:
+        chapter = row.target_chapter
+        return (_chapter_key(chapter), chapter.title if chapter else None,
+                row.type, row.difficulty, row.count is None)
+
+    affected = {key(row) for row in additions}
+    positions = {}
+    combined: list[RequirementQuota] = []
+    for row in [*existing, *additions]:
+        group = key(row)
+        if group not in affected or group not in positions:
+            positions[group] = len(combined)
+            combined.append(row)
+            continue
+        index = positions[group]
+        prior = combined[index]
+        count = None if row.count is None else (prior.count or 0) + row.count
+        minimum = (prior.minimum or 0) + (row.minimum or 0)
+        if (count or 0) > 100 or minimum > 100:
+            raise ValueError("同一章节、题型和难度的配额追加后不能超过 100 道")
+        combined[index] = RequirementQuota(
+            target_chapter=row.target_chapter, type=row.type, difficulty=row.difficulty,
+            count=count, minimum=minimum if minimum or count is None else None,
+        )
+    return combined
+
+
 def merge_requirements(state: dict, extracted: dict) -> QuestionRequirements:
     """Apply explicit set/append/replace/remove edits, retaining unmentioned permissions."""
     current = requirements_from_state(state)
@@ -481,8 +515,16 @@ def merge_requirements(state: dict, extracted: dict) -> QuestionRequirements:
                     data[key] = [item for item in data.get(key) or [] if item not in value]
                 else:
                     data[key] = QuestionRequirements().model_dump(mode="json")[key]
+            elif update.action == "append" and key == "quotas":
+                quotas = _append_quotas(
+                    [RequirementQuota.model_validate(row) for row in data[key]],
+                    update.requirements.quotas or [],
+                )
+                data[key] = [row.model_dump(mode="json", exclude_none=True) for row in quotas]
             elif update.action == "append" and isinstance(value, list):
                 data[key] = [*(data.get(key) or []), *value]
+                if key in ("allowed_types", "difficulties", "allowed_sources"):
+                    data[key] = list(dict.fromkeys(data[key]))
             elif key == "constraints" and update.action in ("set", "replace"):
                 replacements = {row["id"]: row for row in value if row.get("id")}
                 retained = [replacements.pop(row["id"], row) for row in data[key]]
@@ -507,7 +549,9 @@ def merge_requirements(state: dict, extracted: dict) -> QuestionRequirements:
             action = extracted.get("types_action")
             if action == "replace":
                 existing = [row for row in existing if row.type not in affected]
-            if action in ("append", "replace"):
+            if action == "append":
+                combined = _append_quotas(existing, incoming.quotas)
+            elif action == "replace":
                 combined = [*existing, *incoming.quotas]
             else:
                 combined = list(existing)
@@ -713,7 +757,7 @@ def bind_requested_chapters(requirements: QuestionRequirements, facts: dict) -> 
     if not numbers:
         return requirements
     chapters = []
-    for number in numbers:
+    for number in dict.fromkeys(numbers):
         matches = [row for row in facts["catalog"]
                    if matches_chapter_selector(row["title"], str(number))]
         if len(matches) != 1:

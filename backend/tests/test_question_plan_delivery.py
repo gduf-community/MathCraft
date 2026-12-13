@@ -222,6 +222,27 @@ def test_fixed_new_chapters_run_only_missing_slots(sdk_model, reject_first):
     assert stats.delivery_status == ("partial" if reject_first else "complete")
 
 
+@pytest.mark.parametrize("limit", [{"maximum_original_count": 1}, {"maximum_original_percent": 50}])
+def test_mixed_book_reserves_original_for_restricted_chapter(limit):
+    params = _params(
+        [_allocation(FIRST), _allocation(SECOND)], all_chapters=True,
+        chapter_sources=[ChapterSourceRequirement(
+            target_chapter=SECOND, allowed_sources=["original"],
+        )], **limit,
+    )
+    calls = []
+
+    def generate(pending, *_):
+        chapter = pending.target_chapter
+        calls.append((chapter, pending.source_mode))
+        return [_question(chapter.id, chapter, original=pending.source_mode == "original")]
+
+    questions, stats, _ = review_with_refill([], params, 2, [], _accept, generate)
+    assert calls == [(FIRST, "new"), (SECOND, "original")]
+    assert stats.delivery_status == "complete"
+    assert not validate_actual(params.question_plan, questions)
+
+
 def test_confirmed_mixed_book_switches_source_after_inventory_miss(monkeypatch):
     params = _params([_allocation(FIRST), _allocation(SECOND)],
                      maximum_original_count=1, all_chapters=True)

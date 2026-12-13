@@ -847,7 +847,12 @@ def review_with_refill(
             if (source == "new" and plan is not None and plan.requirements.allowed_sources is None
                     and key[0] not in chapter_permissions and "variant_data" in sources_for(key[0])):
                 source = "variant_data"
-            generate_batch(key, min(decision.count, deficits[key]), source)
+            count = min(decision.count, deficits[key])
+            if source == "original" and plan is not None and needs_reservation(key):
+                count = original_capacity(key, count)
+                if not count:
+                    return snapshot("剩余原题额度须留给仅允许原题的章节，请改用其他授权来源。")
+            generate_batch(key, count, source)
             return snapshot() if remaining() else delivery_feedback()
         if decision.action == "revise":
             return snapshot(
@@ -902,11 +907,14 @@ def review_with_refill(
                 )
                 if reason is None:
                     break
-                index = next((i for i in range(len(accepted) - 1, -1, -1)
-                              if accepted[i].classification == "original"
-                              and accepted[i].id not in published_ids
-                              and (chapter_id is None
-                                   or question_group(accepted[i])[0] == chapter_id)), None)
+                index = min(
+                    (i for i in range(len(accepted) - 1, -1, -1)
+                     if accepted[i].classification == "original"
+                     and accepted[i].id not in published_ids
+                     and (chapter_id is None or question_group(accepted[i])[0] == chapter_id)),
+                    key=lambda i: sources_for(question_group(accepted[i])[0]) == ["original"],
+                    default=None,
+                )
                 if index is None:
                     break
                 question = accepted.pop(index)
@@ -954,6 +962,11 @@ def review_with_refill(
             )
         return snapshot()
 
+    def needs_reservation(key: GroupKey) -> bool:
+        return sources_for(key[0]) != ["original"] and any(
+            sources_for(group[0]) == ["original"] for group in quota
+        )
+
     def original_capacity(key: GroupKey, count: int) -> int:
         """Limit the next request against confirmed chapter and whole-plan quotas."""
         assert plan is not None
@@ -971,6 +984,12 @@ def review_with_refill(
                 group is not None and (chapter_id is None or group[0] == chapter_id)
                 for _, _, group in review_jobs
             )
+            if chapter_id is None and needs_reservation(key):
+                pending = Counter(group for _, _, group in review_jobs if group is not None)
+                used += sum(
+                    max(0, amount - delivered[group] - pending[group])
+                    for group, amount in quota.items() if sources_for(group[0]) == ["original"]
+                )
             if limit.maximum_original_count is not None:
                 capacity = min(capacity, limit.maximum_original_count - used)
             if limit.maximum_original_percent is not None:
@@ -1025,7 +1044,9 @@ def review_with_refill(
                             and chapter_id not in chapter_permissions)):
                     continue
                 count = min(1 if mixed_book else 100, deficits[key])
-                original_count = original_capacity(key, count) if mixed_book else count
+                original_count = original_capacity(key, count) if (
+                    mixed_book or needs_reservation(key)
+                ) else count
                 if (mixed_book or len(sources) > 1) and (
                     key in exhausted_originals or not original_count
                 ):

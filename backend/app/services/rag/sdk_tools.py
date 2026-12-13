@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from threading import Lock
 from typing import Literal, TypedDict
 
 from agents import FunctionTool, function_tool
@@ -181,9 +182,16 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         started_new = True
         return True
 
+    submission_lock = Lock()
+
     @function_tool(failure_error_function=None)
-    async def request_questions(requirements: QuestionRequest) -> dict:
+    def request_questions(requirements: QuestionRequest) -> dict:
         """提交明确要求变更与有限计划；配额不符时返回反馈供当前规划 Agent 修正。"""
+        # The SDK offloads synchronous tools. Serialize changes to the pinned task and sources.
+        with submission_lock:
+            return submit(requirements)
+
+    def submit(requirements: QuestionRequest) -> dict:
         check()
         try:
             if select_task(requirements.task_action):
