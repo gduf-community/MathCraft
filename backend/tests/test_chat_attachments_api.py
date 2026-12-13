@@ -18,9 +18,9 @@ from sqlalchemy.orm import Session
 
 from app.api import chat
 from app.db import SessionLocal
-from app.models import ChatAttachment, ChatMessage, ChatRequest
+from app.models import AuthSession, ChatAttachment, ChatMessage, ChatRequest, ChatSession, User
 from app.models.base import new_id
-from app.services import chat_attachments
+from app.services import auth, chat_attachments
 from app.services.rag import chat_attachment_context, llm, qa
 from app.services.rag.llm import LLMError
 from test_generation_runs import resources as resources
@@ -390,6 +390,76 @@ def test_mode_switch_reuses_original_attachments_after_reopening_history(
     assert [message["role"] for message in reopened["messages"]] == [
         "user", "assistant", "assistant",
     ]
+
+
+@pytest.mark.parametrize("stage", ["upload", "extraction", "after_save"])
+@pytest.mark.parametrize("kind", ["all", "logout", "expired"])
+def test_revocation_during_attachment_turn_stops_late_writes(
+    client, teacher, resources, monkeypatch, tmp_path, stage, kind,
+):
+    monkeypatch.setattr(chat_attachments.settings, "chat_attachment_dir", str(tmp_path))
+    session_id, request_id = resources["session_id"], str(uuid4())
+
+    extracted = []
+    sid = auth.decode_access(teacher["Authorization"].split()[1])["sid"]
+
+    def revoke():
+        with SessionLocal.begin() as db:
+            if kind != "all":
+                login = db.get(AuthSession, sid)
+                if kind == "logout":
+                    login.status = "revoked"
+                else:
+                    login.expires_at = auth.now()
+                return
+            owner = db.get(User, resources["owner"])
+            auth.revoke_all(db, owner, owner.auth_version)
+
+    if stage == "upload":
+        parse = chat.MultiPartParser.parse
+
+        async def revoked_parse(parser):
+            form = await parse(parser)
+            await chat.run_in_threadpool(revoke)
+            return form
+
+        monkeypatch.setattr(chat.MultiPartParser, "parse", revoked_parse)
+    elif stage == "extraction":
+        extract = chat_attachments._extract_document
+
+        def revoked_extract(*args, **kwargs):
+            extracted.append(args[2])
+            revoke()
+            return extract(*args, **kwargs)
+
+        monkeypatch.setattr(chat_attachments, "_extract_document", revoked_extract)
+    else:
+        restore = chat._saved_attachment_input
+
+        def revoked_restore(db, *args, **kwargs):
+            revoke()
+            db.expire_all()
+            return restore(db, *args, **kwargs)
+
+        monkeypatch.setattr(chat, "_saved_attachment_input", revoked_restore)
+
+    files = [_markup(), _markup("second.md")] if stage == "extraction" else [_markup()]
+    response = _send(client, teacher, _session_url(resources), request_id, files)
+    if stage == "extraction":
+        assert extracted == ["参考.md"]
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"]["code"] == "SESSION_REVOKED"
+    saved = stage == "after_save"
+    with SessionLocal() as db:
+        assert db.get(ChatSession, session_id).run_status != "running"
+        request = db.get(ChatRequest, (session_id, request_id))
+        if stage == "upload":
+            assert request is None
+        else:
+            assert request.status == "failed" and request.execution_finished_at is not None
+        assert [row.role for row in db.query(ChatMessage)] == (["user"] if saved else [])
+        assert db.query(ChatAttachment).count() == int(saved)
+    assert any(path.is_file() for path in tmp_path.rglob("*")) == saved
 
 
 def test_delete_during_extraction_prevents_late_writeback(
