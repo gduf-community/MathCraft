@@ -88,6 +88,20 @@ def _rate_unit(result_unit: str, variable_unit: str) -> str:
     return numerator + "/" + denominators[0] if denominators else numerator
 
 
+def _check_rate(quote: str, meaning: str, rate: str, coefficient: Fraction) -> None:
+    """Require the quoted unit price or purchase quantity next to its own subject."""
+    subject = re.escape(meaning)
+    numerator, _, denominator = rate.partition("/")
+    amount = rf"(?<![\d./])({_NUMBER})\s*{re.escape(numerator)}"
+    if denominator:
+        pattern = rf"{subject}\s*每{re.escape(denominator)}\s*{amount}"
+    else:
+        pattern = rf"{amount}\s*{subject}"
+    matches = re.findall(pattern, quote)
+    if len(matches) != 1 or _number(matches[0]) != coefficient:
+        raise ValueError("无法将费率或数量与原句中的变量逐项对应")
+
+
 def _row(item: dict, variables: dict[str, dict], quote: str, *, target: bool) -> list[Fraction]:
     unit = _unit(item["unit"], quote)
     coefficients, rates = item["coefficients"], item["rates"]
@@ -104,11 +118,14 @@ def _row(item: dict, variables: dict[str, dict], quote: str, *, target: bool) ->
         if name in coefficients:
             if not coefficient:
                 raise ValueError
+            if target and variable["meaning"] not in quote:
+                raise ValueError("目标变量与设问不匹配")
             if variable["unit"] != unit:
                 rate = _rate_unit(unit, variable["unit"])
                 required_rates[name] = rate
                 if any(part != "1" and part not in quote for part in rate.split("/")):
                     raise ValueError
+                _check_rate(quote, variable["meaning"], rate, coefficient)
             if abs(coefficient) != 1 or name in required_rates:
                 used.add(abs(coefficient))
         row.append(coefficient)

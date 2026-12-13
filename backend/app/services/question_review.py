@@ -1985,6 +1985,20 @@ def _review_source_classification(
     return None
 
 
+_CORRECT_PREDICATE = r"(?:是|为|均|都|应|需|必须)*(?:正确|对的|成立|真)"
+_NON_EXACT_COUNT = re.compile(
+    r"至少|至多|不少于|不超过|最多|最少|以上|以下|以内|大于|小于|低于|高于|"
+    r"超过|起码|不止|不多于|大约|[≥≤<>]|"
+    r"[0-9一二两三四五六七八九十](?:个|项)?(?:到|至|或(?:者)?|[-~～—–－、/])"
+    r"[0-9一二两三四五六七八九十]"
+)
+_OPTION_WIDTH = re.compile(
+    r"(?<!\d)([2-8二三四五六七八])个?选项"
+    rf"(?!(?:不)?{_CORRECT_PREDICATE}|(?:为|是|均|都|应|需|必须|不)*"
+    r"(?:错误|错的|符合|满足|可选|应选|假))"
+)
+
+
 def _required_option_count(question: Question, params: GenerateParams, original: bool) -> int | None:
     """Resolve an explicit choice width for this type, or the four-option new-question default."""
     if original or question.type not in (QuestionType.single, QuestionType.multiple):
@@ -1995,7 +2009,13 @@ def _required_option_count(question: Question, params: GenerateParams, original:
             own, other = ("单选", "多选") if question.type == QuestionType.single else ("多选", "单选")
             if other in clause and own not in clause:
                 continue
-            for n in re.findall(r"(?<!\d)([2-8二三四五六七八])\s*个?\s*选项", clause.replace("两", "二")):
+            compact = re.sub(r"\s+", "", clause).replace("两", "二")
+            for match in _OPTION_WIDTH.finditer(compact):
+                if _NON_EXACT_COUNT.search(compact[:match.end()]) or re.match(
+                    r"以上|以下|以内", compact[match.end():],
+                ):
+                    return None
+                n = match[1]
                 counts.add(int(n) if n.isdecimal() else "〇一二三四五六七八".index(n))
     if counts:
         return counts.pop() if len(counts) == 1 else None
@@ -2004,9 +2024,32 @@ def _required_option_count(question: Question, params: GenerateParams, original:
     return None
 
 
+def _required_correct_count(question: Question, params: GenerateParams) -> int | None:
+    """Extract exact multi-select answer counts independently of the option width."""
+    if question.type != QuestionType.multiple:
+        return None
+    number = r"(?<!\d)([1-8一二三四五六七八])个?"
+    pattern = (
+        rf"{number}(?:(?:选项|项){_CORRECT_PREDICATE}|正确(?:的)?(?:选项|项))"
+        rf"|正确(?:的)?(?:选项|项)(?:数量|数)?(?:恰好|应)?(?:有|是|为|等于)?{number}"
+    )
+    counts: set[int] = set()
+    for constraint in params.constraints:
+        for clause in re.split(r"[，,；;。\n]", re.sub(r"\s+", "", constraint).replace("两", "二")):
+            if "单选" in clause and "多选" not in clause:
+                continue
+            if _NON_EXACT_COUNT.search(clause):
+                continue
+            for match in re.finditer(pattern, clause):
+                n = match[1] or match[2]
+                counts.add(int(n) if n.isdecimal() else "〇一二三四五六七八".index(n))
+    return counts.pop() if len(counts) == 1 else None
+
+
 def _lightweight_check(
     question: Question, cancel_check: Callable[[], None] | None,
     *, option_count: int | None, condition_evidence: dict | None = None,
+    correct_count: int | None = None,
 ) -> _Finding | None:
     """Check final fields and supported mathematics without calling a model."""
     check_cancellation(cancel_check)
@@ -2030,6 +2073,8 @@ def _lightweight_check(
                  else len(selected) == 1)
         if not valid or (question.type == QuestionType.judge and set(labels) != {"A", "B"}):
             return _Finding("选项不合格", "正确项数量与题型不一致。")
+        if correct_count is not None and len(selected) != correct_count:
+            return _Finding("选项不合格", f"要求恰有 {correct_count} 个正确选项，实际 {len(selected)} 个。")
     elif question.options:
         return _Finding("选项不合格", "该题型不应附带选项。")
     if question.type == QuestionType.proof and (witness := proof_counterexample(question.stem)):
@@ -2193,6 +2238,8 @@ def _final_ai_repair(
     question: Question, scope: str, api_key: str | None,
     cancel_check: Callable[[], None] | None, *, original: bool,
     option_count: int | None, detailed_analysis: bool,
+    correct_count: int | None = None,
+    count_constraints: tuple[str, ...] = (),
 ) -> tuple[Question | None, bool]:
     """Check and correct the finished question in one bounded model call."""
     instructions = (
@@ -2213,6 +2260,13 @@ def _final_ai_repair(
         instructions += "原题模式逐字保留题干和已有选项，只修正答案、解析及评分点。"
     if option_count is not None:
         instructions += f"选择题须有 {option_count} 个选项。"
+    if correct_count is not None:
+        instructions += f"多选题须恰有 {correct_count} 个正确选项，逐项核对数学依据。"
+    if count_constraints:
+        instructions += (
+            "按 countConstraints 中适用于当前题型的数量要求复核选项和答案标签。"
+            "区分总数和正确项数，保留上下限及范围，不把端点当作唯一允许值。"
+        )
     if detailed_analysis:
         instructions += _DETAILED_ANALYSIS_REQUIREMENTS
     try:
@@ -2221,6 +2275,7 @@ def _final_ai_repair(
             [{"role": "system", "content": instructions},
              {"role": "user", "content": json.dumps({
                  "scope": scope, "question": question.model_dump(),
+                 **({"countConstraints": count_constraints} if count_constraints else {}),
              }, ensure_ascii=False)}],
             api_key=api_key, thinking=True, max_tokens=6000, retries=0,
             budget_escalations=0, **cancellation_kwargs(cancel_check),
@@ -2255,6 +2310,8 @@ def _simplified_review(
     candidate: Question, scope: str, api_key: str | None,
     cancel_check: Callable[[], None] | None, *, original: bool,
     option_count: int | None, detailed_analysis: bool,
+    correct_count: int | None = None,
+    count_constraints: tuple[str, ...] = (),
 ) -> _CandidateResult:
     """Judge and solve, repair failures, then check and fix the final artifact once."""
     repaired = False
@@ -2292,7 +2349,7 @@ def _simplified_review(
         if finding is None:
             finding = _lightweight_check(
                 candidate, cancel_check, option_count=option_count,
-                condition_evidence=condition_evidence,
+                condition_evidence=condition_evidence, correct_count=correct_count,
             )
         stage.decision("passed" if finding is None else "rejected",
                        finding.reason if finding else None)
@@ -2319,6 +2376,7 @@ def _simplified_review(
         final, changed = _final_ai_repair(
             candidate, scope, api_key, cancel_check, original=original,
             option_count=option_count, detailed_analysis=detailed_analysis,
+            correct_count=correct_count, count_constraints=count_constraints,
         )
         stage.decision("passed" if final is not None else "rejected",
                        None if final is not None else "无法验证")
@@ -2328,7 +2386,7 @@ def _simplified_review(
     with trace.question_stage("lightweight_check", **_trace_fields(candidate, int(repaired))) as stage:
         finding = _lightweight_check(
             candidate, cancel_check, option_count=option_count,
-            condition_evidence=condition_evidence,
+            condition_evidence=condition_evidence, correct_count=correct_count,
         )
         stage.decision("passed" if finding is None else "rejected",
                        finding.reason if finding else None)
@@ -2402,6 +2460,13 @@ def _review_candidate(
         result = _simplified_review(
             candidate, scope, api_key, cancel_check, original=original,
             option_count=option_count, detailed_analysis=params.detailed_analysis,
+            correct_count=_required_correct_count(question, params),
+            count_constraints=tuple(
+                text for text in params.constraints
+                if question.type in (QuestionType.single, QuestionType.multiple)
+                and re.search(r"选项|正确项|项正确", text)
+                and _NON_EXACT_COUNT.search(re.sub(r"\s+", "", text))
+            ),
         )
         if result.question is None:
             return result

@@ -66,10 +66,23 @@ _NEUTRAL = re.compile(
 )
 
 
+def _mixed_fraction(match: re.Match[str]) -> str:
+    whole, numerator, denominator = map(int, match.groups())
+    if not whole or not 0 < numerator < denominator:
+        return match[0]
+    # The leading sign remains outside the entire improper fraction.
+    return str(whole + Fraction(numerator, denominator))
+
+
 def _clean(text: str) -> str:
     # Keep spaces between digits so distinct numeric tokens cannot become one number.
-    text = re.sub(r"\\(?:d?frac)\{(-?[0-9]+)\}\{([0-9]+)\}", r"\1/\2", text)
+    text = re.sub(
+        r"(?<![0-9./])([0-9]{1,18})\s*\\[dt]?frac\s*"
+        r"\{([0-9]{1,18})\}\s*\{([0-9]{1,18})\}(?![0-9./])",
+        _mixed_fraction, text,
+    )
     text = re.sub(r"\\[()]|\$", "", text)
+    text = re.sub(r"(?<![0-9])\\[dt]?frac\{(-?[0-9]+)\}\{([0-9]+)\}", r"\1/\2", text)
     text = re.sub(r"(?<=\d)\s+(?=\d)", "·", text)
     text = re.sub(r"\s+", "", text).replace("−", "-")
     text = re.sub(r"\\(?:left|right)(?=\\?[{}()])", "", text)

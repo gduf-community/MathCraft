@@ -21,6 +21,8 @@ _REAL_EMBED_TEXTS = question_review.embeddings.embed_texts
     ("new", ["每题设置 A、B、C、D 四个选项，并给出答案与解析。"], 4),
     ("new", [], 4),
     ("new", ["单选题四个选项，多选题五个选项"], 5),
+    ("new", ["多选题有三个选项正确"], 4),
+    ("new", ["多选题五个选项，其中有三个选项是正确的"], 5),
     ("original", ["每题四个选项"], None),
 ])
 def test_five_option_repair_reenters_choice_count_gate(monkeypatch, source, constraints, expected_count):
@@ -206,6 +208,52 @@ def _model_replies(monkeypatch, *, solve, repair=None, judgment=None, conditions
 
     monkeypatch.setattr(question_review, "_review_json", reply)
     return calls
+
+
+@pytest.mark.parametrize("constraint,labels,changed", [
+    ("多选题五个选项，其中有两个选项正确", "ABCDE", False),
+    ("多选题有两个选项是对的", "ABCD", False),
+    ("多选题有两个正确选项", "ABCD", True),
+    ("正确项数为2", "ABCD", True),
+])
+def test_correct_count_checked_after_solve_and_final_repair(monkeypatch, constraint, labels, changed):
+    options = [OptionItem(label=k, text=f"命题{k}") for k in labels]
+    q = Question(type="multiple", stem="判断给定命题", options=options, classification="innovative")
+    params = _candidate_params((q.type, q.difficulty))
+    params.constraints = [constraint]
+    fixed = q.model_copy(update={"answer": "AB", "analysis": "仅前两项正确"})
+    calls = _model_replies(
+        monkeypatch, solve=_solution("ABC", "三项正确"), repair=fixed.model_dump(),
+        final_repair=({"passed": False, "question": {"answer": "ABC", "analysis": "三项正确"}}
+                      if changed else {"passed": True}),
+    )
+    result = question_review._review_candidate(q, params, None, None)
+    assert [kind for kind, _ in calls] == ["judge", "solve", "repair", "final_repair"]
+    assert calls[-1][1]["question"]["answer"] == "AB"
+    if changed:
+        assert result.question is None and result.reason == "选项不合格"
+    else:
+        assert result.question is not None and result.question.answer == "AB"
+
+
+@pytest.mark.parametrize("constraint,answer", [
+    ("两到三个正确选项", "AB"),
+    ("正确项数为2至3个", "ABC"),
+    ("有2～3个选项是对的", "AB"),
+    ("至少两个正确选项", "ABC"),
+    ("至多三个正确选项", "AB"),
+    ("多选题四到五个选项，其中两个选项正确", "AB"),
+])
+def test_choice_ranges_reach_final_review_without_forcing_endpoint(monkeypatch, constraint, answer):
+    options = [OptionItem(label=k, text=f"命题{k}") for k in "ABCD"]
+    q = Question(type="multiple", stem="判断给定命题", options=options, classification="innovative")
+    params = _candidate_params((q.type, q.difficulty))
+    params.constraints = [constraint]
+    calls = _model_replies(monkeypatch, solve=_solution(answer, "逐项核验"))
+    result = question_review._review_candidate(q, params, None, None)
+    assert result.question is not None and result.question.answer == answer
+    assert [kind for kind, _ in calls] == ["judge", "solve", "final_repair"]
+    assert calls[-1][1]["countConstraints"] == [constraint]
 
 
 def _solution(answer, analysis, options=()):

@@ -16,6 +16,29 @@ def solve(rows, target, options=(), extra=""):
 
 
 class TestQuestionConditions(TestCase):
+    def test_signed_mixed_fractions_in_terms_and_options(self):
+        target = fact("term", "求第2项的值", index=2)
+        for sign in ("", "-", "+"):
+            expected = "-3/2" if sign == "-" else "3/2"
+            rows = [fact("progression", "等差数列"),
+                    fact("term", "首项为$" + sign + r"1\frac{1}{2}$", index=1, value=expected),
+                    fact("difference", "公差为0", value=0)]
+            options = ("$" + sign + r"1\dfrac{1}{2}$", "11/2", "-11/2")
+            result = solve(rows, target, options)
+            self.assertEqual((result.status, result.answer, result.indices),
+                             ("solved", expected, (0,)))
+
+    def test_invalid_mixed_fractions_do_not_merge_digits(self):
+        target = fact("term", "求第2项的值", index=2)
+        rows = [fact("progression", "等差数列"),
+                fact("sum", "前3项的和为33/2", index=3, value="33/2")]
+        self.assertEqual(solve(rows, target, (r"$\frac{11}{2}$",)).status, "solved")
+        for option in (r"$1\frac{2}{2}$", r"$1\dfrac{-1}{2}$", r"1$\frac{1}{2}$",
+                       r"$1\frac{1}{0}$", r"$1\frac{0}{2}$", r"$1\frac{3}{2}$"):
+            self.assertEqual(solve(rows, target, (option,)).status, "unsupported")
+        rows[1] = fact("sum", r"$S_{3}=3\frac{1}{2}$", index=3, value="31/2")
+        self.assertEqual(solve(rows, target).status, "unsupported")
+
     def test_theater_and_all_option_interpretations(self):
         stem = ("某剧场呈阶梯式座位排列，从第一排起各排座位数构成等差数列。"
                 "已知第 $3$ 排有 $26$ 个座位，第 $8$ 排有 $51$ 个座位。"

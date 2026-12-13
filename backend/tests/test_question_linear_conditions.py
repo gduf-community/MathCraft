@@ -31,6 +31,19 @@ def tickets():
 
 
 class LinearConditionTests(unittest.TestCase):
+    def test_ticket_rates_must_match_their_own_subjects(self):
+        stem, data = tickets()
+        row = data["equations"][1]
+        row.update(quote=row["quote"].replace("65元", "68元"), rhs=68)
+        stem = stem.replace("65元", "68元")
+        options = ("4张", "6张")
+        self.assertEqual(verify_linear_conditions(stem, options, data).indices, (1,))
+        data["target"]["coefficients"] = {"b": 1}
+        self.assertEqual(verify_linear_conditions(stem, options, data).status, "unsupported")
+        data["target"]["coefficients"] = {"a": 1}
+        row["coefficients"] = {"a": 5, "b": 8}
+        self.assertEqual(verify_linear_conditions(stem, options, data).status, "unsupported")
+
     def test_tickets_and_current_options(self):
         stem, data = tickets()
         result = verify_linear_conditions(stem, ("7张", "5张", "4张"), data)
