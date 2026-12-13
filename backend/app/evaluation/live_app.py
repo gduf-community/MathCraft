@@ -9,22 +9,20 @@ from typing import TextIO
 from uuid import uuid4
 
 import httpx
-from fastapi import Depends
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.db import SessionLocal, engine, get_db
-from app.deps import get_current_user
+from app.db import SessionLocal, engine
+from app.deps import get_token
 from app.evaluation.capture import capture_case
 from app.evaluation.live_manifest import LiveCase, LiveManifest
 from app.evaluation.schema import EvaluationCase
 from app.main import app
-from app.models import Document, User
+from app.models import AuthSession, Document, User
 from app.models.bank import DocumentChunk
 from app.models.base import new_id
 from app.schemas.api import ChatMessageResponse
-from app.services import banks, cache, run_events
+from app.services import auth, banks, cache, run_events
 
 
 class RunFailure(Exception):
@@ -54,19 +52,20 @@ def _teacher_bank() -> Iterator[str]:
         db.add(teacher)
         db.flush()
         bank_id = banks.create_bank(db, teacher, "离线评估").id
-    teacher_id = teacher.id
+        access, _, _ = auth.create_session(db, teacher, teacher.auth_version)
+        login = db.get(AuthSession, auth.decode_access(access)["sid"])
+        assert login is not None
+        db.expunge(login)
+        db.commit()
 
-    def isolated_teacher(db: Session = Depends(get_db)) -> User:
-        user = db.get(User, teacher_id)
-        if user is None:
-            raise RunFailure("EVAL_TEACHER_MISSING")
-        return user
+    def isolated_token() -> str:
+        return auth.encode_access(login)
 
-    app.dependency_overrides[get_current_user] = isolated_teacher
+    app.dependency_overrides[get_token] = isolated_token
     try:
         yield bank_id
     finally:
-        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_token, None)
 
 
 async def _ingest(client: httpx.AsyncClient, bank_id: str, path: Path) -> str:

@@ -3,11 +3,14 @@
 import asyncio
 import json
 from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from app.config import settings
+from app.evaluation import live
 from app.evaluation.capture import capture_delivery
 from app.evaluation.live_app import _capture, replay
 from app.evaluation.live_manifest import LiveManifest
@@ -15,6 +18,77 @@ from app.evaluation.run_summary import summarize_run, summarize_stages
 from app.evaluation.schema import EvaluationDataset
 from app.evaluation.scoring import evaluate
 from app.schemas.question import Question
+
+
+@pytest.fixture
+def live_cli(tmp_path, monkeypatch):
+    paper = tmp_path / "paper.md"
+    paper.write_text("数学", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "approved_data": "public", "documents": {"paper": paper.name},
+        "cases": [{"id": "search", "kind": "retrieval", "document": "paper", "message": "数学"}],
+    }), encoding="utf-8")
+    env = {
+        "MATHCRAFT_EVAL_REDIS_URL": "redis://redis.invalid/0",
+        "MATHCRAFT_EVAL_SILICONFLOW_API_KEY": "fake-eval-key",
+        "DEEPSEEK_BASE_URL": "https://ordinary.invalid",
+        "DeepSeek_Base_URL": "https://mixed.invalid",
+        "siliconflow_base_url": "https://ordinary.invalid/v1",
+    }
+    monkeypatch.setattr(live, "os", SimpleNamespace(environ=env))
+    monkeypatch.setattr(live, "sys", SimpleNamespace(modules={}))
+    monkeypatch.setattr(live, "app", SimpleNamespace())
+    return env, ["--manifest", str(manifest), "--output-dir", str(tmp_path / "run"),
+                 "--capture-only"]
+
+
+@pytest.mark.parametrize(("overrides", "deepseek", "siliconflow"), [
+    ({}, "https://api.deepseek.com", "https://api.siliconflow.cn/v1"),
+    ({"MATHCRAFT_EVAL_DEEPSEEK_BASE_URL": "https://chat.invalid:8443/v1/"},
+     "https://chat.invalid:8443/v1", "https://api.siliconflow.cn/v1"),
+    ({"MATHCRAFT_EVAL_SILICONFLOW_BASE_URL": "https://embedding.invalid/api/"},
+     "https://api.deepseek.com", "https://embedding.invalid/api"),
+])
+def test_live_urls_are_isolated_before_migrations(
+    live_cli, monkeypatch, overrides, deepseek, siliconflow,
+):
+    env, args = live_cli
+    env.update(overrides)
+
+    def stop_at_migration(*args):
+        assert env["DEEPSEEK_BASE_URL"] == deepseek
+        assert env["SILICONFLOW_BASE_URL"] == siliconflow
+        assert "DeepSeek_Base_URL" not in env and "siliconflow_base_url" not in env
+        raise SystemExit(77)
+
+    monkeypatch.setattr(live.command, "upgrade", stop_at_migration)
+    with pytest.raises(SystemExit) as exc:
+        live.main(args)
+    assert exc.value.code == 77
+
+
+@pytest.mark.parametrize("provider", ["DEEPSEEK", "SILICONFLOW"])
+@pytest.mark.parametrize("invalid", [
+    "", "relative", "ftp://fake.invalid", "https://fake.invalid:70000",
+    "https://user:fake@fake.invalid", "https://fake.invalid/?private", "https://fake.invalid/#x",
+    "https://fake.invalid:0", "https://bad host.invalid", "https://fake.invalid\\path",
+])
+def test_live_rejects_invalid_url_before_setup(
+    live_cli, monkeypatch, tmp_path, capsys, provider, invalid,
+):
+    env, args = live_cli
+    name = f"MATHCRAFT_EVAL_{provider}_BASE_URL"
+    env[name] = invalid
+    initialize = Mock()
+    monkeypatch.setattr(live, "_initialize", initialize)
+    with pytest.raises(SystemExit) as exc:
+        live.main(args)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert name in error and (not invalid or invalid not in error)
+    initialize.assert_not_called()
+    assert not (tmp_path / "run").exists()
 
 
 @pytest.mark.parametrize("delivery_turn", [1, 2])

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
 import sys
 from collections.abc import Sequence
 from hashlib import sha256
@@ -21,16 +22,47 @@ from app.evaluation.live_manifest import LiveManifest
 from app.evaluation.run_summary import summarize_run, summarize_stages
 from app.evaluation.schema import EvaluationCase, EvaluationDataset
 from app.evaluation.scoring import evaluate
+from app.schemas.rag_settings import ServiceFields
 
 _BACKEND = Path(__file__).resolve().parents[2]
+_DEFAULT_URLS = {
+    "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+    "SILICONFLOW_BASE_URL": "https://api.siliconflow.cn/v1",
+}
 
 
-def _initialize(workspace: Path, provider_key: str, mineru_token: str, redis_url: str) -> None:
+def _provider_urls() -> dict[str, str]:
+    urls = {}
+    for name, default in _DEFAULT_URLS.items():
+        override = f"MATHCRAFT_EVAL_{name}"
+        value = os.environ.get(override, default)
+        try:
+            normalized = ServiceFields.service_url(value)
+            parts = urlsplit(normalized)
+            if (not value.isprintable() or "\\" in value or parts.netloc.endswith(":")
+                    or parts.port == 0):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"invalid evaluation service URL in {override}") from None
+        urls[name] = normalized
+    return urls
+
+
+def _initialize(
+    workspace: Path, provider_key: str, mineru_token: str, redis_url: str,
+    provider_urls: dict[str, str],
+) -> None:
     if "app.config" in sys.modules or "app.local_secrets" in sys.modules:
         raise RuntimeError("live evaluation requires a fresh Python process")
     workspace.mkdir()
+    # Settings folds environment names to lowercase even on case-sensitive systems.
+    for name in tuple(os.environ):
+        if name.upper() in provider_urls:
+            del os.environ[name]
     os.environ.update({
+        **provider_urls,
         "APP_ENV": "test",
+        "AUTH_JWT_SECRET": secrets.token_urlsafe(48),
         "DEV_ACCOUNTS_ENABLED": "false",
         "DATABASE_URL": f"sqlite:///{(workspace / 'eval.db').as_posix()}",
         "REDIS_URL": redis_url,
@@ -95,6 +127,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError:
         parser.error("unable to read manifest or resolve input paths")
 
+    try:
+        provider_urls = _provider_urls()
+    except ValueError as exc:
+        parser.error(str(exc))
     provider_key = os.environ.get("MATHCRAFT_EVAL_SILICONFLOW_API_KEY", "").strip()
     redis_url = os.environ.get("MATHCRAFT_EVAL_REDIS_URL", "").strip()
     try:
@@ -129,7 +165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _initialize(
             output / "workspace", provider_key,
-            os.environ.get("MATHCRAFT_EVAL_MINERU_TOKEN", "").strip(), redis_url,
+            os.environ.get("MATHCRAFT_EVAL_MINERU_TOKEN", "").strip(), redis_url, provider_urls,
         )
         from app.evaluation.live_app import replay
 

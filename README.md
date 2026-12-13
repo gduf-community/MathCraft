@@ -218,6 +218,8 @@ Agent 对话支持上传 PDF、DOCX、Markdown 和 PNG、JPEG、WebP 图片。�
 
 ### 可选离线评估
 
+[真实链路评估](docs/operations/运维后台运行手册.md#运行真实链路评估)默认连接 DeepSeek 和 SiliconFlow 官方地址。仅可通过进程变量 `MATHCRAFT_EVAL_DEEPSEEK_BASE_URL`、`MATHCRAFT_EVAL_SILICONFLOW_BASE_URL` 分别覆盖，普通后端地址配置不生效。
+
 可选 `eval` extra 锁定 DeepEval 4.3.7，支持知识答疑、出题、Agent 执行轨迹和多轮对话评估。获准样本可做工具调用的确定性比较，语义指标需显式指定 OpenAI 裁判。采集、评分与数据边界见[运维后台运行手册](docs/operations/运维后台运行手册.md#运行离线评估)。
 
 ## 开发检查
