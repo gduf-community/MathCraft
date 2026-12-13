@@ -18,6 +18,20 @@ def _matrix_latex(match: re.Match[str]) -> str:
     return "[" + ",".join("[" + ",".join(row) + "]" for row in rows) + "]"
 
 
+def _mixed_number(match: re.Match[str]) -> str:
+    whole, numerator, denominator = match.groups()
+    prefix = match.string[:match.start()].rstrip()
+    if prefix.endswith(("^", "_")):
+        return match[0]
+    if prefix.endswith((".", "/")) or max(map(len, match.groups())) > 24:
+        raise Unsupported
+    if not numerator.isdigit() or not denominator.isdigit():
+        raise Unsupported
+    if not int(whole) or not 0 < int(numerator) < int(denominator):
+        raise Unsupported
+    return f"({whole}+({numerator}/{denominator}))"
+
+
 def normalize(text: str) -> str:
     """Normalize the supported LaTeX and Unicode forms to plain notation."""
     text = text.translate(_FULL_WIDTH).strip().removesuffix("。").strip()
@@ -25,7 +39,7 @@ def normalize(text: str) -> str:
     text = re.sub(r"\$\$([^$]+)\$\$|\$([^$]+)\$", lambda m: m[1] or m[2], text)
     text = re.sub(r"\\\((.*?)\\\)|\\\[(.*?)\\\]", lambda m: m[1] or m[2] or "", text)
     text = re.sub(r"\\begin\{([bp]?matrix)\}(.*?)\\end\{\1\}", _matrix_latex, text, flags=re.S)
-    text = _IGNORED_LATEX.sub("", text)
+    text = _IGNORED_LATEX.sub(" ", text)
     text = re.sub(r"\\(?:mathrm|text)\{d\}", "d", text)
     text = re.sub(r"\\(?:cdot|times)(?![A-Za-z])|[×·]", "*", text)
     text = re.sub(r"\\div(?![A-Za-z])|÷", "/", text)
@@ -37,6 +51,11 @@ def normalize(text: str) -> str:
     text = text.replace("−", "-").replace("√", "sqrt").replace("π", "pi")
     text = re.sub(r"\\(?:dfrac|tfrac)(?![A-Za-z])", lambda _: r"\frac", text)
     text = re.sub(r"\^\{\s*([+-]?[0-9]+)\s*\}", r"^(\1)", text)
+    text = re.sub(
+        r"(?<![0-9])([0-9]+)\s*\\frac\s*\{\s*([+-]?[0-9]+)\s*\}\s*"
+        r"\{\s*([+-]?[0-9]+)\s*\}",
+        _mixed_number, text,
+    )
     for _ in range(8):
         changed = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"((\1)/(\2))", text)
         changed = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", changed)
@@ -51,8 +70,8 @@ _FUNCTION_STEM = re.compile(
     rf"(?:\s*在\s*({_VAR})\s*=\s*(.*?)\s*处)?\s*的(导数(?:值)?|(?:函?数)?值)"
 )
 _INTEGRAL_STEM = re.compile(
-    rf"int\s*(?:_\s*(\{{[^{{}}]+\}}|[+-]?[0-9]+)\s*"
-    rf"\^\s*(\{{[^{{}}]+\}}|\([+-]?[0-9]+\)|[+-]?[0-9]+))?\s*(.+?)\s*d\s*({_VAR})"
+    rf"int\s*(?:_\s*(\{{[^{{}}]+\}}|[0-9])\s*"
+    rf"\^\s*(\{{[^{{}}]+\}}|\([+-]?[0-9]+\)|[0-9](?![0-9.])))?\s*(.+?)\s*d\s*({_VAR})"
 )
 _MATRIX_OPERATIONS = {
     "行列式": "det", "秩": "rank", "逆矩阵": "inverse", "转置": "transpose",

@@ -14,6 +14,14 @@ from app.services.generation_cancellation import GenerationCanceled
     [
         ("计算 $0.1+0.2$ 的值。", "3/10", "3/10"),
         ("计算 $2³$ 的值。", "8", "8"),
+        (r"计算 $2\frac{1}{3}+1$", r"3\tfrac{1}{3}", "10/3"),
+        (r"计算 $-2\,\dfrac{1}{3}$", r"-2\frac{1}{3}", "-7/3"),
+        (r"计算 $2\cdot\frac{1}{3}+2(3)$", "20/3", "20/3"),
+        (r"化简 $2\frac{x}{3}$", "2*x/3", "2*x/3"),
+        (r"计算 $\int_0^1\,2x\,dx$", "1", "1"),
+        (r"计算 $\int_{-2}^{12}2x\,dx$", "140", "140"),
+        (r"计算 $\int_0^1\frac{x}{2}\,dx$", "1/4", "1/4"),
+        (r"计算 $\int_0^1\,\frac{1}{2}\,dx$", "1/2", "1/2"),
         ("已知 $f(x)=x^2+1$，求 $f(2)$ 的值。", "5", "5"),
         (r"化简 $\frac{x^{2}+1}{x^2+1}$。", "1", "1"),
         ("求函数 $y=x^2$ 的导数。", "2x", "2*x"),
@@ -53,6 +61,11 @@ def test_exact_operation_families(stem: str, answer: str, expected: str) -> None
         "solve (x-1)/(x-1)=1",
         "solve x+y=2",
         "1/2(3)",
+        r"2\frac{3}{2}",
+        r"2\frac{-1}{3}",
+        r"2\frac{1}{0}",
+        r"\int_0^12x\,dx",
+        r"\int_12^3 x\,dx",
         "2 3",
         "(9^12)^200",
         "limit(((x+1)^12)^12,x,1)",
@@ -62,6 +75,18 @@ def test_exact_operation_families(stem: str, answer: str, expected: str) -> None
 )
 def test_unsupported_stems_fail_closed(stem: str) -> None:
     assert _process(stem, None, []) == {"status": "unsupported"}
+
+
+def test_plus_minus_preserves_expression_scope() -> None:
+    result = _process("solve x^2-2x-3=0", "x=±2+1", [
+        r"1\pm2", "±(2+1)", r"\frac{2\pm4}{2}", "{3,-1}",
+    ])
+    assert result["status"] == "solved"
+    assert result["answer_matches"] is True
+    assert result["true_option_indices"] == [0, 2, 3]
+    assert _process("solve x^2=9", "±2+1", [])["answer_matches"] is False
+    assert _process("solve x^2=9", "±2±1", [])["status"] == "unsupported"
+    assert _process("solve x^2=9", "±-3", [])["status"] == "unsupported"
 
 
 @pytest.mark.usefixtures("symbolic_result_budget")

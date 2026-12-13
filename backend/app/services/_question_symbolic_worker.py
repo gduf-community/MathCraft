@@ -426,9 +426,10 @@ def _root_answer(text: str, x: sp.Symbol) -> tuple[sp.Expr, ...]:
     roots = []
     for part in split_arguments(text.replace("或", ","), ",;"):
         value = re.sub(rf"^{x.name}(?:_(?:[1-4]|\{{[1-4]\}}))?\s*=\s*", "", part)
-        if value.startswith("±"):
-            positive = _number(value[1:])
-            roots.extend((-positive, positive))
+        if "±" in value:
+            if value.count("±") != 1 or re.search(r"[+-]\s*±|±\s*[+-]", value):
+                raise Unsupported
+            roots.extend(_number(value.replace("±", sign)) for sign in ("+", "-"))
         else:
             roots.append(_number(value))
     return tuple(roots)
