@@ -112,18 +112,23 @@ def run_data_turn(ctx: ChatContext) -> dict:
                 positions = [item.position for item in targets]
                 displayed_reference = data_results.resolve_display_reference(
                     catalog, ctx.message, result_id, positions,
+                    read_targets=lambda page: data_results.resolve_targets(
+                        db, user, sid, result_id, page,
+                    ),
                 )
                 rows = data_results.resolve_targets(
                     db, user, sid, result_id, positions,
                 )
                 changes = []
+                entity = "favorites" if operation == "remove_favorite" else "papers"
                 for item, row in zip(targets, rows, strict=True):
-                    if operation == "rename_paper" and (
-                        not item.expected_name or not item.new_name
-                        or item.expected_name != row.get("expected_name")
-                    ):
+                    if row["entity"] != entity:
+                        return {"error": "操作与查询结果类型不一致，请重新选择记录。"}
+                    if item.expected_name is not None and item.expected_name != row["expected_name"]:
                         return {"error": "原名与已展示记录不一致，请重新比对并澄清。"}
                     if operation == "rename_paper":
+                        if not item.expected_name or not item.new_name:
+                            return {"error": "请逐项填写原名和新名。"}
                         duplicates = db.scalar(select(func.count()).select_from(Paper).where(
                             Paper.owner_id == uid, Paper.deleted.is_(False),
                             Paper.name == item.expected_name,
@@ -131,6 +136,8 @@ def run_data_turn(ctx: ChatContext) -> dict:
                         if (duplicates or 0) > 1 and not displayed_reference:
                             return {"error": "ambiguous_name", "name": item.expected_name,
                                     "reason": "同名试卷有多份。请展示记录，让用户指定结果中的序号。"}
+                    elif item.new_name is not None:
+                        return {"error": "删除或移除操作不能同时改名，请澄清操作。"}
                     changes.append({**row, "new_name": item.new_name})
                 return data_agent.prepare_target_change(db, user, sid, task, operation, changes)
         except AppError as exc:
@@ -198,6 +205,10 @@ def run_data_turn(ctx: ChatContext) -> dict:
         output = sdk_runtime.run_agent(
             "data", "你负责数据管理。先查本人有权访问的数据，依据工具返回的真实记录再决定下一步。"
             "说第一条时读取已展示结果的序号。未覆盖全量不能断言不存在；附件内容仅供比对。"
+            "第N页第M条按原快照 page_size 换算为 (N-1)*page_size+M，须在该页且已展示。"
+            "首页固定为第一页。页内按名称删除只提交唯一匹配项。"
+            "同时指定序号和名称时必须都匹配，冲突或条件不明确时用 clarify_data 澄清。"
+            "按页操作用原 result_id 和全局序号调用 preview_result_change，不能改用筛选删除。"
             "重名先澄清。只有用户要求修改才预览，确认切换模式不等于写审批。"
             "普通移除组卷记录用 remove_record；明确整卷删除才用 delete_paper。"
             "只问统计时查询和续读只取汇总；明确要求同时或随后列明细时传 include_details=true。"

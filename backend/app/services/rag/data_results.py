@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -342,6 +343,19 @@ _JOIN = re.compile(r"(?:以及|并且|还有|加上|和|及|与|跟|、|,)+")
 _PRIOR = re.compile(r"刚才|刚刚|上次|上回|上轮|上页|上一(?:次|轮|页|条|个)|之前|先前|前面|上面|上述|前述|方才|已展示|已显示|已列出")
 _DEICTIC = re.compile(rf"[这那](?:些|几|{_NUMBER})?{_UNIT}|[这那]些(?:结果|记录|试卷|收藏)")
 _REFERENCE_ID = re.compile(r"(?<![A-Za-z0-9_])res_[A-Za-z0-9_]+")
+_PAGE_REFERENCE = re.compile(
+    rf"(?:首|第(?P<number>{_NUMBER})|(?:当前|本|这|那|上|下|前|后|最后)一?)页"
+)
+_PAGE_PAPER_NAME = re.compile(
+    rf"\s*(?:中|里)?的?(?:第(?P<ordinal>{_NUMBER}){_UNIT}的?)?"
+    r"\s*(?:名为|名称为|名字是|名称是|叫做|叫)\s*(?P<name>.+?)\s*的试卷[。！!]*\s*"
+)
+_PAGE_ACTION = re.compile(r"(?:请|帮我|把|将|整卷|删除|移除|取消收藏|清空|的|刚才|显示|展示|[，,])*")
+_PAGE_SUBJECT = re.compile(r"(?:的|试卷|组卷记录|记录|收藏|题目|结果|整卷|删除|移除|取消收藏|[。！!，,])*")
+_WHOLE_PAGE = re.compile(
+    r"(?:请|帮我|把|将|整卷|删除|移除|取消收藏|清空|全部|所有|都|的|中|里|上|"
+    r"试卷|组卷记录|记录|收藏|题目|结果|[。！!，,])+"
+)
 _ATTACHMENT_ROW = re.compile(
     rf"(?:附件|名单|表格|文件)(?:里|内|中|上|的)*(?:第|前){_NUMBER}{_UNIT}"
 )
@@ -369,14 +383,18 @@ def _reference_error() -> AppError:
 
 def resolve_display_reference(
     recent_catalog: list[dict], message: str, result_id: str | None, positions: list[int],
+    *, read_targets: Callable[[list[int]], list[dict]] | None = None,
 ) -> bool:
     """Validate a user's reference against committed displays; False permits ordinary matching."""
     text = "".join(unicodedata.normalize("NFKC", message).split())
     ids = _REFERENCE_ID.findall(text)
     text = re.sub(r"(?:刚才|刚刚|之前)(?:上传|发来|发送|提供)的?(?=附件|名单|文件)", "", text)
-    text = _ATTACHMENT_ROW.sub("", text)
+    text, attachment_rows = _ATTACHMENT_ROW.subn("", text)
     text = re.sub(rf"首({_UNIT})", r"第一\1", text)
-    prior = _PRIOR.search(text)
+    pages = list(_PAGE_REFERENCE.finditer(text))
+    if pages and attachment_rows:
+        raise _reference_error()
+    prior = bool(_PRIOR.search(text) or pages)
     selectors = list(_SELECTOR.finditer(text))
     if not (ids or prior or _DEICTIC.search(text) or selectors):
         return False
@@ -393,14 +411,54 @@ def resolve_display_reference(
             raise _reference_error()
     entry = matches[0]
     shown = entry["last_shown_positions"]
+    if pages:
+        size = entry.get("page_size")
+        stored = entry.get("stored_count")
+        if (len(pages) != 1 or type(size) is not int or not 1 <= size <= PAGE_MAX
+                or type(stored) is not int or stored < 1):
+            raise _reference_error()
+        page = pages[0]
+        if not _PAGE_ACTION.fullmatch(_REFERENCE_ID.sub("", text[:page.start()])):
+            raise _reference_error()
+        if page[0] == "首页" or page["number"]:
+            number = 1 if page[0] == "首页" else _ordinal_number(page["number"])
+            start = (number - 1) * size
+            if not 0 <= start < stored:
+                raise _reference_error()
+            shown = list(range(start + 1, min(start + size, stored) + 1))
+        elif (page[0] not in {"当前页", "本页", "这页", "这一页"}
+              or not shown or (shown[0] - 1) % size
+              or shown != list(range(shown[0], min(shown[0] + size, stored + 1)))):
+            raise _reference_error()
     if not shown or re.search(r"不要|除了|排除|以外|之外|倒数|到第|至第|任选|任意一|其中一|选一", text):
         raise _reference_error()
 
     # Enumerations and ranges without repeated units must not silently select a subset.
     if re.search(rf"{_NUMBER}(?:{_UNIT})?[、,和及与至到~-]{_NUMBER}", text):
         raise _reference_error()
-    if selectors:
+    named = _PAGE_PAPER_NAME.fullmatch(message.partition("页")[2]) if pages else None
+    if named:
+        if named["ordinal"]:
+            ordinal = _ordinal_number(named["ordinal"])
+            if not 1 <= ordinal <= len(shown):
+                raise _reference_error()
+            shown = [shown[ordinal - 1]]
+        if (read_targets is None or len(positions) != 1 or positions[0] not in shown
+                or not set(shown).issubset(entry["shown_positions"])):
+            raise _reference_error()
+        wanted = [
+            row["position"] for row in read_targets(shown)
+            if row["entity"] == "papers" and row["expected_name"] == named["name"]
+        ]
+    elif selectors:
         start, end = selectors[0].start(), selectors[-1].end()
+        if pages and (
+            not re.fullmatch(r"(?:中|里|上)?的?", text[pages[0].end():start])
+            or not _PAGE_SUBJECT.fullmatch(_REFERENCE_ID.sub("", text[end:]))
+        ):
+            raise _reference_error()
+        if not pages and re.search(r"(?<!改)名为|名称|名字是|叫做|叫", text):
+            raise _reference_error()
         if (re.search(r"(?:以及|还有|和|与|或|跟|、|到|至)$", text[:start])
                 or re.match(r"(?:以及|还有|和|与|或|跟|、|到|至|加上|及)", text[end:])):
             raise _reference_error()
@@ -425,14 +483,19 @@ def resolve_display_reference(
                 wanted.extend(shown[-number:])
         wanted = list(dict.fromkeys(wanted))
     else:
+        if pages:
+            remainder = text[:pages[0].start()] + text[pages[0].end():]
+            remainder = _COUNT.sub("", _REFERENCE_ID.sub("", remainder), count=1)
+            if remainder and not _WHOLE_PAGE.fullmatch(remainder):
+                raise _reference_error()
         count_match = _COUNT.search(text)
         if count_match:
             if _ordinal_number(count_match[1]) != len(shown):
                 raise _reference_error()
-        elif len(shown) != 1 and not re.search(r"全部|所有|都|每一|逐项|这些|那些", text):
+        elif not pages and len(shown) != 1 and not re.search(r"全部|所有|都|每一|逐项|这些|那些", text):
             raise _reference_error()
         wanted = shown
-    if positions != wanted:
+    if positions != wanted or (pages and not set(wanted).issubset(entry["shown_positions"])):
         raise _reference_error()
     return True
 

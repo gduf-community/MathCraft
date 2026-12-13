@@ -64,6 +64,77 @@ def test_combined_reference_requires_both_ends_in_display_order():
     assert resolve_display_reference(catalog, "刚才最后一条和第一条", "res_page", [2, 4])
 
 
+def test_page_delete_requires_the_published_page_not_a_new_selection():
+    page = {**entry("res_page", [1, 2, 3, 4], [3, 4]), "page_size": 2, "stored_count": 5}
+    assert resolve_display_reference([page], "删除这一页", "res_page", [3, 4])
+    assert resolve_display_reference([page], "删除本页第一条", "res_page", [3])
+    for message, rid, positions in [
+        ("删除这一页", None, []), ("删除当前页", "res_page", [1, 2]),
+        ("删除上一页全部", "res_page", [3, 4]), ("删除下一页第一条", "res_page", [3]),
+        ("删除第1页第一条", "res_page", [3]), ("删除第3页第一条", "res_page", [5]),
+        ("删除第1页第三条", "res_page", [3]), ("删除第0页第一条", "res_page", [1]),
+    ]:
+        with pytest.raises(AppError) as exc:
+            resolve_display_reference([page], message, rid, positions)
+        assert exc.value.code == "DATA_DISPLAY_REFERENCE"
+    combined = {**page, "last_shown_positions": [1, 2, 3, 4]}
+    with pytest.raises(AppError):
+        resolve_display_reference([combined], "删除本页全部", "res_page", [1, 2, 3, 4])
+
+
+def test_numbered_page_uses_snapshot_offsets_and_only_previously_shown_targets():
+    page = {**entry("res_page", [2, 3, 4, 5], [3, 4]), "page_size": 2, "stored_count": 5}
+    for message, wanted in [
+        ("删除第1页第2条", [2]), ("删除第二页第一条", [3]), ("删除第３页第１条", [5]),
+        ("删除第二页", [3, 4]), ("删除首页第二条", [2]),
+    ]:
+        assert resolve_display_reference([page], message, "res_page", wanted)
+        with pytest.raises(AppError):
+            resolve_display_reference([page], message, None, [])
+    for message, wrong in [
+        ("删除首页第二条", [4]), ("删除首页第一条", [1]),
+        ("删除第1页", [1, 2]), ("删除第1页第1条", [1]), ("删除第3页第2条", [6]),
+        ("删除第4页第1条", [7]), ("删除第1页第2条和第2页第1条", [2, 3]),
+    ]:
+        with pytest.raises(AppError):
+            resolve_display_reference([page], message, "res_page", wrong)
+
+
+def test_named_page_delete_requires_one_exact_match_and_never_expands_to_whole_page():
+    page = {**entry("res_page", [1, 2], [1, 2]), "page_size": 2, "stored_count": 2}
+    rows = [{"position": n, "expected_name": name, "entity": "papers"}
+            for n, name in enumerate(["A卷", "B卷"], 1)]
+
+    def resolve(message, positions):
+        return resolve_display_reference(
+            [page], message, "res_page", positions,
+            read_targets=lambda indices: [rows[n - 1] for n in indices],
+        )
+
+    message = "删除本页名为A卷的试卷"
+    assert resolve(message, [1])
+    assert resolve("删除本页第一条名为A卷的试卷", [1])
+    assert resolve("删除首页第2条名称为B卷的试卷", [2])
+    assert resolve("删除本页全部试卷", [1, 2])
+    for text, wrong in [
+        (message, [1, 2]), (message, [2]), ("删除本页名为C卷的试卷", [1]),
+        ("删除本页名为A 卷的试卷", [1]),
+        ("删除本页名称包含A的试卷", [1, 2]), ("删除本页的A卷", [1, 2]),
+        ("删除本页第一条名为B卷的试卷", [1]), ("删除本页第一条名为B卷的试卷", [2]),
+        ("删除本页第一条名为B卷的试卷", [1, 2]),
+        ("删除本页第二条名称包含A的试卷", [2]), ("删除本页已发布的第一条", [1]),
+        ("删除本页前两条名为A卷的试卷", [1, 2]), ("删除本页第三条名为A卷的试卷", [1]),
+        ("删除本页名为A卷的第二条", [2]), ("删除第一条名为B卷的试卷", [1]),
+        ("删除本页两条中的一条", [1, 2]), ("按附件第一行删除本页第一条", [1]),
+    ]:
+        with pytest.raises(AppError) as exc:
+            resolve(text, wrong)
+        assert exc.value.code == "DATA_DISPLAY_REFERENCE"
+    rows[1]["expected_name"] = "A卷"
+    with pytest.raises(AppError):
+        resolve(message, [1])
+
+
 @pytest.mark.parametrize("message", [
     "刚才第一条和剩下的某一条都改名",
     "刚才某一条和最后一条都改名",

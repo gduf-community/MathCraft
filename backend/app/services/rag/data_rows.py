@@ -203,7 +203,7 @@ def collect_rows(
                 "raw": {"paper": paper.name, "student": student.display_name,
                         "status": attempt.status, "score": attempt.score},
                 "cells": {"学生": student.display_name, "试卷": paper.name,
-                          "状态": "已交卷" if attempt.status == "submitted" else "作答中",
+                          "状态": _STATUS_LABELS["attempts"].get(attempt.status, "未知状态"),
                           "得分": attempt.score if attempt.score is not None else "—",
                           "总分": attempt.total_score},
             })

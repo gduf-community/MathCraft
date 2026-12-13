@@ -73,6 +73,104 @@ def test_read_long_single_block_markdown_through_data_tool(
     assert response.json()["reply"] == "已读到名单末项，请确认原名。"
 
 
+@pytest.mark.parametrize("request_text", ["整卷删除第1页第2条", "整卷删除首页第二条"])
+def test_delete_from_previous_page_checks_name_and_freezes_global_position(
+    client, teacher, db, resources, monkeypatch, sdk_model, request_text,
+):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    papers = [Paper(id=new_id("p"), name=name, owner_id=resources["owner"], closed=True)
+              for name in ("A卷", "B卷", "C卷", "D卷")]
+    db.add_all(papers)
+    db.commit()
+    selected = {}
+
+    def next_page(call):
+        page, = json.loads(call.input[-1]["content"])["prior_results"]
+        assert page["last_shown_positions"] == [1, 2]
+        selected["result_id"] = page["result_id"]
+        return {**selected, "offset": 2}
+
+    def wrong_name(call):
+        page, = json.loads(call.input[-1]["content"])["prior_results"]
+        assert page["last_shown_positions"] == [3, 4]
+        assert page["shown_positions"] == [1, 2, 3, 4]
+        return {**selected, "operation": "delete_paper",
+                "targets": [{"position": 2, "expected_name": "D卷"}]}
+
+    def retry(call):
+        assert "原名" in _feedback(call)["error"]
+        return {**selected, "operation": "delete_paper",
+                "targets": [{"position": 2, "expected_name": "B卷"}]}
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [
+            {"entity": "papers", "selection": {"order_by": "name", "limit": 2}},
+        ]}),
+        ("finish_data", lambda _: {"result_ids": []}),
+        ("read_result_page", next_page), ("finish_data", lambda _: {"result_ids": []}),
+        ("preview_result_change", wrong_name), ("preview_result_change", retry),
+    ])
+    url = f"/api/chat/sessions/{resources['session_id']}/messages"
+    for message in ("查询试卷，每页两份", "展示第二页", request_text):
+        response = client.post(url, headers=teacher, json={"mode": "data", "message": message})
+        assert response.status_code == 200, response.text
+    target, = response.json()["confirm"]["targets"]
+    assert (target["id"], target["expected_name"]) == (papers[1].id, "B卷")
+    db.expire_all()
+    assert not any(paper.deleted for paper in papers)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_named_page_delete_checks_all_conditions_before_preview(
+    client, teacher, db, resources, monkeypatch, sdk_model, conflict,
+):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {"intent": "data", "confidence": "high"})
+    papers = [Paper(id=new_id("p"), name=name, owner_id=resources["owner"], closed=True)
+              for name in ("A卷", "B卷")]
+    db.add_all(papers)
+    db.commit()
+    selected = {"operation": "delete_paper"}
+
+    def whole_page(call):
+        page, = json.loads(call.input[-1]["content"])["prior_results"]
+        selected["result_id"] = page["result_id"]
+        return {**selected, "targets": [{"position": 1}, {"position": 2}]}
+
+    def only_named(call):
+        assert _feedback(call)["error"] == "DATA_DISPLAY_REFERENCE"
+        return {**selected, "targets": [{"position": 1}]}
+
+    def clarify(call):
+        assert _feedback(call)["error"] == "DATA_DISPLAY_REFERENCE"
+        return {"question": "第一条是A卷，请核对序号和试卷名。"}
+
+    steps = [
+        ("query_data", lambda _: {"queries": [
+            {"entity": "papers", "selection": {"order_by": "name", "limit": 2}},
+        ]}),
+        ("finish_data", lambda _: {"result_ids": []}),
+        ("preview_result_change", whole_page), ("preview_result_change", only_named),
+    ]
+    if conflict:
+        steps.append(("clarify_data", clarify))
+    _script(sdk_model, monkeypatch, steps)
+    url = f"/api/chat/sessions/{resources['session_id']}/messages"
+    request_text = "删除本页第一条名为B卷的试卷" if conflict else "删除本页名为A卷的试卷"
+    for message in ("查询我的试卷", request_text):
+        response = client.post(url, headers=teacher, json={"mode": "data", "message": message})
+        assert response.status_code == 200, response.text
+    if conflict:
+        assert response.json()["confirm"] is None
+        assert "请核对序号和试卷名" in response.json()["reply"]
+        return
+    target, = response.json()["confirm"]["targets"]
+    assert target["id"] == papers[0].id
+
+
 def test_attachment_query_pagination_and_later_rename(
     client, teacher, db, resources, monkeypatch, sdk_model,
 ):

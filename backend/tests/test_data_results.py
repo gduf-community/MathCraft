@@ -9,7 +9,7 @@ from sqlalchemy import event, select
 from app.db import SessionLocal
 from app.errors import AppError
 from app.models import BankMember, ChatSession, DataResult, Favorite, FavoriteGroup, Paper, User
-from app.models import SpaceMember, StudySpace
+from app.models import PaperAttempt, SpaceMember, StudySpace
 from app.models.base import utcnow
 from app.services.rag import data_results as results
 from app.services.rag.data_rows import target_version
@@ -224,6 +224,26 @@ def test_favorite_version_and_full_precision_decimal_payload(db, scope, monkeypa
     results.publish_results(db, sid, user.id, "original", drafts)
     db.commit()
     assert results.resolve_targets(db, user, sid, rid, [1])[0]["cells"] == {"得分": str(score)}
+
+
+def test_grading_filter_and_detail_agree_until_submission(db, scope):
+    owner, sid = scope
+    student = db.scalar(select(User).where(User.account == "student"))
+    db.add(StudySpace(id="space", code="SP12345678", creator_id=owner.id, capacity=10, name="课堂"))
+    db.flush()
+    attempt = PaperAttempt(id="grading-row", paper_id="paper-0", space_id="space",
+                           student_id=student.id, total_score=100, status="grading")
+    db.add(attempt)
+    db.commit()
+    page = results.query(db, owner, sid, "original", {
+        "entity": "attempts", "filters": [{"field": "status", "op": "eq", "value": "grading"}],
+    })
+    cells = page["items"][0]["cells"]
+    assert cells["状态"] == page["filter_label"] == "批改中"
+    assert cells["得分"] == "—"
+    attempt.status, attempt.score = "submitted", 80
+    db.commit()
+    denied("DATA_RESULT_CHANGED", results.read_page, db, owner, sid, page["result_id"], 0)
 
 
 def test_revoked_space_membership_blocks_stale_targets_while_chat_remains_accessible(db, scope):
