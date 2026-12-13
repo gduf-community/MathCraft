@@ -78,3 +78,7 @@ SDK 工具注册由当前模式及服务器授权决定。历史和摘要以对�
 - [DeepSeek Harness 工具结果裁剪](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/compaction/compaction-tool-result-pruner)
 - [Pi 上下文压缩](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)
 - [OpenAI Agents SDK 0.20.0 RunConfig](https://github.com/openai/openai-agents-python/blob/v0.20.0/src/agents/run_config.py)
+
+### 图片请求压缩验收
+
+按会话渲染结果与 SDK 准备后输入的边界保留额外的 PDF 证据。压缩只重建会话部分，固定证据不计入可压缩历史。当前请求把历史、文字和上传图片放在同一条消息时，压缩后旧历史应消失，原页、当前图片及文件名各保留一次，顺序不变。无法确认输入边界时跳过重建，继续执行硬预算校验。

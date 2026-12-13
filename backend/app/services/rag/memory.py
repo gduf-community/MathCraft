@@ -125,7 +125,12 @@ def bind_conversation_input(
         runtime: llm.LlmRuntime, budget: context_budget.ContextBudget,
         original: list[TResponseInputItem], excess: int,
     ) -> list[TResponseInputItem] | None:
-        fixed = render([])
+        # PDF preparation prepends evidence after the conversation renderer has run.
+        boundary = len(original) - len(initial)
+        if boundary < 0 or original[boundary:] != initial:
+            return None
+        evidence = original[:boundary]
+        fixed = [*evidence, *render([])]
         history_estimate = max(
             0, context_budget.estimate_value_tokens(original)
             - context_budget.estimate_value_tokens(fixed),
@@ -133,7 +138,7 @@ def bind_conversation_input(
         if history_estimate == 0:
             return None
         target = max(0, history_estimate - excess - 128)
-        projected = render(history.fit(runtime, budget, target, compact=True))
+        projected = [*evidence, *render(history.fit(runtime, budget, target, compact=True))]
         if context_budget.estimate_value_tokens(projected) >= context_budget.estimate_value_tokens(original):
             return None
         return projected

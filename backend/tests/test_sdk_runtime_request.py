@@ -890,3 +890,45 @@ def test_compaction_preserves_prepared_pdf_evidence_in_api_payload(
     assert result == ({"ok": True} if json_mode else "OK")
     assert len(prepared) == len(fitted) == 1
     assert len(calls) == (3 if provider_overflow else 2)
+
+
+def test_compaction_keeps_pdf_and_current_upload_once(wire, monkeypatch, pdf_context):
+    page = "data:image/png;base64,fixture-page"
+    upload = "data:image/png;base64,fixture-upload"
+    evidence = sdk_runtime.user_input("PDF evidence", [page])
+
+    def prepare(name, instructions, inputs, tools):
+        return instructions, [evidence, *inputs], tools
+
+    def fit(runtime, budget, target, *, compact):
+        return memory.ConversationHistory(
+            [], summary="summary", fit=fit, check_access=lambda: None,
+        )
+
+    def render(recent):
+        text = json.dumps({"history": recent, "summary": getattr(recent, "summary", ""),
+                           "request": "current request"})
+        return [sdk_runtime.user_input(text, [upload], image_filenames=("exercise.png",))]
+
+    history = memory.ConversationHistory(
+        [{"role": "user", "text": "obsolete " * 8000}], summary="",
+        fit=fit, check_access=lambda: None,
+    )
+    monkeypatch.setattr(pdf_context, "prepare_agent", prepare)
+    monkeypatch.setattr(sdk_runtime.context_budget, "window_for", lambda *_: (
+        sdk_runtime.context_budget.ContextBudget(24000, 24000, 10000, 12000)
+    ))
+
+    def handler(request, body):
+        sent = json.dumps(body["messages"], ensure_ascii=False)
+        assert "obsolete" not in sent
+        assert sent.index(page) < sent.index(upload)
+        for value in (page, upload, "current request", "exercise.png"):
+            assert sent.count(value) == 1
+        return _completion(body["model"], text="OK")
+
+    wire(handler)
+    with memory.bind_conversation_input("fixture", history, render) as inputs:
+        assert sdk_runtime.run_agent(
+            "fixture", "Answer", inputs, _user_key(_OFFICIAL), [],
+        ) == "OK"

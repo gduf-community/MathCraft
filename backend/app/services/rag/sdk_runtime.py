@@ -200,7 +200,6 @@ class _ModelInputFilter:
         self.original = (
             ItemHelpers.input_to_new_input_list(_project_tool_images(inputs)) if compact else []
         )
-        self.protected_prefix = self._image_evidence_prefix(self.original)
         self.replacement: list[TResponseInputItem] | None = None
         self.overhead = 0
         self.last_estimate = 0
@@ -243,24 +242,6 @@ class _ModelInputFilter:
     def _matches_prefix(items: list[TResponseInputItem], prefix: list[TResponseInputItem]) -> bool:
         return bool(prefix) and items[:len(prefix)] == prefix
 
-    @staticmethod
-    def _image_evidence_prefix(items: list[TResponseInputItem]) -> list[TResponseInputItem]:
-        """Keep prepared image evidence when a history callback rebuilds only conversation input."""
-        end = 0
-        for item in items:
-            content = item.get("content")
-            if item.get("role") != "user" or not isinstance(content, list) or not any(
-                part.get("type") == "input_image" for part in content
-            ):
-                break
-            end += 1
-        return deepcopy(items[:end])
-
-    def _with_protected_evidence(self, replacement: list[TResponseInputItem]) -> list[TResponseInputItem]:
-        if not self.protected_prefix or self._matches_prefix(replacement, self.protected_prefix):
-            return replacement
-        return [*deepcopy(self.protected_prefix), *replacement]
-
     def _fit(
         self, items: list[TResponseInputItem], prefix: list[TResponseInputItem], target: int,
     ) -> list[TResponseInputItem]:
@@ -278,7 +259,6 @@ class _ModelInputFilter:
             )
             check_cancellation(self.cancel_check)
             if replacement:
-                replacement = self._with_protected_evidence(replacement)
                 shorter = prefix_cost - context_budget.estimate_value_tokens(replacement)
                 shorter -= len(replacement)
                 if shorter > 0:
