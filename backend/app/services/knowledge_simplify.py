@@ -13,6 +13,7 @@ import time
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Callable, NamedTuple
 
 import openai
@@ -167,7 +168,7 @@ _TOC_PROMPT = (
     '"toc_brief": ["第1章 函数与极限", "  1.1 映射与函数"]}\n'
     "要求：\n"
     "1. title 保留原书编号与名称；points 为三级知识点标题，保持原书措辞与顺序。\n"
-    "2. 只依据 OCR 文本提取，不要凭记忆补全；目录页若不完整，提取能看到的最大范围。\n"
+    "2. 只依据 OCR 文本提取，不要凭记忆补全；缺少节或知识点时对应数组留空，不补造标题。\n"
 )
 
 
@@ -197,7 +198,7 @@ def _normalize_toc(data) -> dict:
             st = _clean_heading(str(s.get("title") or ""))
             if st and not _is_chapter_end_heading(st):
                 secs.append({"title": st, "points": points})
-        if title and secs:
+        if title and not _is_chapter_end_heading(title) and not is_contents_title(title):
             clean.append({"title": title, "sections": secs})
     return {"chapters": clean}
 
@@ -213,7 +214,7 @@ def _parse_toc(toc_md: str, *, api_key: str | None = None) -> tuple[dict, dict]:
         usage = _add_usage(usage, u)
         data = _normalize_toc(data)
         chapters = data.get("chapters") or []
-        if chapters and any(c.get("sections") for c in chapters):
+        if chapters:
             return data, usage
     return {}, usage
 
@@ -314,7 +315,7 @@ _CHAPTER_END_HEADING = re.compile(
     r"(?:(?:本章|第[\d零〇一二三四五六七八九十百]+章)?"
     r"(?:总?习题|课后(?:习题|练习|自测)|补充题|复习题|自测题|思考题|"
     r"(?:习题|练习)?参考答案|答案与提示)|本章(?:小结|总结|回顾)|章末小结)"
-    r"(?:[（(]?[\d零〇一二三四五六七八九十百]+[）)]?)?[:：]?"
+    r"(?:[（(]?[\d零〇一二三四五六七八九十百]+(?:[-－—–−.．]\d+)*[）)]?)?[:：]?"
 )
 _PLACEHOLDER = re.compile(
     r"未(?:能)?(?:定位|检索|找到|生成|识别|提取|提供)|暂无|没有(?:对应|检索到|可用|相关)"
@@ -324,6 +325,9 @@ _PLACEHOLDER = re.compile(
 _NAVIGATION_ENTRY = re.compile(
     r"^(?:[-*+]\s+)?(?:第\s*[\d一二三四五六七八九十百]+\s*[章节篇]|§\s*\d+|\d+(?:[.．]\d+)+)"
     r"\s*\S.{0,65}\s+\d{1,4}$"
+)
+_NUMBERED_CHAPTER = re.compile(
+    r"第\s*[\d零〇一二两三四五六七八九十百]+\s*章[^。；，：？！=]{0,60}"
 )
 _BARE_NUMBERED_TITLE = re.compile(
     r"^(?:[-*+]\s+)?\**第\s*[\d零〇一二三四五六七八九十百]+\s*[章节篇]"
@@ -402,17 +406,23 @@ def _is_chapter_end_heading(title: str) -> bool:
     return bool(_CHAPTER_END_HEADING.fullmatch(_heading_key(title)))
 
 
-def _section_end(corpus: str, span: _TitleSpan, upper_bound: int) -> int:
-    """遇到同级或更高的章末内容标题时提前结束小节。"""
+def _section_end(
+    corpus: str, span: _TitleSpan, upper_bound: int, *, whole_chapter: bool = False,
+) -> int:
+    """在独立习题标题或同级及更高的章末标题前停止取材。"""
     section_heading = _MARKDOWN_HEADING.match(corpus[span.start:span.end].partition("\n")[0])
     section_level = len(section_heading[0].strip()) if section_heading else 2
     for line in _OCR_LINE.finditer(corpus, span.end, upper_bound):
         text = line[0].strip()
         heading = _MARKDOWN_HEADING.match(text)
-        if heading and len(heading[0].strip()) <= section_level:
-            title = _MARKDOWN_HEADING_END.sub("", text[heading.end():])
-            if _is_chapter_end_heading(title):
-                return line.start()
+        title = _MARKDOWN_HEADING_END.sub("", text[heading.end():]) if heading else text
+        if whole_chapter and _NUMBERED_CHAPTER.fullmatch(title):
+            return line.start()
+        if _is_chapter_end_heading(title) and (
+            whole_chapter or not heading or len(heading[0].strip()) <= section_level
+            or _heading_key(title).startswith("习题")
+        ):
+            return line.start()
     return upper_bound
 
 
@@ -589,7 +599,27 @@ def _attach_section_slices(
            in zip(ordered_explicit, ordered_explicit[1:])):
         raise SimplifyContentError("explicit chapter starts contradict table of contents order")
     chapter_spans.update(explicit_spans)
+    boundaries = sorted(chapter_starts | {span.start for span in explicit_spans.values()})
+    reliable = set(explicit_spans)
+    for ci, key in enumerate(chapter_keys):
+        if ci in reliable or chapter_keys.count(key) != 1:
+            continue
+        if any(section.get("points") for section in chapters[ci]["sections"]):
+            continue
+        candidates = []
+        for span in spans.get(key, []):
+            if not span.markdown and not _NUMBERED_CHAPTER.fullmatch(key):
+                continue
+            pos = bisect_right(boundaries, span.start)
+            stop = boundaries[pos] if pos < len(boundaries) else len(corpus)
+            if has_effective_content(corpus[span.end:stop]):
+                candidates.append(span)
+        if len(candidates) == 1:
+            reliable.add(ci)
+            chapter_spans[ci] = candidates[0]
     ordered_chapters = sorted((span, ci) for ci, span in chapter_spans.items())
+    if [ci for _, ci in ordered_chapters] != sorted(chapter_spans):
+        reliable.clear()
 
     for chapter in chapters:
         for section in chapter["sections"]:
@@ -615,7 +645,20 @@ def _attach_section_slices(
             else:
                 missing.append(si)
 
-        summary_end = _section_end(corpus, located[-1][1], end) if located else end
+        summary_end = _section_end(
+            corpus, located[-1][1] if located else chapter_span, end, whole_chapter=not located,
+        )
+        if not located and ci in reliable and not any(s.get("points") for s in sections):
+            if ci + 1 < len(chapters) and (
+                index + 1 == len(ordered_chapters) or ordered_chapters[index + 1][1] != ci + 1
+            ):
+                continue
+            if has_effective_content(corpus[chapter_span.end:summary_end]):
+                chapters[ci]["sections"] = [{
+                    "title": chapters[ci]["title"], "_whole_chapter": True,
+                    "_slice": [chapter_span.start, summary_end],
+                }]
+            continue
         for si in missing:
             fused = _keyword_fallback(
                 corpus, chapter_span.end, summary_end, sections[si].get("points") or [],
@@ -638,10 +681,12 @@ SECTION_BATCH = 4
 BATCH_INPUT_LIMIT = 64000
 # 并发概括的批次数：DeepSeek 侧限流由 _chat_text 的退避重试兜底
 LLM_CONCURRENCY = 4
+_SUMMARY_SLOTS = BoundedSemaphore(LLM_CONCURRENCY)
+_BATCH_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
 
 
 def _section_parts(section: dict, corpus: str) -> list[dict]:
-    """把长小节按正文顺序拆开，优先在段落或换行处分段。"""
+    """把长小节按正文顺序拆开，优先在标题前分段，再找段落或换行。"""
     bounds = section.get("_slice")
     if not bounds:
         return []
@@ -650,6 +695,12 @@ def _section_parts(section: dict, corpus: str) -> list[dict]:
     while end - start > SECTION_SLICE_LIMIT:
         limit = start + SECTION_SLICE_LIMIT
         search_start = limit - SECTION_SLICE_LIMIT // 4
+        headings = _BATCH_HEADING.finditer(corpus, start + 1, limit + 1)
+        stop = max((m.start() for m in headings), default=start)
+        if stop > start and has_effective_content(corpus[start:stop]):
+            parts.append({**section, "_slice": [start, stop]})
+            start = stop
+            continue
         boundary = corpus.rfind("\n\n", search_start, limit)
         if boundary < 0:
             boundary = corpus.rfind("\n", search_start, limit)
@@ -703,9 +754,10 @@ def _summarize_batch(chapter: dict, sections: list[dict], corpus: str,
         chapter=chapter["title"], toc_json=toc_json, chapter_input=batch_input)
     prompt += ("\n\n注意：本次只写目录中列出的这几节，节标题逐个用 ### 输出，"
                "不要遗漏任何一节，也不要补写其他节。")
-    md, usage = _chat_text(
-        [{"role": "user", "content": prompt}], api_key=api_key,
-    )
+    with _SUMMARY_SLOTS:
+        md, usage = _chat_text(
+            [{"role": "user", "content": prompt}], api_key=api_key,
+        )
     return sanitize_chapter(md), usage
 
 
@@ -750,12 +802,12 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     }
     _attach_section_slices(toc, corpus, explicit_chapter_starts=explicit_chapter_starts)
 
+    chapters = [chapter for chapter in chapters if chapter["sections"]]
+
     # 按批并发概括：每批 4 节，结果按章序拼装，兼顾速度与不截断
     tasks: list[tuple[int, int, dict, list[dict]]] = []
     chapter_totals = [0] * len(chapters)
     for ci, chapter in enumerate(chapters):
-        if not chapter["sections"]:
-            raise SimplifyContentError("chapter contains no sections")
         for si, section in enumerate(chapter["sections"]):
             bounds = section.get("_slice")
             if not bounds or not has_effective_content(corpus[slice(*bounds)]):
@@ -822,12 +874,14 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
 
     lines = [f"# 《{Path(source_name).stem}》知识点简化版", "",
              "> 根据 OCR 正文按原书章、节自动归纳。"
-             "目录仅含一、二级标题，三级知识点作为正文小节，"
+             "目录仅列原书可用的章、节标题，"
              "保留定义、适用条件、关键结论、方法步骤和必要公式。", "", "## 目录", ""]
     for c in chapters:
         title = (c.get("title") or "").strip().lstrip("*- ").strip()
         lines.append(f"- **{title}**")
         for s in c.get("sections") or []:
+            if s.get("_whole_chapter"):
+                continue
             st = (s.get("title") or "").strip().lstrip("*- ").strip()
             lines.append(f"  - {st}")
     paragraphs = markdown_paragraphs("\n".join(lines))
@@ -836,7 +890,8 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     for ci, chapter in enumerate(chapters):
         paragraphs.append(f"## {chapter['title']}")
         for section in chapter["sections"]:
-            paragraphs.append(f"### {section['title']}")
+            if not section.get("_whole_chapter"):
+                paragraphs.append(f"### {section['title']}")
             if not section["_slice"]:
                 paragraphs.append("（本节未检索到原文片段）")
                 continue

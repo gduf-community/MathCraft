@@ -1,6 +1,8 @@
 """扫描教材简化的章节覆盖回归。"""
 
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock
 
 import pytest
 
@@ -241,3 +243,112 @@ def test_recovered_chapter_starts_reject_conflicting_boundaries(starts):
             toc, "\n## § 1 引言\n\n多项式定义。\n\n## § 1 引言\n\n行列式定义。",
             explicit_chapter_starts=starts,
         )
+
+
+@pytest.mark.parametrize("exercise", ["#### 习题1-1", "习 题 1 － 1"])
+def test_numbered_exercise_stops_source_until_next_section(monkeypatch, exercise):
+    chapter = "第一章 函数"
+    titles = ["1.1 定义", "习题1-1", "1.2 性质"]
+    toc = {"chapters": [{"title": chapter, "sections": [{"title": t} for t in titles]}]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+    source = "\n\n".join((
+        f"## {chapter}", "### 1.1 定义", "详见习题1-1。", "函数定义。", exercise,
+        "题目内容。", "### 1.2 性质", "函数性质。",
+    ))
+
+    def summarize(messages, **kwargs):
+        prompt = messages[-1]["content"]
+        assert "题目内容" not in prompt and "函数定义。" in prompt and "函数性质。" in prompt
+        return "### 1.1 定义\n\n函数定义。\n\n### 1.2 性质\n\n函数性质。", {}
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    ranges = {}
+    markdown, _ = simplify.build_simplified_markdown(source, source_ranges=ranges)
+    assert "习题1-1" not in markdown
+    assert set(ranges.values()) == {(2, 4), (7, 8)}
+
+
+def test_chapter_only_and_unmatched_sections_use_bounded_chapter_text(monkeypatch):
+    first, second = "第一章 函数", "第二章 极限"
+    toc = {"chapters": [
+        {"title": first}, {"title": second, "sections": [{"title": "未定位节"}]},
+    ]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+    source = "\n\n".join((
+        "# 目录\n第一章 函数 …… 1\n第二章 极限 …… 3", f"## {first}", "函数定义。",
+        "### 习题1-1", "题目内容。", f"## {second}", "极限定义。", "## 第三章 导数", "导数定义。",
+    ))
+
+    def summarize(messages, **kwargs):
+        body = messages[-1]["content"].split("\n\n正文：\n")[1]
+        assert "题目内容" not in body and "导数定义" not in body and "……" not in body
+        assert ("函数定义" in body) != ("极限定义" in body)
+        title, fact = (first, "函数定义。") if "函数定义" in body else (second, "极限定义。")
+        return f"### {title}\n\n{fact}", {}
+
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    ranges = {}
+    markdown, _ = simplify.build_simplified_markdown(source, source_ranges=ranges)
+    assert "### " not in markdown and "未定位节" not in markdown
+    assert f"## {first}\n\n函数定义。\n\n## {second}\n\n极限定义。" in markdown
+    assert list(ranges.values()) == [(2, 3), (6, 7)]
+
+
+@pytest.mark.parametrize("source", [
+    "# 目录\n第一章 函数 …… 1\n\n未分章的原文。",
+    "## 第一章 函数\n\n一处正文。\n\n## 第一章 函数\n\n另一处正文。",
+])
+def test_uncertain_chapter_never_summarizes_entire_source(monkeypatch, source):
+    toc = {"chapters": [{"title": "第一章 函数"}]}
+    monkeypatch.setattr(simplify, "_chat_json", lambda *args, **kwargs: (toc, {}))
+    monkeypatch.setattr(simplify, "_chat_text", lambda *a, **kw: pytest.fail("无可靠章界"))
+    with pytest.raises(simplify.SimplifyContentError):
+        simplify.build_simplified_markdown(source)
+
+
+def test_long_section_prefers_heading_over_later_paragraph(monkeypatch):
+    monkeypatch.setattr(simplify, "SECTION_SLICE_LIMIT", 50)
+    first = "### 定义\n\n" + "甲" * 20 + "\n\n"
+    second = "#### 性质\n\n" + "乙" * 8 + "\n\n" + "丙" * 20
+    source = first + second
+    chapter = {"sections": [{"title": "定义", "_slice": [0, len(source)]}]}
+    batches = simplify._plan_batches(chapter, source)
+    assert [source[slice(*batch[0]["_slice"])] for batch in batches] == [first, second]
+
+
+def test_concurrent_documents_share_summary_limit(monkeypatch):
+    title = "第一章 函数"
+    toc = {"chapters": [{"title": title}]}
+    ready = Barrier(6)
+    full, overflow, release = Event(), Event(), Event()
+    lock = Lock()
+    active = 0
+
+    def parse(*args, **kwargs):
+        ready.wait(timeout=5)
+        return toc, {}
+
+    def summarize(*args, **kwargs):
+        nonlocal active
+        with lock:
+            active += 1
+            if active == 4:
+                full.set()
+            if active > 4:
+                overflow.set()
+        assert release.wait(5)
+        with lock:
+            active -= 1
+        return f"### {title}\n\n函数定义。", {}
+
+    monkeypatch.setattr(simplify, "_chat_json", parse)
+    monkeypatch.setattr(simplify, "_chat_text", summarize)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = [pool.submit(simplify.build_simplified_markdown, f"## {title}\n\n函数定义。")
+                for _ in range(6)]
+        try:
+            assert full.wait(5)
+            assert not overflow.wait(0.2)
+        finally:
+            release.set()
+        assert all("函数定义。" in job.result()[0] for job in jobs)
