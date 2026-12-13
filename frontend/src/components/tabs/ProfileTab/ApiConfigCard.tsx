@@ -3,7 +3,7 @@
  * 供眼睛图标在本机回显；服务端接口只返回掩码，不回传完整凭据。 */
 import { Eraser, HelpCircle, Info, Loader2, Save } from 'lucide-react'
 import { Eye, EyeOff } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { saveModelSettings, testDeepSeek, testMinerU } from '../../../api/backend'
 import { useAuth } from '../../../store/AuthContext'
 import { useApp } from '../../../store/AppContext'
@@ -46,7 +46,7 @@ interface ApiKeyRowProps {
   masked: string | null
   saving: boolean
   testing: boolean
-  onSave: (value: string) => Promise<void>
+  onSave: (value: string) => Promise<boolean>
   onTest: (value?: string) => Promise<void>
 }
 
@@ -71,7 +71,8 @@ function ApiKeyRow({ label, placeholder, hint, service, configured, masked, savi
 
   const save = () => {
     if (busy || !dirty) return
-    void onSave(trimmed).then(() => {
+    void onSave(trimmed).then((saved) => {
+      if (!saved) return
       writeStoredKey(userId, service, trimmed)
       setFullKey(trimmed)
       setDraft('')
@@ -192,20 +193,24 @@ function ApiKeyRow({ label, placeholder, hint, service, configured, masked, savi
 export function ApiConfigCard() {
   const { modelSettings, refreshModelSettings, showToast } = useApp()
   const [busy, setBusy] = useState<Busy>(null)
-  const [baseUrl, setBaseUrl] = useState('')
-  const [baseUrlDraft, setBaseUrlDraft] = useState('')
+  const baseUrl = modelSettings?.deepseek_base_url ?? ''
+  const [baseUrlDraft, setBaseUrlDraft] = useState<string>()
+  const draftUrl = baseUrlDraft?.trim()
 
   const save = async (service: Service, value: string) => {
-    if (busy) return
+    if (busy) return false
     setBusy(`${service}-save`)
     try {
       await saveModelSettings(service === 'deepseek'
-        ? { deepseek_api_key: value, ...(baseUrlDraft.trim() ? { deepseek_base_url: baseUrlDraft.trim() } : {}) }
+        ? { deepseek_api_key: value, deepseek_base_url: draftUrl }
         : { mineru_token: value })
       await refreshModelSettings()
+      if (service === 'deepseek') setBaseUrlDraft(undefined)
       showToast(service === 'deepseek' ? '校内 DeepSeek Key 已保存' : 'OCR-MinerU Key 已保存', 'success')
+      return true
     } catch (error) {
       showToast(error instanceof Error ? error.message : '保存失败，请重试', 'error')
+      return false
     } finally {
       setBusy(null)
     }
@@ -215,7 +220,7 @@ export function ApiConfigCard() {
     if (busy) return
     setBusy(`${service}-test`)
     try {
-      if (service === 'deepseek') await testDeepSeek(value, baseUrlDraft.trim() || baseUrl || undefined)
+      if (service === 'deepseek') await testDeepSeek(value, draftUrl)
       else await testMinerU(value)
       showToast(service === 'deepseek'
         ? '校内 DeepSeek 连接成功'
@@ -229,21 +234,13 @@ export function ApiConfigCard() {
 
   const loading = modelSettings === null
 
-  useEffect(() => {
-    if (modelSettings) {
-      const savedBaseUrl = modelSettings.deepseek_base_url ?? ''
-      setBaseUrl(savedBaseUrl)
-      setBaseUrlDraft(savedBaseUrl)
-    }
-  }, [modelSettings])
-
   const saveBaseUrl = async () => {
-    if (busy) return
+    if (busy || draftUrl === undefined) return
     setBusy('base-url-save')
     try {
-      await saveModelSettings({ deepseek_base_url: baseUrlDraft.trim() })
-      setBaseUrl(baseUrlDraft.trim())
+      await saveModelSettings({ deepseek_base_url: draftUrl })
       await refreshModelSettings()
+      setBaseUrlDraft(undefined)
       showToast('DeepSeek Base URL 已保存', 'success')
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Base URL 保存失败，请检查地址', 'error')
@@ -273,7 +270,7 @@ export function ApiConfigCard() {
               </label>
               <input
                 id="deepseek-base-url"
-                value={baseUrlDraft}
+                value={baseUrlDraft ?? baseUrl}
                 onChange={(event) => setBaseUrlDraft(event.target.value)}
                 placeholder="https://api.deepseek.com/v1"
                 autoComplete="url"
@@ -283,7 +280,7 @@ export function ApiConfigCard() {
               <button
                 type="button"
                 onClick={() => void saveBaseUrl()}
-                disabled={busy !== null || baseUrlDraft.trim() === baseUrl}
+                disabled={busy !== null || draftUrl === undefined || draftUrl === baseUrl}
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-primary px-3.5 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#1a5fe6] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {busy === 'base-url-save' ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}

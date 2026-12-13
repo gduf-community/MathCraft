@@ -8,6 +8,8 @@
 
 模型凭据使用 `/api/users/me/model-settings`，知识库资料使用 `/api/banks`；旧 `/api/settings` 与 `/api/knowledge-bases` 不属于当前后端契约。平台模型与检索通过管理员专用 `/api/admin/rag-settings` 维护；嵌入模型或地址变更先保存待应用值，另行提交重建后才切换，使用方法见 [设置拆分与保存反馈设计](design/设置拆分与保存反馈设计.md)。配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，权限、完成情况及验收边界见 [知识库模块说明](design/知识库模块说明.md) 和[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。
 
+`PUT /api/users/me/model-settings` 和 `POST /api/users/me/model-settings/test-deepseek` 省略 `deepseek_base_url` 或传入 `null` 时沿用已保存的个人地址。空字符串或全空白表示使用平台默认地址。测试仅对本次请求生效，保存时才清除个人地址。
+
 `GET /api/health/live` 返回进程存活状态。`GET /api/health/ready` 检查数据库、Redis 和 Chroma，任一失败返回 `503`。`GET /api/health` 保留诊断响应，依赖故障使用固定状态。
 
 个人 DeepSeek 连接测试与出题任务进度仅返回固定脱敏错误提示。个人模型设置的 `mineru_using_default` 仅在未配置个人 Token 且服务端默认 Token 存在时为真，不代表凭据已通过鉴权；两者均缺失时连接测试返回 `400 MINERU_TOKEN_MISSING`，不发起外部请求。检索使用文档已发布的内容来源，`hybrid` 只融合向量与稀疏结果，`hybrid_rerank` 另行调用重排。修复与验收记录见[设置设计](design/设置拆分与保存反馈设计.md#模型配置与检索审查修复2026-11-14)。

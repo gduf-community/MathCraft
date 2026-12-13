@@ -1026,7 +1026,7 @@ export async function testDeepSeek(key?: string, baseUrl?: string): Promise<void
     method: 'POST',
     body: JSON.stringify({
       ...(key ? { deepseek_api_key: key } : {}),
-      ...(baseUrl ? { deepseek_base_url: baseUrl } : {}),
+      deepseek_base_url: baseUrl,
     }),
   })
 }

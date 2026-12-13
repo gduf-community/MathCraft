@@ -12105,7 +12105,8 @@
                 "type": "null"
               }
             ],
-            "title": "Deepseek Base Url"
+            "title": "Deepseek Base Url",
+            "description": "省略或 null 保留个人地址，空字符串或纯空白清除个人地址并恢复平台默认地址。"
           },
           "mineru_token": {
             "anyOf": [
@@ -12251,7 +12252,8 @@
                 "type": "null"
               }
             ],
-            "title": "Deepseek Base Url"
+            "title": "Deepseek Base Url",
+            "description": "省略或 null 沿用已保存地址，空字符串或纯空白仅本次使用平台默认地址。"
           },
           "mineru_token": {
             "anyOf": [

@@ -42,6 +42,9 @@ def main() -> int:
         "配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，",
         "权限、完成情况及验收边界见 [知识库模块说明](design/知识库模块说明.md) 和",
         "[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。\n\n",
+        "`PUT /api/users/me/model-settings` 和 `POST /api/users/me/model-settings/test-deepseek` "
+        "省略 `deepseek_base_url` 或传入 `null` 时沿用已保存的个人地址。"
+        "空字符串或全空白表示使用平台默认地址。测试仅对本次请求生效，保存时才清除个人地址。\n\n",
         "`GET /api/health/live` 返回进程存活状态。`GET /api/health/ready` 检查数据库、Redis 和 Chroma，"
         "任一失败返回 `503`。`GET /api/health` 保留诊断响应，依赖故障使用固定状态。\n\n",
         "个人 DeepSeek 连接测试与出题任务进度仅返回固定脱敏错误提示。",

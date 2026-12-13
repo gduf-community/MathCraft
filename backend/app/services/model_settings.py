@@ -34,9 +34,9 @@ def resolve_user_llm_runtime(
     personal_key = (draft_key or "").strip() or (
         row.deepseek_api_key if row else None
     )
-    if draft_base_url and draft_base_url.strip():
-        base_url = validate_deepseek_base_url(draft_base_url)
-        if not personal_key:
+    if draft_base_url is not None:
+        base_url = normalize_deepseek_base_url(draft_base_url)
+        if base_url and not personal_key:
             raise AppError(
                 "DEEPSEEK_KEY_MISSING",
                 "测试个人 DeepSeek Base URL 需要提供或保存个人 API Key",
@@ -78,8 +78,10 @@ def require_deepseek_key(db: Session, user_id: str) -> str:
     return key
 
 
-def validate_deepseek_base_url(value: str) -> str:
-    """校验个人模型服务地址，禁止把凭据放入 URL。"""
+def normalize_deepseek_base_url(value: str) -> str | None:
+    """空白表示使用平台地址，其余输入须为不含凭据的有效地址。"""
+    if not value.strip():
+        return None
     normalized = value.strip().rstrip("/")
     try:
         parts = urlsplit(normalized)

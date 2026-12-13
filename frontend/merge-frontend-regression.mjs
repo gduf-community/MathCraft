@@ -158,6 +158,7 @@ async function mount(mode, role = 'teacher', memberRole = 'creator', format = 'T
       getChatSession: id => ({session_id:id, mode:'generate', messages:[]}), listQuestions: () => ({items:[], total:0}),
       listBanks: () => h.banks ?? [h.apiBank], latestBatch: () => ({batch_id:null, questions:[]}),
       getModelSettings: () => ({deepseek_model:'fake-deepseek', deepseek_key_configured:true,
+        deepseek_base_url:'https://previous.example.test/v1',
         deepseek_key_masked:'sk-****kOJl', mineru_token_configured:false, mineru_token_masked:null,
         mineru_limits:{max_file_mb:100, max_pages:200}, embedding_model:'fake-embedding', rerank_model:'fake-rerank'}),
       saveModelSettings: () => {},
@@ -1077,7 +1078,10 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   // 本机没有保存过完整 Key 时，眼睛提示需要重新输入
   await settings.getByRole('button', {name:'显示完整 Key', exact:true}).first().click()
   await settings.getByText('完整 Key 仅保存在配置它的这台电脑上').first().waitFor()
-  // 测试当前输入的 Key 不落库
+  const address = settings.getByLabel('DeepSeek Base URL')
+  await settings.waitForFunction(() =>
+    window.document.querySelector('#deepseek-base-url').value === 'https://previous.example.test/v1')
+  await address.fill('')
   await key.click()
   await key.fill('synthetic-draft-key')
   const testButton = settings.getByRole('button', {name:'测试', exact:true}).first()
@@ -1085,6 +1089,8 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await settings.evaluate(() => { window.mergeHarness.held.testDeepSeek = true })
   await testButton.click()
   await settings.waitForFunction(() => window.mergeHarness.pending.testDeepSeek?.length === 1)
+  assert.deepEqual(await settings.evaluate(() => window.mergeHarness.pending.testDeepSeek[0].args),
+    ['synthetic-draft-key', ''])
   assert.equal(await settings.evaluate(() => window.mergeHarness.calls.some(call => call.name === 'saveModelSettings')), false)
   await settings.evaluate(() => window.mergeHarness.finish('testDeepSeek'))
   await settings.getByText('校内 DeepSeek 连接成功').first().waitFor()
@@ -1093,7 +1099,7 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await settings.getByRole('button', {name:'保存', exact:true}).first().click()
   await settings.waitForFunction(() => window.mergeHarness.pending.saveModelSettings?.length === 1)
   assert.deepEqual(await settings.evaluate(() => window.mergeHarness.pending.saveModelSettings[0].args[0]),
-    {deepseek_api_key:'synthetic-draft-key'})
+    {deepseek_api_key:'synthetic-draft-key', deepseek_base_url:''})
   await settings.evaluate(() => {
     const h = window.mergeHarness
     h.held.getModelSettings = true

@@ -28,7 +28,7 @@ from app.services import auth as auth_service
 from app.services import auth_codes
 from app.services.model_settings import (
     deepseek_model_label, get_effective_mineru_token, get_setting, mask, probe_deepseek,
-    resolve_user_llm_runtime, user_payload, validate_deepseek_base_url,
+    normalize_deepseek_base_url, resolve_user_llm_runtime, user_payload,
 )
 from app.services.rag.llm import friendly_error
 from app.services.rag_runtime import current_snapshot
@@ -158,10 +158,7 @@ def save_model_settings(
     if body.deepseek_api_key is not None:
         row.deepseek_api_key = body.deepseek_api_key.strip() or None
     if body.deepseek_base_url is not None:
-        row.deepseek_base_url = (
-            validate_deepseek_base_url(body.deepseek_base_url)
-            if body.deepseek_base_url.strip() else None
-        )
+        row.deepseek_base_url = normalize_deepseek_base_url(body.deepseek_base_url)
     if body.mineru_token is not None:
         row.mineru_token = body.mineru_token.strip() or None
     db.commit()

@@ -494,6 +494,35 @@ def test_personal_deepseek_url_probe_requires_personal_key(
     ]
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_clear_deepseek_url_with_new_key(
+    client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    deepseek_requests: list[llm.LlmRuntime], blank: str,
+) -> None:
+    """清空地址时新凭据只发往平台地址，探测不修改已保存的配置。"""
+    platform = "https://platform.example.test/v1"
+    personal = "https://personal.example.test/v1"
+    monkeypatch.setattr(llm, "get_platform_llm", lambda: ("fake-platform", platform, "fake-model"))
+    path = "/api/users/me/model-settings"
+    probe = f"{path}/test-deepseek"
+    original = {"deepseek_api_key": "fake-old", "deepseek_base_url": personal}
+    replacement = {"deepseek_api_key": "fake-new", "deepseek_base_url": blank}
+    assert client.put(path, headers=teacher, json=original).status_code == 200
+    assert client.post(probe, headers=teacher, json=replacement).status_code == 200
+    assert client.post(probe, headers=teacher).status_code == 200
+    key_only = {"deepseek_api_key": "fake-next"}
+    assert client.put(path, headers=teacher, json=key_only).status_code == 200
+    assert client.get(path, headers=teacher).json()["deepseek_base_url"] == personal
+    assert client.put(path, headers=teacher, json=replacement).status_code == 200
+    assert client.get(path, headers=teacher).json()["deepseek_base_url"] == ""
+    assert client.post(probe, headers=teacher).status_code == 200
+    assert [runtime.credentials for runtime in deepseek_requests] == [
+        ("fake-new", platform, "fake-model"),
+        ("fake-old", personal, "fake-model"),
+        ("fake-new", platform, "fake-model"),
+    ]
+
+
 def test_test_deepseek_prefers_provided_key(client, teacher, deepseek_requests):
     """body 提供输入值时连接测试优先使用该值，不落库。"""
     client.put(
