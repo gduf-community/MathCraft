@@ -1257,4 +1257,8 @@ def review_with_refill(
                 available=group.delivered, reasons=dict(reasons), items=items,
             ))
         raise NeedConfirmError.from_groups(params.scope, availability, approved_questions=accepted)
-    return [q for q in accepted if q.id not in published_ids], stats, groups
+    new_questions = [q for q in accepted if q.id not in published_ids]
+    if plan is not None:
+        group_order = {key: index for index, key in enumerate(quota)}
+        new_questions.sort(key=lambda question: group_order[question_group(question)])
+    return new_questions, stats, groups
