@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pymupdf as fitz
@@ -212,6 +214,12 @@ def test_original_publication_binds_the_actual_upload_pdf(
     def publish(document_id, original_version, pdf_path):
         assert pdf_path.suffix == ".pdf"
         assert pdf_path.read_bytes() == content
+        if reject_identity is None:
+            database = db.get_bind().url.database
+            assert database and database != ":memory:"
+            with closing(sqlite3.connect(database, timeout=0)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                writer.rollback()
         calls.append((document_id, original_version))
         if reject_identity == "unavailable":
             raise pdf_pages.PdfIdentityUnavailable("test identity failure")

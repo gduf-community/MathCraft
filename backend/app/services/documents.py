@@ -468,6 +468,24 @@ def _ordered_markdown_chunks(
     return chunks
 
 
+def _prepare_pdf_identity(doc: Document, version: str) -> None:
+    """在获取 SQLite 写锁之前完成原文快照和一致性校验。"""
+    original = original_upload_path(doc)
+    pdf_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
+    if pdf_path.suffix.lower() == ".pdf" and pdf_path.is_file():
+        from app.services.rag.pdf_pages import (
+            PdfIdentityConflict, PdfIdentityUnavailable, publish_pdf_identity,
+        )
+
+        if not doc.original_sha256:
+            raise PdfIdentityUnavailable("Parsed PDF identity is unavailable")
+        snapshot = publish_pdf_identity(doc.id, version, pdf_path)
+        if snapshot.sha256 != doc.original_sha256:
+            raise PdfIdentityConflict("Parsed PDF digest does not match snapshot")
+        if doc.page_count is not None and snapshot.page_count != doc.page_count:
+            raise PdfIdentityConflict("Parsed PDF page count does not match snapshot")
+
+
 def _publish_source(
     db: Session, doc: Document, chunks: list[Chunk], source: RetrievalSource,
     *, shared: bool = False, artifact: str | None = None,
@@ -518,6 +536,9 @@ def _publish_source(
         vector_write_started = True
         vectorstore.add_chunks(bank_id, document_id, display_name, chunks, vectors,
                                chunk_ids=chunk_ids)
+        if shared or source == "original":
+            _require_ingestion(db, document_id)
+            _prepare_pdf_identity(doc, version)
         _require_ingestion(db, document_id, lock=True)
         if artifact is not None:
             path = settings.upload_path() / doc.bank_id / f"{doc.id}_{version}.md"
@@ -543,20 +564,6 @@ def _publish_source(
                 json.dumps(chapter_contents, ensure_ascii=False) if chapter_contents else None
             )
             doc.original_error = None
-            original = original_upload_path(doc)
-            pdf_path = BASE_DIR / (original["rel"] if original else doc.storage_path)
-            if pdf_path.suffix.lower() == ".pdf" and pdf_path.is_file():
-                from app.services.rag.pdf_pages import (
-                    PdfIdentityConflict, PdfIdentityUnavailable, publish_pdf_identity,
-                )
-
-                if not doc.original_sha256:
-                    raise PdfIdentityUnavailable("Parsed PDF identity is unavailable")
-                snapshot = publish_pdf_identity(doc.id, version, pdf_path)
-                if snapshot.sha256 != doc.original_sha256:
-                    raise PdfIdentityConflict("Parsed PDF digest does not match snapshot")
-                if doc.page_count is not None and snapshot.page_count != doc.page_count:
-                    raise PdfIdentityConflict("Parsed PDF page count does not match snapshot")
         if shared or source == "simplified":
             doc.simplified_version = version
             doc.simplified_error = None
