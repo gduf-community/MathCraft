@@ -25,6 +25,9 @@ SOURCE_QUESTION_NO = re.compile(r"^\s{0,4}\d{1,3}\s*(?:[.．](?!\d)|、)\s*\S")
 # 大题标题：一、单项选择题（共 15 题）
 SECTION_NO = re.compile(r"^\s{0,4}[一二三四五六七八九十]{1,3}\s*[、.．]\s*\S")
 ANSWER_START = re.compile(r"^\s*参考答案")
+INLINE_ANSWER = re.compile(
+    r"^\s*参考答案\s*[:：]\s*(?!\d{1,3}\s*(?:[、:：]|[.．](?!\d))|第\s*\d+\s*题)\S"
+)
 QUESTION_NO_MIN_HITS = 5
 
 # 标题锚点：## 章与 ### 节作为切分点，#### 及正文归属当前节
@@ -131,7 +134,7 @@ def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
 
     for part in lines:
         line = part.text
-        if ANSWER_START.match(line):
+        if ANSWER_START.match(line) and not (cur and INLINE_ANSWER.match(line)):
             _flush(chunks, cur, cur_meta)
             cur_is_section = False
             in_answer = True

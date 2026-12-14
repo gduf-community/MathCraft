@@ -9,7 +9,8 @@ from app.schemas.question import ExistingQuestion, GenerateParams, Question, Typ
 from app.services import question_review
 from app.services.question_delivery import review_with_refill
 from app.services.question_review import ReviewStats, review_questions as real_review
-from app.services.rag import chat_flow, llm, question_gen, sdk_runtime
+from app.services.parsing.base import ParsedBlock
+from app.services.rag import chat_flow, chunking, llm, question_gen, sdk_runtime
 from app.services.rag.original_source import (
     attachment_exercises, extract_source_exercises, is_source_edit,
 )
@@ -186,6 +187,29 @@ def test_source_location_and_missing_option_are_required(monkeypatch):
     assert blank.items[0].provenance.paragraph == 1
     assert single.available == 0
     assert single.reasons == {"原题选项缺失或顺序无法核对": 1, "缺少原文页码或章节段落": 1}
+
+
+@pytest.mark.parametrize("layout", ["single", "ocr", "legacy", "exam"])
+def test_inline_reference_answers_keep_following_questions_and_exclude_answer_key(layout):
+    stems = [f"计算整数 ${i}+10$ 的值。" for i in range(1, 6)]
+    lines = [line for i, stem in enumerate(stems, 1)
+             for line in (f"{i}. {stem}", f"参考答案：{i + 10}。")]
+    lines.extend(["参考答案", "1. 计算答案区的内容。"])
+    if layout == "exam":
+        chunks = chunking.chunk_blocks([ParsedBlock("\n".join(lines), {"page": 1})])
+        blocks = [{**_block(i, chunk.text, page=1), **chunk.meta}
+                  for i, chunk in enumerate(chunks)]
+    elif layout == "ocr":
+        blocks = [{**_block(i, line, page=1), "chunk_type": "answer" if i % 2 else "question"}
+                  for i, line in enumerate(lines)]
+    elif layout == "legacy":
+        blocks = [_block(0, lines[0], page=1),
+                  {**_block(1, "\n".join(lines[1:]), page=1), "chunk_type": "answer"}]
+    else:
+        blocks = [_block(0, "\n".join(lines), page=1)]
+    found = extract_source_exercises(blocks, "", lambda: None, complete_document=True)
+    assert [item.stem for item in found] == stems
+    assert all(item.item.reason is None for item in found)
 
 
 def test_numbered_proof_keeps_subquestions_and_discards_solution():
