@@ -87,6 +87,16 @@ def observe_workbench(client, count: int, progress: Path) -> tuple[dict, dict | 
     """Relay real API responses and recover observed browser progress after a timeout."""
     nonce = token_hex(24)
     dist = Path("frontend/dist").resolve()
+    assets = {
+        "/" + file.relative_to(dist).as_posix(): file
+        for file in dist.rglob("*")
+        if file.is_file() and file.resolve() == file
+    }
+    api_types = {
+        "application/json": "application/json",
+        "text/plain": "text/plain; charset=utf-8",
+        "text/event-stream": "text/event-stream; charset=utf-8",
+    }
     states = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -108,10 +118,12 @@ def observe_workbench(client, count: int, progress: Path) -> tuple[dict, dict | 
                     content=self.rfile.read(int(self.headers.get("content-length", "0"))))
                 if self.command == "POST" and path.endswith("/messages") and response.is_success:
                     states.append(response.json())
-                status, mime, data = response.status_code, response.headers.get("content-type"), response.content
+                content_type = response.headers.get("content-type", "").partition(";")[0]
+                mime = api_types.get(content_type.strip().lower())
+                status, data = response.status_code, response.content
             else:
-                asset = (dist / (path.lstrip("/") or "index.html")).resolve()
-                if not asset.is_relative_to(dist) or not asset.is_file():
+                asset = assets.get("/index.html" if path == "/" else path)
+                if asset is None or asset.resolve() != asset or not asset.is_file():
                     self.send_error(404)
                     return
                 status, mime, data = 200, guess_type(asset)[0], asset.read_bytes()
