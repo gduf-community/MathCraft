@@ -256,3 +256,35 @@ def test_delivery_audit_does_not_infer_compliance_from_missing_evidence():
     audit, = summarize_run(report, [])["delivery"]["case_audits"]
     assert audit["all_required_types_covered"] is False
     assert audit["all_answers_and_analyses_present"] is False
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_interrupted_capture_is_failed(client, isolated_redis, tmp_path, monkeypatch, cancel):
+    paper = tmp_path / "paper.md"
+    paper.write_text("# 方程\n求方程 x=1 的解", encoding="utf-8")
+    manifest = LiveManifest.model_validate({
+        "version": 1, "approved_data": "public", "documents": {"paper": paper.name},
+        "cases": [{"id": "search", "kind": "retrieval", "document": "paper", "message": "方程"}],
+    })
+    captures, runs = [], []
+
+    async def exercise():
+        entered = asyncio.Event()
+
+        async def interrupt(*args):
+            entered.set()
+            if cancel:
+                await asyncio.Future()
+            raise LookupError("capture interrupted")
+
+        monkeypatch.setattr("app.evaluation.live_app._capture", interrupt)
+        task = asyncio.create_task(replay(manifest, {"paper": paper}, StringIO(), captures, runs))
+        if cancel:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else LookupError):
+            await task
+
+    asyncio.run(exercise())
+    assert captures == []
+    assert [(row["status"], row["code"]) for row in runs] == [("failed", "CASE_EXECUTION_ERROR")]

@@ -186,12 +186,13 @@ async def replay(
                         ingest_errors[key] = "INGEST_ERROR"
                 for spec in manifest.cases:
                     started = monotonic()
-                    code = ingest_errors.get(spec.document)
+                    code = ingest_errors.get(spec.document, "CASE_EXECUTION_ERROR")
                     try:
-                        if code is None:
+                        if spec.document not in ingest_errors:
                             captures.append(await _capture(
                                 client, manifest, spec, bank_id, ingested[spec.document],
                             ))
+                            code = None
                     except RunFailure as exc:
                         code = str(exc)
                     except (ValueError, RuntimeError, httpx.HTTPError):
@@ -200,7 +201,7 @@ async def replay(
                         event_count = events(spec.id)
                         runs.append({
                             "id": spec.id, "kind": spec.kind,
-                            "status": "failed" if code else "captured", "code": code,
+                            "status": "captured" if code is None else "failed", "code": code,
                             "elapsed_ms": round((monotonic() - started) * 1000),
                             "stage_events": event_count,
                         })
