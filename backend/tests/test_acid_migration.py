@@ -14,15 +14,32 @@ from test_auth_seed import AuthCommandCase
 
 
 def test_main_and_ops_revisions_form_one_unambiguous_history() -> None:
-    """主线与智能体历史汇合，对话轮次迁移成为唯一 head。"""
+    """主线与智能体历史汇合，对话附件沿合并后的唯一迁移主线升级。"""
     versions = Path(__file__).resolve().parents[1] / "alembic"
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "error", message=r"Revision .* is present more than once", category=UserWarning,
         )
         scripts = ScriptDirectory(str(versions))
-        assert scripts.get_heads() == ["q2d3e4f56789"]
+        assert scripts.get_heads() == ["personalquestions20261214"]
+        personal = scripts.get_revision("personalquestions20261214")
+        assert personal.down_revision == "chatmaterial20261214"
+        assert scripts.get_revision("chatmaterial20261214").down_revision == "modeldiag20261211"
+        assert scripts.get_revision("modeldiag20261211").down_revision == "datareceipts20261208"
+        assert scripts.get_revision("datareceipts20261208").down_revision == "dataresults20261208"
+        assert scripts.get_revision("dataresults20261208").down_revision == "chatcontext20261207"
+        assert scripts.get_revision("chaptergen20261207").down_revision == "retiregen20261204"
+        assert scripts.get_revision("kbconfirm20261130").down_revision == "kbfix20261130"
+        assert scripts.get_revision("kbfix20261130").down_revision == "w8d9e0f12345"
+        assert scripts.get_revision("w8d9e0f12345").down_revision == "v7c8d9e01234"
+        assert scripts.get_revision("v7c8d9e01234").down_revision == "t5a6b7c89012"
+        assert scripts.get_revision("t5a6b7c89012").down_revision == "u6b7c8d90123"
+        assert scripts.get_revision("u6b7c8d90123").down_revision == "s4f5a6b78901"
+        assert scripts.get_revision("s4f5a6b78901").down_revision == (
+            "q2d3e4f56789", "r3e4f5a67890",
+        )
         assert scripts.get_revision("q2d3e4f56789").down_revision == "p1c2d3e45678"
+        assert scripts.get_revision("r3e4f5a67890").down_revision == "p1c2d3e45678"
         assert scripts.get_revision("p1c2d3e45678").down_revision == (
             "o0b1c2d34567", "j5f6g7h8i900",
         )
@@ -78,8 +95,8 @@ class AcidMigrationTests(AuthCommandCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ops_runs").fetchone(), (0,))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM generation_runs").fetchone(), (0,))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchone(),
-                             ("q2d3e4f56789",))
+            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
+                             [("personalquestions20261214",)])
 
     def test_legacy_ops_revision_requires_reconciliation_before_upgrade(self) -> None:
         """旧 V2 同号数据库不会被新版本图自动识别，也不能覆盖旧台账。"""
@@ -97,6 +114,23 @@ class AcidMigrationTests(AuthCommandCase):
             "j5f6g7h8i900_platform_llm_settings.py",
             "p1c2d3e45678_merge_agent_platform.py",
             "q2d3e4f56789_chat_requests.py",
+            "r3e4f5a67890_user_deepseek_base_url.py",
+            "s4f5a6b78901_merge_chat_and_personal_llm.py",
+            "retiregen20261204_legacy_generation.py",
+            "chaptergen20261207_delivery.py",
+            "chatcontext20261207_summary.py",
+            "dataresults20261208_query_snapshots.py",
+            "datareceipts20261208_message_receipts.py",
+            "modeldiag20261211_ops_model_diagnostic.py",
+            "chatmaterial20261214_nullable_binding.py",
+            "personalquestions20261214_nullable_material.py",
+            "approval20261202_chat_approvals.py",
+            "kbconfirm20261130_generation_shortage.py",
+            "kbfix20261130_document_publication.py",
+            "w8d9e0f12345_question_provenance.py",
+            "v7c8d9e01234_dual_document_sources.py",
+            "t5a6b7c89012_chat_attachments.py",
+            "u6b7c8d90123_chat_question_revision.py",
         ):
             (versions / filename).unlink()
         ops = versions / "n9a0b1c23456_add_ops_runs.py"
@@ -157,8 +191,8 @@ class AcidMigrationTests(AuthCommandCase):
         with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("SELECT * FROM generation_runs").fetchall(), before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchone(),
-                             ("q2d3e4f56789",))
+            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
+                             [("personalquestions20261214",)])
 
     def test_upgrade_preserves_answers_and_backfills_snapshot(self) -> None:
         with closing(sqlite3.connect(self.database)) as db:
@@ -206,5 +240,5 @@ class AcidMigrationTests(AuthCommandCase):
         self.assertNotEqual(blocked.returncode, 0)
         with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("SELECT * FROM attempt_answers").fetchall(), before)
-            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchone(),
-                             ("q2d3e4f56789",))
+            self.assertEqual(db.execute("SELECT version_num FROM alembic_version").fetchall(),
+                             [("personalquestions20261214",)])

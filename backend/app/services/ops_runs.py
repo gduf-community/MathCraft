@@ -1,6 +1,6 @@
 """最小运行记录写入：独立受理与观察，批次完成参与调用方事务。
 
-本模块不接收正文或异常，不调用模型、Redis 或 Phoenix 导出器。
+本模块不接收正文或异常，不调用模型或 Redis。
 complete_in_transaction 不提交、回滚或关闭调用方 Session；调用方须先 flush 批次及题目。
 """
 from collections.abc import Callable
@@ -15,7 +15,7 @@ from app.db import SessionLocal
 from app.models import Bank, ChatSession, Document, GenerationBatch, OpsRun, Question, User
 from app.models.base import new_id, utcnow
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
-from app.services.phoenix_tracing import current_run_id
+from app.schemas.model_diagnostic import RunDiagnostics
 
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_.:-]{1,40}\Z")
 _UNKNOWN_CODES = {RunErrorCode.EXECUTION_INTERRUPTED, RunErrorCode.OUTCOME_UNKNOWN}
@@ -58,7 +58,7 @@ def _write(
     db: Session, row: OpsRun, status: RunStatus, at: datetime, *,
     started_at: datetime | None = None, finished_at: datetime | None = None,
     batch_id: str | None = None, delivered_count: int | None = None,
-    error_code: RunErrorCode | None = None,
+    error_code: RunErrorCode | None = None, diagnostic: RunDiagnostics | None = None,
 ) -> None:
     # 比较并交换，防止另一 Session 已确认的状态被旧观察覆盖。
     result = db.execute(
@@ -72,6 +72,7 @@ def _write(
             OpsRun.delivered_count == row.delivered_count,
             OpsRun.error_code == row.error_code,
         ).values(
+            model_diagnostic=diagnostic.model_dump(exclude_none=True) if diagnostic else None,
             status=status.value, started_at=started_at, finished_at=finished_at,
             batch_id=batch_id, delivered_count=delivered_count,
             error_code=error_code.value if error_code else None, last_observed_at=at,
@@ -93,8 +94,8 @@ class RunLedger:
         self._sessions = session_factory
 
     def accept(
-        self, *, entrypoint: RunEntrypoint, owner_user_id: str, bank_id: str,
-        document_id: str, requested_count: int, session_id: str | None = None,
+        self, *, entrypoint: RunEntrypoint, owner_user_id: str, bank_id: str | None,
+        document_id: str | None, requested_count: int, session_id: str | None = None,
         task_id: str | None = None, run_id: str | None = None,
         observed_at: datetime | None = None, db: Session | None = None,
     ) -> str:
@@ -104,13 +105,16 @@ class RunLedger:
         except (TypeError, ValueError):
             raise ValueError("出题入口不在允许范围内") from None
         run_id = _identifier(
-            run_id if run_id is not None else (current_run_id() or new_id("run"))
+            run_id if run_id is not None else new_id("run")
         )
         if type(requested_count) is not int or requested_count <= 0:
             raise ValueError("请求数量必须是正整数")
+        if (bank_id is None) != (document_id is None):
+            raise ValueError("题库和文档必须同时提供或同时为空")
         fields = {
             "entrypoint": entrypoint.value, "owner_user_id": _identifier(owner_user_id),
-            "bank_id": _identifier(bank_id), "document_id": _identifier(document_id),
+            "bank_id": _identifier(bank_id) if bank_id is not None else None,
+            "document_id": _identifier(document_id) if document_id is not None else None,
             "requested_count": requested_count,
             "session_id": _identifier(session_id) if session_id is not None else None,
             "task_id": _identifier(task_id) if task_id is not None else None,
@@ -130,14 +134,17 @@ class RunLedger:
                 if not same(row):
                     raise RunConflictError("重复受理与已有运行关联不一致")
                 return
-            doc = session.get(Document, document_id)
-            if (session.get(User, owner_user_id) is None or session.get(Bank, bank_id) is None
-                    or doc is None or doc.bank_id != bank_id):
-                raise RunConflictError("受理账号或资源关联不存在或不一致")
+            if session.get(User, owner_user_id) is None:
+                raise RunConflictError("受理账号不存在")
+            if bank_id is not None:
+                doc = session.get(Document, document_id)
+                if (session.get(Bank, bank_id) is None or doc is None or doc.bank_id != bank_id):
+                    raise RunConflictError("受理资源关联不存在或不一致")
             if session_id is not None:
                 chat = session.get(ChatSession, session_id)
                 if (chat is None or chat.user_id != owner_user_id
-                        or chat.bank_id != bank_id or chat.document_id != document_id):
+                        or (bank_id is not None and (
+                            chat.bank_id != bank_id or chat.document_id != document_id))):
                     raise RunConflictError("会话与受理账号或资源不一致")
             session.add(OpsRun(
                 run_id=run_id, **fields, status=RunStatus.ACCEPTED.value,
@@ -174,7 +181,7 @@ class RunLedger:
 
     def complete_in_transaction(
         self, db: Session, run_id: str, *, batch_id: str,
-        observed_at: datetime | None = None,
+        diagnostic: RunDiagnostics | None = None, observed_at: datetime | None = None,
     ) -> None:
         """关联已 flush 的批次及题目，与调用方同事务提交；回滚时完成事实一起撤销。
 
@@ -210,17 +217,17 @@ class RunLedger:
             if count != batch.question_count:
                 raise RunConflictError("批次数量与已写入题目不一致，请先 flush 全部业务行")
             _write(db, row, RunStatus.COMPLETED, at, started_at=row.started_at,
-                   finished_at=at, batch_id=batch_id, delivered_count=count)
+                   finished_at=at, batch_id=batch_id, delivered_count=count, diagnostic=diagnostic)
 
     def fail(
         self, run_id: str, *, error_code: RunErrorCode = RunErrorCode.EXECUTION_ERROR,
-        observed_at: datetime | None = None,
+        observed_at: datetime | None = None, diagnostic: RunDiagnostics | None = None,
     ) -> None:
         """调用方已确认失败且没有保存批次；业务事务须先回滚。"""
         code = _code(error_code)
         if code not in _FAILURE_CODES:
             raise ValueError("失败必须使用有限失败分类")
-        self._stop(run_id, RunStatus.FAILED, code, observed_at)
+        self._stop(run_id, RunStatus.FAILED, code, observed_at, diagnostic)
 
     def cancel(self, run_id: str, *, observed_at: datetime | None = None) -> None:
         """执行器已确认停止且未保存批次；暂停请求本身不能调用本方法。"""
@@ -249,7 +256,7 @@ class RunLedger:
 
     def _stop(
         self, run_id: str, status: RunStatus, code: RunErrorCode,
-        observed_at: datetime | None,
+        observed_at: datetime | None, diagnostic: RunDiagnostics | None = None,
     ) -> None:
         at = _at(observed_at)
         with self._sessions() as db, db.begin():
@@ -266,4 +273,5 @@ class RunLedger:
                 db, row, status, at, started_at=row.started_at,
                 finished_at=None if status == RunStatus.UNKNOWN else at,
                 delivered_count=None if status == RunStatus.UNKNOWN else 0, error_code=code,
+                diagnostic=diagnostic,
             )

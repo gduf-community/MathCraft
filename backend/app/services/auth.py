@@ -69,8 +69,20 @@ def digest_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def assert_session(db: Session, user_id: str, version: int, sid: str) -> None:
+    """按请求开始时的身份复核当前登录，包括单独退出和会话到期。"""
+    active = db.scalar(select(AuthSession.id).join(User, User.id == AuthSession.user_id).where(
+        AuthSession.id == sid, AuthSession.user_id == user_id, AuthSession.status == "active",
+        AuthSession.auth_version == version, AuthSession.expires_at > now(),
+        User.auth_version == version, User.status == "active",
+    ))
+    if active is None:
+        raise AppError("SESSION_REVOKED", "登录会话已撤销或到期", 401)
+
+
 def assert_version(
     db: Session, user_id: str, version: int, *, allow_disabled: bool = False,
+    sid: str | None = None,
 ) -> None:
     """条件写获得 SQLite 写锁；与撤销在同一事务串行化。"""
     result = db.execute(update(User).where(
@@ -79,6 +91,8 @@ def assert_version(
     ).values(auth_version=User.auth_version), execution_options={"synchronize_session": False})
     if not isinstance(result, CursorResult) or result.rowcount != 1:
         raise AppError("SESSION_REVOKED", "认证状态已变更，请重新登录", 401)
+    if sid is not None:
+        assert_session(db, user_id, version, sid)
 
 
 def encode_access(session: AuthSession) -> str:

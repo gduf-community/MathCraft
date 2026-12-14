@@ -2,26 +2,29 @@
 
 启动：uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 """
-from contextlib import asynccontextmanager
 import logging
 import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError, IntegrityError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.errors import AppError
+from app.schemas.api import ChatMessageBody, ChatMessageMetadata
 from app.schemas.auth import ErrorResponse
 from app.services.rag import tokenizer  # 预热 jieba 词典
 from app.services.rag.embeddings import EmbeddingError
 from app.services.rag.vectorstore import VectorStoreError
-from app.services import phoenix_tracing
+from app.services import run_events
 
 from app.api import (
     admin,
@@ -40,6 +43,7 @@ from app.api import (
     notifications,
     papers,
     questions,
+    question_traces,
     spaces,
     urges,
     users,
@@ -48,48 +52,50 @@ from app.api import (
 logger = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    # 确保 jieba 词典在服务启动时构建完成，避免首个请求卡顿
-    tokenizer.tokenize("预热")
-    # 收尾上次进程退出时中断的入库任务，避免文档永久停在「正在识别」
-    from app.db import SessionLocal
-    from app.models import Document
-    from app.services.rag_settings import recover_interrupted_rebuild
-    from app.services.generation import recover_interrupted_generation
+def _recover_database_state() -> None:
+    """Run synchronous SQL recovery outside the ASGI event loop."""
     from app.services.attempts import recover_interrupted_grading
     from app.services.banks import recover_pending_deletions
+    from app.services.generation import recover_interrupted_chat
+    from app.services.rag_settings import recover_interrupted_rebuild
 
     recover_interrupted_rebuild()
-    recover_interrupted_generation()
+    recover_interrupted_chat()
     recover_interrupted_grading()
     recover_pending_deletions()
 
-    db = SessionLocal()
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Finish required recovery before serving requests and close active runs on exit."""
+    # 确保 jieba 词典在服务启动时构建完成，避免首个请求卡顿
+    tokenizer.tokenize("预热")
+    # 收尾上次进程退出时中断的入库任务，避免文档永久停在「正在识别」
+    from app.services.chat_attachments import recover_orphan_files
+    from app.services.documents import recover_interrupted_ingestions
+
     try:
-        stuck = (
-            db.query(Document)
-            .filter(Document.status.in_(("uploaded", "parsing", "ocr", "chunking", "embedding")))
-            .all()
-        )
-        for doc in stuck:
-            doc.status = "failed"
-            doc.stage = "服务重启，任务已中断"
-            doc.error_message = "服务重启导致任务中断，请重新解析"
-        if stuck:
-            db.commit()
-    except Exception:
-        db.rollback()
-    finally:
-        db.close()
-    phoenix_tracing.configure(settings)
+        await run_in_threadpool(_recover_database_state)
+        try:
+            await run_in_threadpool(recover_orphan_files)
+        except (OSError, ValueError):
+            logger.warning("Could not finish chat attachment cleanup")
+    except SQLAlchemyError as exc:
+        logger.error("Database startup recovery failed type=%s", type(exc).__name__)
+        raise RuntimeError("Database startup recovery failed") from None
+
+    try:
+        await run_in_threadpool(recover_interrupted_ingestions)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not recover interrupted ingestions type=%s", type(exc).__name__)
+    run_events.configure()
     try:
         yield
     finally:
         from app.services.generation_lifecycle import mark_active_unknown
 
         await run_in_threadpool(mark_active_unknown)
-        phoenix_tracing.shutdown()
+        run_events.shutdown()
 
 
 app = FastAPI(title="MathCraft Backend", version="0.2.0", lifespan=lifespan)
@@ -113,6 +119,7 @@ app.include_router(banks.router)
 app.include_router(documents.router)
 app.include_router(generate.router)
 app.include_router(questions.router)
+app.include_router(question_traces.router)
 app.include_router(favorites.router)
 app.include_router(export.router)
 app.include_router(chat.router)
@@ -165,21 +172,30 @@ async def validation_error_handler(_request: Request, _exc: RequestValidationErr
 
 
 @app.exception_handler(SQLAlchemyError)
-async def database_error_handler(_request: Request, exc: SQLAlchemyError):
+async def database_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
     """记录受限数据库诊断字段，响应中不暴露底层错误或请求参数。"""
     original = exc.orig if isinstance(exc, DBAPIError) else None
     sqlite_error = original if isinstance(original, sqlite3.Error) else None
+    sqlite_code = getattr(sqlite_error, "sqlite_errorcode", None)
     logger.warning(
-        "Database failure type=%s sqlite_code=%s sqlite_name=%s",
+        "Database failure type=%s sqlite_code=%s",
         type(exc).__name__,
-        getattr(sqlite_error, "sqlite_errorcode", None),
-        getattr(sqlite_error, "sqlite_errorname", None),
+        sqlite_code if type(sqlite_code) is int else None,
     )
+    route = request.scope.get("route")
+    is_auth = isinstance(route, APIRoute) and route.path.startswith("/api/auth/")
     if isinstance(exc, IntegrityError):
-        return JSONResponse(status_code=409, content={"detail": {
-            "code": "AUTH_FAILED", "message": "请求已处理或存在并发冲突，请重新操作"}})
-    return JSONResponse(status_code=503, content={"detail": {
-        "code": "AUTH_SERVICE_UNAVAILABLE", "message": "数据服务暂不可用，请稍后重试"}})
+        status_code = 409
+        code = "AUTH_FAILED" if is_auth else "DATABASE_CONFLICT"
+        message = "请求已处理或存在并发冲突，请重新操作"
+    else:
+        status_code = 503
+        code = "AUTH_SERVICE_UNAVAILABLE" if is_auth else "DATABASE_UNAVAILABLE"
+        message = "数据服务暂不可用，请稍后重试"
+    return JSONResponse(
+        status_code=status_code, content={"detail": {"code": code, "message": message}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def custom_openapi() -> dict:
@@ -195,11 +211,12 @@ def custom_openapi() -> dict:
         tags=app.openapi_tags,
         servers=app.servers,
     )
-    error_schema = ErrorResponse.model_json_schema(ref_template="#/components/schemas/{model}")
-    definitions = error_schema.pop("$defs", {})
     components = schema.setdefault("components", {}).setdefault("schemas", {})
-    components.update(definitions)
-    components["ErrorResponse"] = error_schema
+    for model in (ErrorResponse, ChatMessageBody, ChatMessageMetadata):
+        model_schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+        for name, definition in model_schema.pop("$defs", {}).items():
+            components.setdefault(name, definition)
+        components[model.__name__] = model_schema
     for path in schema.get("paths", {}).values():
         for operation in path.values():
             if not isinstance(operation, dict):

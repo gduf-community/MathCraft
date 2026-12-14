@@ -332,9 +332,10 @@ def fix_delimiters(text: str) -> str:
         return cleaned
     # 3 裸命令包裹：跳过公式区内部，只处理 $ 定界之外的文本
     parts = _split_dollar_spans(cleaned)
-    rebuilt = "".join(_wrap_bare_commands(seg) if not is_math else seg
-                      for seg, is_math in parts)
-    return rebuilt
+    return "".join(
+        seg if is_math else _wrap_bare_commands(re.sub(r"(?<!\\)\\u3000", "\u3000", seg))
+        for seg, is_math in parts
+    )
 
 
 def latex_issue(text: str) -> str | None:

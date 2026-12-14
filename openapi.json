@@ -5,19 +5,88 @@
     "version": "0.2.0"
   },
   "paths": {
+    "/api/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness",
+        "description": "Check that the application can answer an HTTP request.",
+        "operationId": "liveness_api_health_live_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Liveness Api Health Live Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Readiness",
+        "description": "Check the storage dependencies required by the core API and RAG.",
+        "operationId": "readiness_api_health_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Readiness Api Health Ready Get"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "核心依赖不可用"
+          }
+        }
+      }
+    },
     "/api/health": {
       "get": {
         "tags": [
           "health"
         ],
         "summary": "Health",
+        "description": "Keep the legacy diagnostics payload and HTTP 200 for existing callers.",
         "operationId": "health_api_health_get",
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  },
+                  "type": "object",
+                  "title": "Response Health Api Health Get"
+                }
               }
             }
           }
@@ -1430,8 +1499,8 @@
         "tags": [
           "admin-ops"
         ],
-        "summary": "查询运行基本详情",
-        "description": "只返回运行摘要及业务标识，不返回题目、对话、追踪正文或模型配置。",
+        "summary": "查询运行详情与模型诊断",
+        "description": "返回运行摘要和有限的模型失败诊断，供管理员按阶段排查。",
         "operationId": "run_detail_api_admin_ops_runs__run_id__get",
         "parameters": [
           {
@@ -1929,7 +1998,7 @@
           "users"
         ],
         "summary": "Upload Avatar",
-        "description": "上传头像：PNG / JPG / WebP，≤5MB，保存后返回可访问 URL。",
+        "description": "上传 PNG、JPG 或 WebP，文件就绪后发布头像地址。",
         "operationId": "upload_avatar_api_users_me_avatar_post",
         "parameters": [
           {
@@ -1964,12 +2033,24 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/AvatarUploadResult"
+                }
               }
             }
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
           "422": {
-            "description": "Validation Error",
+            "description": "Unprocessable Content",
             "content": {
               "application/json": {
                 "schema": {
@@ -1977,6 +2058,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         }
       }
@@ -1987,7 +2078,7 @@
           "users"
         ],
         "summary": "Read Model Settings",
-        "description": "读取脱敏配置；mineru_using_default 仅在无个人 Token 且默认 Token 存在时为真。",
+        "description": "读取有效模型及脱敏个人配置。",
         "operationId": "read_model_settings_api_users_me_model_settings_get",
         "parameters": [
           {
@@ -2012,7 +2103,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsResult"
+                }
               }
             }
           },
@@ -2033,6 +2126,7 @@
           "users"
         ],
         "summary": "Save Model Settings",
+        "description": "保存个人凭据与地址，省略或 null 保留原值。",
         "operationId": "save_model_settings_api_users_me_model_settings_put",
         "parameters": [
           {
@@ -2067,12 +2161,14 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsSaved"
+                }
               }
             }
           },
           "422": {
-            "description": "Validation Error",
+            "description": "Unprocessable Content",
             "content": {
               "application/json": {
                 "schema": {
@@ -2090,7 +2186,7 @@
           "users"
         ],
         "summary": "Test Deepseek",
-        "description": "测试 DeepSeek 连接；body 提供输入值时优先测试该值，不落库。失败仅返回固定脱敏提示。",
+        "description": "测试本次解析的配置，草稿输入仅在本次探测生效。",
         "operationId": "test_deepseek_api_users_me_model_settings_test_deepseek_post",
         "parameters": [
           {
@@ -2132,12 +2228,24 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DeepSeekTestResult"
+                }
               }
             }
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
           "422": {
-            "description": "Validation Error",
+            "description": "Unprocessable Content",
             "content": {
               "application/json": {
                 "schema": {
@@ -2197,12 +2305,24 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MineruTestResult"
+                }
               }
             }
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
           "422": {
-            "description": "Validation Error",
+            "description": "Unprocessable Content",
             "content": {
               "application/json": {
                 "schema": {
@@ -2687,15 +2807,18 @@
         "description": "知识库／题库不再通过编号加入。",
         "operationId": "join_bank_by_code_api_banks_join_post",
         "responses": {
-          "200": {
+          "404": {
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
               }
             }
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/api/banks/{bank_id}": {
@@ -3414,7 +3537,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentResponse"
+                }
               }
             }
           },
@@ -3505,6 +3630,7 @@
           "documents"
         ],
         "summary": "Reprocess Document",
+        "description": "重新处理指定来源。省略请求体时执行完整入库。",
         "operationId": "reprocess_document_api_banks__bank_id__documents__document_id__reprocess_post",
         "parameters": [
           {
@@ -3542,6 +3668,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DocumentReprocessBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "Successful Response",
@@ -3570,7 +3713,7 @@
           "documents"
         ],
         "summary": "Download Document",
-        "description": "下载当前 storage_path 指向的产物；inline=1 供浏览器直接查看。",
+        "description": "下载当前文件或指定来源；inline=1 供浏览器直接查看。",
         "operationId": "download_document_api_banks__bank_id__documents__document_id__download_get",
         "parameters": [
           {
@@ -3602,6 +3745,26 @@
             }
           },
           {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "simplified",
+                    "original"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
             "name": "Authorization",
             "in": "header",
             "required": false,
@@ -3620,7 +3783,7 @@
         ],
         "responses": {
           "200": {
-            "description": "当前 storage_path 指向的文件；inline 参数决定内联展示或附件下载",
+            "description": "当前文件或指定来源的文件，inline 决定内联展示或附件下载",
             "headers": {
               "Content-Disposition": {
                 "description": "inline 或 attachment，附带 filename 或 filename* 文件名",
@@ -3721,7 +3884,7 @@
           "documents"
         ],
         "summary": "Search Bank",
-        "description": "仅检索 ready 文档；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。",
+        "description": "仅检索指定来源的已发布切片；hybrid 只融合不重排，默认 hybrid_rerank 执行重排。",
         "operationId": "search_bank_api_banks__bank_id__search_post",
         "parameters": [
           {
@@ -3765,323 +3928,17 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "503": {
-            "description": "向量存储或嵌入服务暂不可用",
-            "content": {
-              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SingleModeSearchResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HybridSearchResponse"
+                    }
+                  ],
+                  "title": "Response Search Bank Api Banks  Bank Id  Search Post"
                 }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/start": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Start Generation",
-        "description": "创建异步出题任务。同一用户同时只允许一个进行中任务（409 GENERATION_BUSY）。",
-        "operationId": "start_generation_api_generate_start_post",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GenerateStartBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateTaskResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/requests/{request_id}": {
-      "get": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Find Generation Request",
-        "description": "在当前账号内找回启动响应丢失的原任务。",
-        "operationId": "find_generation_request_api_generate_requests__request_id__get",
-        "parameters": [
-          {
-            "name": "request_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Request Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateTaskResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/cancel/{task_id}": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Cancel Generation Task",
-        "description": "幂等取消指定任务；正在执行时保留忙碌门禁直到全部工作退出。",
-        "operationId": "cancel_generation_task_api_generate_cancel__task_id__post",
-        "parameters": [
-          {
-            "name": "task_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateCancellationResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "取消已受理，等待后台执行退出",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateCancellationResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate/progress/{task_id}": {
-      "get": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Get Progress",
-        "description": "查询任务进度；任务完成时携带题目与批次 id。",
-        "operationId": "get_progress_api_generate_progress__task_id__get",
-        "parameters": [
-          {
-            "name": "task_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GenerateProgressResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/generate": {
-      "post": {
-        "tags": [
-          "generate"
-        ],
-        "summary": "Generate Sync",
-        "description": "同步出题（脚本与旧前端回退用）。原题数量不足时返回 422 need_confirm。",
-        "operationId": "generate_sync_api_generate_post",
-        "parameters": [
-          {
-            "name": "Authorization",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GenerateStartBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
               }
             }
           },
@@ -4159,7 +4016,71 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LatestGenerationBatch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/generate/batches/{batch_id}": {
+      "get": {
+        "tags": [
+          "generate"
+        ],
+        "summary": "Saved Batch",
+        "description": "Read one owned batch and its surviving questions in a single question query.",
+        "operationId": "saved_batch_api_generate_batches__batch_id__get",
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Batch Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Saved Batch Api Generate Batches  Batch Id  Get",
+                  "$ref": "#/components/schemas/LatestGenerationBatch"
+                }
               }
             }
           },
@@ -4303,6 +4224,7 @@
           "questions"
         ],
         "summary": "Update Question",
+        "description": "保存手动编辑，并在同一写入门禁内检查原题时间戳。",
         "operationId": "update_question_api_questions__question_id__put",
         "parameters": [
           {
@@ -4346,7 +4268,29 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSavedQuestion"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "题目已更新或所属资料暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "完整题卡写入需要原题的更新时间",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
               }
             }
           },
@@ -4450,6 +4394,198 @@
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/question-traces": {
+      "post": {
+        "tags": [
+          "question-traces"
+        ],
+        "summary": "预约采集下一次出题轨迹",
+        "description": "Reserve a trace after checking the caller owns the session.",
+        "operationId": "arm_question_trace",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionTraceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/question-traces/{trace_id}": {
+      "get": {
+        "tags": [
+          "question-traces"
+        ],
+        "summary": "读取本人出题轨迹",
+        "description": "Retrieve only a trace belonging to the authenticated user.",
+        "operationId": "get_question_trace",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Trace Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionTraceResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           },
           "422": {
             "description": "Validation Error",
@@ -5024,7 +5160,7 @@
           "chat"
         ],
         "summary": "List Sessions",
-        "description": "仅列出当前账号仍有资料访问权的最近会话。",
+        "description": "列出当前账号的数据会话及仍有资料访问权的普通会话。",
         "operationId": "list_sessions_api_chat_sessions_get",
         "parameters": [
           {
@@ -5050,15 +5186,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "additionalProperties": true
-                    }
-                  },
-                  "title": "Response List Sessions Api Chat Sessions Get"
+                  "$ref": "#/components/schemas/ChatSessionListResponse"
                 }
               }
             }
@@ -5080,6 +5208,7 @@
           "chat"
         ],
         "summary": "Create Session",
+        "description": "数据管理和独立附件会话可省略教材，提交时复核实际材料。",
         "operationId": "create_session_api_chat_sessions_post",
         "parameters": [
           {
@@ -5115,6 +5244,66 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/question-revision": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Create Question Revision Session",
+        "description": "从有权编辑的原题创建独立的修订会话。",
+        "operationId": "create_question_revision_session_api_chat_sessions_question_revision_post",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQuestionRevisionCreateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatQuestionRevisionSessionResponse"
+                }
               }
             }
           },
@@ -5243,9 +5432,137 @@
         "tags": [
           "chat"
         ],
-        "summary": "Send Message",
-        "description": "运行状态先提交，题目、两条消息与完整会话状态最后一次提交。",
+        "summary": "发送对话消息、确认取材或缺额、接受模式建议",
+        "description": "发送消息、确认取材或缺额、接受模式建议。",
         "operationId": "send_message_api_chat_sessions__session_id__messages_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatMessageResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "请求进行中、会话繁忙或待确认事项已更新",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "附件体积超出限制",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请求内容类型不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "请求参数或附件无法读取",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "description": "取材追问可只提交 request_id、source_clarification_id 和 source_mode。接受模式建议时提供 request_id、switch_only、目标 mode 和 mode_suggestion_id。",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMessageBody"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "payload",
+                  "files"
+                ],
+                "properties": {
+                  "payload": {
+                    "type": "string",
+                    "description": "JSON 消息参数。必须提供 request_id，图片使用 files 字段。",
+                    "contentMediaType": "application/json",
+                    "contentSchema": {
+                      "$ref": "#/components/schemas/ChatMessageMetadata"
+                    }
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                      "type": "string",
+                      "format": "binary"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/question-revision/save": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Save Question Revision",
+        "description": "将教师确认的有效草稿写回原题。",
+        "operationId": "save_question_revision_api_chat_sessions__session_id__question_revision_save_post",
         "parameters": [
           {
             "name": "session_id",
@@ -5278,7 +5595,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ChatMessageBody"
+                "$ref": "#/components/schemas/ChatQuestionRevisionVersionBody"
               }
             }
           }
@@ -5289,17 +5606,164 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChatMessageResponse"
+                  "$ref": "#/components/schemas/ChatQuestionRevision"
                 }
               }
             }
           },
           "409": {
-            "description": "当前会话正在处理消息，请稍后再试",
+            "description": "原题或草稿版本已变化、题目重复，或当前轮次未结束",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/question-revision/discard": {
+      "post": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Discard Question Revision",
+        "description": "放弃未保存的草稿，并重新读取当前原题。",
+        "operationId": "discard_question_revision_api_chat_sessions__session_id__question_revision_discard_post",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQuestionRevisionVersionBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatQuestionRevision"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "草稿版本已变化或当前轮次未结束",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/confirm/{confirm_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Read Operation Receipt",
+        "description": "只读恢复原审批状态及任务回执，不重放写操作。",
+        "operationId": "read_operation_receipt_api_chat_sessions__session_id__confirm__confirm_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "confirm_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Confirm Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatApprovalReceipt"
                 }
               }
             }
@@ -5367,7 +5831,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ChatConfirmResponse"
+                }
               }
             }
           },
@@ -5580,6 +6046,85 @@
                     }
                   ],
                   "title": "Response Cancel Generation Api Chat Sessions  Session Id  Cancel Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chat/sessions/{session_id}/attachments/{attachment_id}": {
+      "get": {
+        "tags": [
+          "chat"
+        ],
+        "summary": "Download Attachment",
+        "description": "下载当前会话所属账号的附件原件。",
+        "operationId": "download_attachment_api_chat_sessions__session_id__attachments__attachment_id__get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "原始附件文件",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "附件不存在或不可访问",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -7722,6 +8267,16 @@
               }
             }
           },
+          "503": {
+            "description": "证明题暂时无法评分，可重新交卷",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -8218,6 +8773,32 @@
       },
       "AttemptQuestionRead": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "paper_question_id": {
             "type": "string",
             "title": "Paper Question Id"
@@ -8288,8 +8869,7 @@
           "options",
           "knowledge_point"
         ],
-        "title": "AttemptQuestionRead",
-        "description": "本次作答的题目；答案和解析仅在已交卷且允许复盘时出现。"
+        "title": "AttemptQuestionRead"
       },
       "AttemptRead": {
         "properties": {
@@ -8512,6 +9092,20 @@
         ],
         "title": "AuthConfig",
         "description": "公开认证能力与双提交 CSRF 令牌，不包含服务端密钥。"
+      },
+      "AvatarUploadResult": {
+        "properties": {
+          "avatar_url": {
+            "type": "string",
+            "title": "Avatar Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "avatar_url"
+        ],
+        "title": "AvatarUploadResult",
+        "description": "已发布头像的访问地址。"
       },
       "BankCreateBody": {
         "properties": {
@@ -8770,6 +9364,239 @@
         ],
         "title": "Body_upload_document_api_banks__bank_id__documents_post"
       },
+      "ChapterDelivery": {
+        "properties": {
+          "chapters": {
+            "items": {
+              "$ref": "#/components/schemas/ChapterDeliveryItem"
+            },
+            "type": "array",
+            "title": "Chapters"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chapters"
+        ],
+        "title": "ChapterDelivery",
+        "description": "Delivery report ordered by the selected document's chapters."
+      },
+      "ChapterDeliveryItem": {
+        "properties": {
+          "chapter": {
+            "$ref": "#/components/schemas/ChapterReference"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "delivered": {
+            "type": "integer",
+            "title": "Delivered"
+          },
+          "original": {
+            "type": "integer",
+            "title": "Original"
+          },
+          "missing_types": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionType"
+            },
+            "type": "array",
+            "title": "Missing Types"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chapter",
+          "requested",
+          "delivered",
+          "original",
+          "missing_types",
+          "reasons",
+          "complete"
+        ],
+        "title": "ChapterDeliveryItem",
+        "description": "Final delivery against the plan for one chapter."
+      },
+      "ChapterReference": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "ChapterReference",
+        "description": "The document chapter a question is intended to assess."
+      },
+      "ChatApprovalReceipt": {
+        "properties": {
+          "confirm_id": {
+            "type": "string",
+            "title": "Confirm Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ChatOperationTarget"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          },
+          "done": {
+            "type": "boolean",
+            "title": "Done"
+          },
+          "accepted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accepted"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "accepted",
+              "rejected",
+              "expired"
+            ],
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "confirm_id",
+          "task_id",
+          "session_id",
+          "targets",
+          "reply",
+          "done",
+          "accepted",
+          "status",
+          "expires_at"
+        ],
+        "title": "ChatApprovalReceipt",
+        "description": "Read-only view of the original task's pending or committed decision."
+      },
+      "ChatAttachmentResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "document",
+              "image"
+            ],
+            "title": "Kind"
+          },
+          "mime_type": {
+            "type": "string",
+            "title": "Mime Type"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          },
+          "download_url": {
+            "type": "string",
+            "title": "Download Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "filename",
+          "kind",
+          "mime_type",
+          "size_bytes",
+          "truncated",
+          "download_url"
+        ],
+        "title": "ChatAttachmentResponse",
+        "description": "用户消息附件的下载元数据。"
+      },
       "ChatConfirmBody": {
         "properties": {
           "confirm_id": {
@@ -8790,6 +9617,101 @@
         ],
         "title": "ChatConfirmBody",
         "description": "数据管理高危操作的确认：接受执行 / 拒绝取消。"
+      },
+      "ChatConfirmResponse": {
+        "properties": {
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          },
+          "done": {
+            "type": "boolean",
+            "const": true,
+            "title": "Done",
+            "default": true
+          },
+          "accepted": {
+            "type": "boolean",
+            "title": "Accepted",
+            "description": "首次提交的审批决定"
+          },
+          "confirm_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirm Id"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "targets": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ChatOperationTarget"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Targets"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "explanation": {
+            "type": "string",
+            "title": "Explanation",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "reply",
+          "accepted"
+        ],
+        "title": "ChatConfirmResponse",
+        "description": "首次决定和后续重放返回同一业务回执。"
       },
       "ChatHistoryMessageResponse": {
         "properties": {
@@ -8824,6 +9746,65 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ChatAttachmentResponse"
+            },
+            "type": "array",
+            "title": "Attachments"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "data"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "data_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatApprovalReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -8836,61 +9817,6 @@
         ],
         "title": "ChatHistoryMessageResponse",
         "description": "历史消息的持久化展示字段。"
-      },
-      "ChatMessageBody": {
-        "properties": {
-          "request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Id"
-          },
-          "message": {
-            "type": "string",
-            "maxLength": 2048,
-            "title": "Message",
-            "description": "消息文本；仅发送图片时可为空，文本与图片不可同时为空"
-          },
-          "existing_stems": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Stems",
-            "default": []
-          },
-          "images": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 4,
-            "title": "Images",
-            "default": []
-          },
-          "mode": {
-            "type": "string",
-            "title": "Mode",
-            "default": "generate"
-          },
-          "switch_only": {
-            "type": "boolean",
-            "title": "Switch Only",
-            "default": false
-          }
-        },
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "title": "ChatMessageBody"
       },
       "ChatMessageResponse": {
         "properties": {
@@ -8916,6 +9842,35 @@
             "type": "boolean",
             "title": "Done"
           },
+          "delivery_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "complete",
+                  "partial",
+                  "budget_exhausted",
+                  "waiting_input",
+                  "failed"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Status"
+          },
+          "delivery_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Reason"
+          },
           "batch_id": {
             "anyOf": [
               {
@@ -8931,6 +9886,69 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Slot State"
+          },
+          "question_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionPlanSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assistant_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assistant Message Id"
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode Suggestion Id"
+          },
+          "pending_source_clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatSourceClarification"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "type": "string",
@@ -8982,6 +10000,36 @@
                 "type": "null"
               }
             ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatHistoryMessageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatRequestError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9014,6 +10062,23 @@
             ],
             "title": "Action"
           },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "remove_record",
+                  "delete_paper",
+                  "remove_favorite",
+                  "rename_paper"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
           "entity": {
             "type": "string",
             "title": "Entity"
@@ -9036,6 +10101,59 @@
           "explanation": {
             "type": "string",
             "title": "Explanation"
+          },
+          "new_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Name",
+            "description": "改名时实际将写入的名称"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ChatOperationTarget"
+            },
+            "type": "array",
+            "title": "Targets"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
           }
         },
         "type": "object",
@@ -9050,6 +10168,188 @@
         ],
         "title": "ChatOperationPreview",
         "description": "已发布的操作确认预览。"
+      },
+      "ChatOperationTarget": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "expected_name": {
+            "type": "string",
+            "title": "Expected Name"
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Version"
+          },
+          "new_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "expected_name",
+          "version"
+        ],
+        "title": "ChatOperationTarget",
+        "description": "The exact record and preconditions shown before a data mutation."
+      },
+      "ChatQuestionRevision": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "has_draft": {
+            "type": "boolean",
+            "title": "Has Draft"
+          },
+          "question": {
+            "$ref": "#/components/schemas/ChatSavedQuestion"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "has_draft",
+          "question"
+        ],
+        "title": "ChatQuestionRevision",
+        "description": "已发布的完整单题预览及会话内版本。"
+      },
+      "ChatQuestionRevisionCreateBody": {
+        "properties": {
+          "question_id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Question Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "question_id"
+        ],
+        "title": "ChatQuestionRevisionCreateBody",
+        "description": "以题目 ID 创建单题修订会话。"
+      },
+      "ChatQuestionRevisionSessionResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "bank_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bank Id"
+          },
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id"
+          },
+          "welcome": {
+            "type": "string",
+            "title": "Welcome"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "bank_id",
+          "document_id",
+          "welcome"
+        ],
+        "title": "ChatQuestionRevisionSessionResponse",
+        "description": "新建修订会话及其原题来源。"
+      },
+      "ChatQuestionRevisionVersionBody": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "title": "ChatQuestionRevisionVersionBody",
+        "description": "保存和放弃都须匹配当前预览版本。"
+      },
+      "ChatRequestError": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "model_error_kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "model_error",
+                  "http",
+                  "timeout",
+                  "connection",
+                  "invalid_json",
+                  "context_limit",
+                  "candidate_schema",
+                  "no_candidates",
+                  "missing_key",
+                  "image_unsupported",
+                  "invalid_termination",
+                  "turn_budget_exceeded"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Error Kind"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ChatRequestError",
+        "description": "已记录的对话请求失败信息。"
       },
       "ChatRequestResponse": {
         "properties": {
@@ -9088,6 +10388,26 @@
                 "type": "null"
               }
             ]
+          },
+          "user_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatHistoryMessageResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatRequestError"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9100,8 +10420,59 @@
         "title": "ChatRequestResponse",
         "description": "指定轮次的业务状态及执行退出事实。"
       },
+      "ChatRetryableRequest": {
+        "properties": {
+          "user_message_id": {
+            "type": "string",
+            "title": "User Message Id"
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Request Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_message_id",
+          "request_id",
+          "message"
+        ],
+        "title": "ChatRetryableRequest",
+        "description": "已收录附件，仍可重试的对话请求。"
+      },
       "ChatSavedQuestion": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -9130,7 +10501,8 @@
                 "type": "null"
               }
             ],
-            "title": "Difficulty Review"
+            "title": "Difficulty Review",
+            "description": "四维审核明细，可含 judgeTotals 和 shadow 试行盲评。"
           },
           "stem": {
             "type": "string",
@@ -9176,11 +10548,25 @@
             "title": "Doc Name"
           },
           "bank_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
           },
           "batch_id": {
@@ -9191,6 +10577,45 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mode"
           }
         },
         "type": "object",
@@ -9214,28 +10639,61 @@
           "batch_id",
           "created_at"
         ],
-        "title": "ChatSavedQuestion",
-        "description": "题库中当前保存的对话题目。"
+        "title": "ChatSavedQuestion"
       },
       "ChatSessionCreateBody": {
         "properties": {
           "bank_id": {
-            "type": "string",
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "generate",
+              "creative",
+              "qa",
+              "data"
+            ],
+            "title": "Mode",
+            "default": "generate"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "attachment"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
           }
         },
         "type": "object",
-        "required": [
-          "bank_id",
-          "document_id"
-        ],
-        "title": "ChatSessionCreateBody"
+        "title": "ChatSessionCreateBody",
+        "description": "数据会话和明确使用附件的会话可不绑定教材。"
       },
       "ChatSessionDetailResponse": {
         "properties": {
@@ -9244,11 +10702,25 @@
             "title": "Session Id"
           },
           "bank_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
           },
           "mode": {
@@ -9267,6 +10739,103 @@
             },
             "type": "array",
             "title": "Messages"
+          },
+          "question_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionPlanSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatQuestionRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retryable_requests": {
+            "items": {
+              "$ref": "#/components/schemas/ChatRetryableRequest"
+            },
+            "type": "array",
+            "title": "Retryable Requests"
+          },
+          "pending_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOperationPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending_mode_switch": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "generate",
+                  "creative",
+                  "qa",
+                  "data"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Mode Switch"
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode Suggestion Id"
+          },
+          "pending_source_clarification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatSourceClarification"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending_original_shortage_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Original Shortage Message Id"
+          },
+          "original_shortage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OriginalShortage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9279,6 +10848,138 @@
         ],
         "title": "ChatSessionDetailResponse",
         "description": "恢复会话时同时恢复服务端模式，避免发送时隐式切换。"
+      },
+      "ChatSessionListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSessionSummaryResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "ChatSessionListResponse",
+        "description": "当前账号可访问的历史会话列表。"
+      },
+      "ChatSessionSummaryResponse": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "bank_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bank Id"
+          },
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id"
+          },
+          "document_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Name"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message At"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "generate",
+              "creative",
+              "qa",
+              "data"
+            ],
+            "title": "Mode",
+            "description": "最近保存的会话模式。历史会话未保存模式时返回 generate。"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "title",
+          "bank_id",
+          "document_id",
+          "document_name",
+          "last_message_at",
+          "created_at",
+          "mode"
+        ],
+        "title": "ChatSessionSummaryResponse",
+        "description": "侧栏历史会话的展示字段。"
+      },
+      "ChatSourceClarification": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "choices": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "original",
+                "variant_data",
+                "variant_context",
+                "new"
+              ]
+            },
+            "type": "array",
+            "title": "Choices"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "choices"
+        ],
+        "title": "ChatSourceClarification",
+        "description": "The current generation turn awaiting a source selection."
       },
       "CurrentPasswordBody": {
         "properties": {
@@ -9310,15 +11011,58 @@
         "title": "CurrentUserResult",
         "description": "当前登录用户，保持既有 user 外层对象。"
       },
+      "DeepSeekTestResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "model",
+          "reply"
+        ],
+        "title": "DeepSeekTestResult",
+        "description": "连接验证成功后返回已探测模型的显示名及截断回复。"
+      },
       "Difficulty": {
         "type": "string",
         "enum": [
           "低",
           "中",
-          "高",
-          "地狱"
+          "高"
         ],
         "title": "Difficulty"
+      },
+      "DocumentReprocessBody": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "simplified",
+              "original"
+            ],
+            "title": "Source",
+            "description": "original 重新解析原文，simplified 复用已发布原文生成简化稿"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "DocumentReprocessBody",
+        "description": "指定独立处理的文档来源。"
       },
       "DocumentResponse": {
         "properties": {
@@ -9416,6 +11160,68 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "original_status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable"
+            ],
+            "title": "Original Status",
+            "default": "unavailable"
+          },
+          "simplified_status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable"
+            ],
+            "title": "Simplified Status",
+            "default": "unavailable"
+          },
+          "original_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Version"
+          },
+          "simplified_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simplified Version"
+          },
+          "original_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Error"
+          },
+          "simplified_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Simplified Error"
           }
         },
         "type": "object",
@@ -9650,24 +11456,24 @@
         "description": "Cookie 认证请求必须提供 JSON 对象，不接受表单或任意原始正文。"
       },
       "ErrorDetail": {
-        "additionalProperties": true,
-        "description": "实际业务错误；额外上下文保持兼容，不返回请求输入。",
         "properties": {
           "code": {
-            "title": "Code",
-            "type": "string"
+            "type": "string",
+            "title": "Code"
           },
           "message": {
-            "title": "Message",
-            "type": "string"
+            "type": "string",
+            "title": "Message"
           }
         },
+        "additionalProperties": true,
+        "type": "object",
         "required": [
           "code",
           "message"
         ],
         "title": "ErrorDetail",
-        "type": "object"
+        "description": "实际业务错误；额外上下文保持兼容，不返回请求输入。"
       },
       "ErrorResponse": {
         "description": "统一脱敏错误外层，422 不使用默认验证错误数组。",
@@ -9710,7 +11516,7 @@
               "$ref": "#/components/schemas/QuestionType"
             },
             "type": "array",
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 1,
             "title": "Type Order"
           },
@@ -9781,374 +11587,6 @@
         ],
         "title": "FavoriteMoveBody"
       },
-      "GenerateCancellationResponse": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "canceling",
-              "canceled",
-              "done",
-              "failed",
-              "interrupted"
-            ],
-            "title": "Status"
-          },
-          "execution_finished": {
-            "type": "boolean",
-            "title": "Execution Finished"
-          },
-          "progress": {
-            "type": "integer",
-            "title": "Progress"
-          },
-          "stage": {
-            "type": "string",
-            "title": "Stage"
-          },
-          "done": {
-            "type": "boolean",
-            "title": "Done"
-          },
-          "batch_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Batch Id"
-          },
-          "questions": {
-            "items": {
-              "$ref": "#/components/schemas/Question"
-            },
-            "type": "array",
-            "title": "Questions"
-          },
-          "review": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationReviewStats"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationConfirmationError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationError"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          },
-          "question_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Question Ids"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status",
-          "execution_finished",
-          "progress",
-          "stage",
-          "done",
-          "batch_id",
-          "questions",
-          "review",
-          "error",
-          "question_ids"
-        ],
-        "title": "GenerateCancellationResponse",
-        "description": "取消后仍存在的本任务题目 ID，供清空覆盖部分删除批次。"
-      },
-      "GenerateProgressResponse": {
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "running",
-              "canceling",
-              "canceled",
-              "done",
-              "failed",
-              "interrupted"
-            ],
-            "title": "Status"
-          },
-          "execution_finished": {
-            "type": "boolean",
-            "title": "Execution Finished"
-          },
-          "progress": {
-            "type": "integer",
-            "title": "Progress"
-          },
-          "stage": {
-            "type": "string",
-            "title": "Stage"
-          },
-          "done": {
-            "type": "boolean",
-            "title": "Done"
-          },
-          "batch_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Batch Id"
-          },
-          "questions": {
-            "items": {
-              "$ref": "#/components/schemas/Question"
-            },
-            "type": "array",
-            "title": "Questions"
-          },
-          "review": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationReviewStats"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "error": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GenerationConfirmationError"
-              },
-              {
-                "$ref": "#/components/schemas/GenerationError"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          }
-        },
-        "type": "object",
-        "required": [
-          "status",
-          "execution_finished",
-          "progress",
-          "stage",
-          "done",
-          "batch_id",
-          "questions",
-          "review",
-          "error"
-        ],
-        "title": "GenerateProgressResponse",
-        "description": "业务状态和执行退出分别报告，done 代表两者均已结束。"
-      },
-      "GenerateStartBody": {
-        "properties": {
-          "request_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Request Id"
-          },
-          "bank_id": {
-            "type": "string",
-            "maxLength": 40,
-            "title": "Bank Id",
-            "default": ""
-          },
-          "document_id": {
-            "type": "string",
-            "maxLength": 40,
-            "title": "Document Id",
-            "default": ""
-          },
-          "types": {
-            "items": {
-              "$ref": "#/components/schemas/TypeCountBody"
-            },
-            "type": "array",
-            "minItems": 1,
-            "title": "Types"
-          },
-          "difficulty": {
-            "type": "string",
-            "pattern": "^(低|中|高|地狱)$",
-            "title": "Difficulty",
-            "default": "中"
-          },
-          "scope": {
-            "type": "string",
-            "maxLength": 512,
-            "title": "Scope",
-            "default": ""
-          },
-          "source_mode": {
-            "type": "string",
-            "pattern": "^(original|variant_data|variant_context|new)$",
-            "title": "Source Mode",
-            "default": "variant_data"
-          },
-          "existing_stems": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 200,
-            "title": "Existing Stems",
-            "default": []
-          },
-          "doc_name": {
-            "type": "string",
-            "maxLength": 255,
-            "title": "Doc Name",
-            "default": ""
-          },
-          "kb_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Kb Id"
-          },
-          "doc_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Doc Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "types"
-        ],
-        "title": "GenerateStartBody"
-      },
-      "GenerateTaskResponse": {
-        "properties": {
-          "task_id": {
-            "type": "string",
-            "title": "Task Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "task_id"
-        ],
-        "title": "GenerateTaskResponse",
-        "description": "可恢复的参数化任务标识。"
-      },
-      "GenerationConfirmationError": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          },
-          "kind": {
-            "type": "string",
-            "title": "Kind"
-          },
-          "available": {
-            "type": "integer",
-            "title": "Available"
-          },
-          "requested": {
-            "type": "integer",
-            "title": "Requested"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message",
-          "kind",
-          "available",
-          "requested"
-        ],
-        "title": "GenerationConfirmationError",
-        "description": "原题数量不足时的结构化确认信息。"
-      },
-      "GenerationError": {
-        "properties": {
-          "message": {
-            "type": "string",
-            "title": "Message"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "title": "GenerationError",
-        "description": "脱敏任务错误及原题不足提示。"
-      },
-      "GenerationReviewStats": {
-        "properties": {
-          "duplicates": {
-            "type": "integer",
-            "title": "Duplicates"
-          },
-          "repaired": {
-            "type": "integer",
-            "title": "Repaired"
-          },
-          "regenerated": {
-            "type": "integer",
-            "title": "Regenerated"
-          },
-          "solved": {
-            "type": "integer",
-            "title": "Solved"
-          }
-        },
-        "type": "object",
-        "required": [
-          "duplicates",
-          "repaired",
-          "regenerated",
-          "solved"
-        ],
-        "title": "GenerationReviewStats",
-        "description": "生成审核的计数摘要。"
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -10161,6 +11599,98 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HybridSearchResponse": {
+        "properties": {
+          "hyde": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hyde"
+          },
+          "dense": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Dense"
+          },
+          "sparse": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Sparse"
+          },
+          "fused": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Fused"
+          },
+          "reranked": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Reranked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "hyde",
+          "dense",
+          "sparse",
+          "fused",
+          "reranked"
+        ],
+        "title": "HybridSearchResponse",
+        "description": "融合检索响应，保留各阶段的候选。"
+      },
+      "LatestGenerationBatch": {
+        "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSavedQuestion"
+            },
+            "type": "array",
+            "title": "Questions"
+          },
+          "chapter_delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "batch_id",
+          "questions"
+        ],
+        "title": "LatestGenerationBatch",
+        "description": "The latest visible batch and its saved questions, or an empty result."
       },
       "LlmSettingsBody": {
         "properties": {
@@ -10300,6 +11830,348 @@
         ],
         "title": "MemberRoleBody"
       },
+      "MineruLimits": {
+        "properties": {
+          "max_file_mb": {
+            "type": "integer",
+            "title": "Max File Mb"
+          },
+          "max_pages": {
+            "type": "integer",
+            "title": "Max Pages"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_file_mb",
+          "max_pages"
+        ],
+        "title": "MineruLimits",
+        "description": "个人配置页展示的单次 MinerU 探测和上传限制。"
+      },
+      "MineruTestResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/MineruLimits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "limits"
+        ],
+        "title": "MineruTestResult",
+        "description": "连接和鉴权成功后返回 MinerU 限制。"
+      },
+      "ModelDiagnostic": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "model_error",
+              "http",
+              "timeout",
+              "connection",
+              "invalid_json",
+              "context_limit",
+              "candidate_schema",
+              "no_candidates",
+              "missing_key",
+              "image_unsupported",
+              "invalid_termination",
+              "turn_budget_exceeded"
+            ],
+            "title": "Kind"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "planning",
+                  "candidate",
+                  "refill",
+                  "question_turn",
+                  "chat",
+                  "execution"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "client": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sdk",
+                  "llm"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "personal",
+                  "platform",
+                  "deployment"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "model_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 16,
+                "pattern": "^[0-9a-f]{16}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Ref"
+          },
+          "fallback": {
+            "type": "boolean",
+            "title": "Fallback",
+            "default": false
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 599.0,
+                "minimum": 100.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "request_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16,
+                "minLength": 16,
+                "pattern": "^[0-9a-f]{16}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Ref"
+          },
+          "provider_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Code"
+          },
+          "provider_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Type"
+          },
+          "provider_param": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "invalid_api_key",
+                  "insufficient_quota",
+                  "insufficient_balance",
+                  "rate_limit_exceeded",
+                  "context_length_exceeded",
+                  "invalid_request_error",
+                  "authentication_error",
+                  "rate_limit_error",
+                  "server_error",
+                  "invalid_value",
+                  "unsupported_parameter",
+                  "model_not_found",
+                  "messages",
+                  "model",
+                  "max_tokens",
+                  "response_format",
+                  "tools",
+                  "other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Param"
+          },
+          "response_shape": {
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "object",
+                "array",
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "enum": [
+                "error",
+                "message",
+                "code",
+                "type",
+                "param",
+                "content"
+              ]
+            },
+            "type": "object",
+            "title": "Response Shape"
+          },
+          "response_fragment": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 96,
+                "pattern": "^[{}\\[\\]:,*]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Fragment"
+          },
+          "format_error": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "truncated",
+                  "invalid_syntax",
+                  "top_level_non_object",
+                  "schema_mismatch",
+                  "empty_candidates"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Format Error"
+          },
+          "json_error_position": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Json Error Position"
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "stop",
+                  "length",
+                  "tool_calls",
+                  "content_filter",
+                  "function_call"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finish Reason"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "title": "ModelDiagnostic",
+        "description": "Only closed vocabularies, bounded numbers and fingerprints cross the SQL boundary."
+      },
       "ModelSettingsBody": {
         "properties": {
           "deepseek_api_key": {
@@ -10313,6 +12185,19 @@
               }
             ],
             "title": "Deepseek Api Key"
+          },
+          "deepseek_base_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deepseek Base Url",
+            "description": "省略或 null 保留个人地址，空字符串或纯空白清除个人地址并恢复平台默认地址。"
           },
           "mineru_token": {
             "anyOf": [
@@ -10330,6 +12215,110 @@
         "type": "object",
         "title": "ModelSettingsBody"
       },
+      "ModelSettingsResult": {
+        "properties": {
+          "deepseek_model": {
+            "type": "string",
+            "title": "Deepseek Model"
+          },
+          "deepseek_model_id": {
+            "type": "string",
+            "title": "Deepseek Model Id"
+          },
+          "deepseek_key_configured": {
+            "type": "boolean",
+            "title": "Deepseek Key Configured"
+          },
+          "deepseek_key_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deepseek Key Masked"
+          },
+          "deepseek_base_url": {
+            "type": "string",
+            "title": "Deepseek Base Url"
+          },
+          "mineru_token_configured": {
+            "type": "boolean",
+            "title": "Mineru Token Configured"
+          },
+          "mineru_token_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mineru Token Masked"
+          },
+          "mineru_using_default": {
+            "type": "boolean",
+            "title": "Mineru Using Default"
+          },
+          "mineru_limits": {
+            "$ref": "#/components/schemas/MineruLimits"
+          },
+          "embedding_configurable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Embedding Configurable"
+          },
+          "rerank_configurable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Rerank Configurable"
+          },
+          "embedding_model": {
+            "type": "string",
+            "title": "Embedding Model"
+          },
+          "rerank_model": {
+            "type": "string",
+            "title": "Rerank Model"
+          }
+        },
+        "type": "object",
+        "required": [
+          "deepseek_model",
+          "deepseek_model_id",
+          "deepseek_key_configured",
+          "deepseek_key_masked",
+          "deepseek_base_url",
+          "mineru_token_configured",
+          "mineru_token_masked",
+          "mineru_using_default",
+          "mineru_limits",
+          "embedding_configurable",
+          "rerank_configurable",
+          "embedding_model",
+          "rerank_model"
+        ],
+        "title": "ModelSettingsResult",
+        "description": "有效模型与脱敏个人配置。"
+      },
+      "ModelSettingsSaved": {
+        "properties": {
+          "saved": {
+            "type": "boolean",
+            "const": true,
+            "title": "Saved"
+          }
+        },
+        "type": "object",
+        "required": [
+          "saved"
+        ],
+        "title": "ModelSettingsSaved",
+        "description": "个人模型配置保存结果。"
+      },
       "ModelTestBody": {
         "properties": {
           "deepseek_api_key": {
@@ -10343,6 +12332,19 @@
               }
             ],
             "title": "Deepseek Api Key"
+          },
+          "deepseek_base_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deepseek Base Url",
+            "description": "省略或 null 沿用已保存地址，空字符串或纯空白仅本次使用平台默认地址。"
           },
           "mineru_token": {
             "anyOf": [
@@ -10673,6 +12675,29 @@
           },
           "run": {
             "$ref": "#/components/schemas/OpsRun"
+          },
+          "model_diagnostic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_observations": {
+            "items": {
+              "$ref": "#/components/schemas/ModelDiagnostic"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Model Observations"
+          },
+          "diagnostics_truncated": {
+            "type": "boolean",
+            "title": "Diagnostics Truncated",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -10811,6 +12836,142 @@
           "text"
         ],
         "title": "OptionItem"
+      },
+      "OriginalAvailability": {
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "difficulty": {
+            "$ref": "#/components/schemas/Difficulty"
+          },
+          "requested": {
+            "type": "integer",
+            "title": "Requested"
+          },
+          "available": {
+            "type": "integer",
+            "title": "Available"
+          },
+          "reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Reasons"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OriginalPartialItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "difficulty",
+          "requested",
+          "available",
+          "reasons",
+          "items"
+        ],
+        "title": "OriginalAvailability",
+        "description": "Usable originals and exclusions for a requested type and difficulty."
+      },
+      "OriginalPartialItem": {
+        "properties": {
+          "question_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Number"
+          },
+          "excerpt": {
+            "type": "string",
+            "title": "Excerpt"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "excerpt"
+        ],
+        "title": "OriginalPartialItem",
+        "description": "Identifying details for a complete or incomplete source exercise."
+      },
+      "OriginalShortage": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/OriginalAvailability"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "choices": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "original_only",
+                "fill_with_variants"
+              ]
+            },
+            "type": "array",
+            "title": "Choices",
+            "default": [
+              "original_only",
+              "fill_with_variants"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "groups"
+        ],
+        "title": "OriginalShortage",
+        "description": "Original sourcing results requiring an explicit user choice."
       },
       "PaperBatchDeleteBody": {
         "properties": {
@@ -10958,7 +13119,7 @@
         "properties": {
           "type": {
             "type": "string",
-            "pattern": "^(single|multiple|judge|blank|compute|essay)$",
+            "pattern": "^(single|multiple|judge|blank|compute|proof|essay)$",
             "title": "Type"
           },
           "count": {
@@ -11053,6 +13214,32 @@
       },
       "PaperQuestionRead": {
         "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -11140,8 +13327,7 @@
           "options",
           "knowledge_point"
         ],
-        "title": "PaperQuestionRead",
-        "description": "试卷题目快照；答案和解析仅在调用方获准时出现。"
+        "title": "PaperQuestionRead"
       },
       "PaperQuestionRemoveBody": {
         "properties": {
@@ -11644,6 +13830,7 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Difficultyreview",
+            "description": "四维审核明细，可含 judgeTotals 和 shadow 试行盲评。",
             "default": {}
           },
           "starred": {
@@ -11655,6 +13842,59 @@
             "type": "string",
             "title": "Docname",
             "default": ""
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant",
+                  "innovative"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestionProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Mode"
           }
         },
         "type": "object",
@@ -11664,6 +13904,314 @@
         ],
         "title": "Question"
       },
+      "QuestionPlanAllocationSummary": {
+        "properties": {
+          "target_chapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "difficulty": {
+            "$ref": "#/components/schemas/Difficulty"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "difficulty",
+          "count"
+        ],
+        "title": "QuestionPlanAllocationSummary",
+        "description": "Read-only quota without material excerpts or internal review evidence."
+      },
+      "QuestionPlanSummary": {
+        "properties": {
+          "total_count": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Total Count"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "allocations": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionPlanAllocationSummary"
+            },
+            "type": "array",
+            "title": "Allocations"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total_count",
+          "reason",
+          "allocations"
+        ],
+        "title": "QuestionPlanSummary",
+        "description": "The validated plan displayed with a turn and restored with its session."
+      },
+      "QuestionProvenance": {
+        "properties": {
+          "source_role": {
+            "type": "string",
+            "enum": [
+              "original",
+              "simplified"
+            ],
+            "title": "Source Role"
+          },
+          "document_id": {
+            "type": "string",
+            "title": "Document Id"
+          },
+          "document_name": {
+            "type": "string",
+            "title": "Document Name",
+            "default": ""
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          },
+          "chunk_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Chunk Ids"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "section": {
+            "type": "string",
+            "title": "Section",
+            "default": ""
+          },
+          "paragraph": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph"
+          },
+          "question_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_role",
+          "document_id",
+          "chunk_ids"
+        ],
+        "title": "QuestionProvenance",
+        "description": "Location of the material used to form this question."
+      },
+      "QuestionTraceResponse": {
+        "properties": {
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "armed",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "timed_out"
+            ],
+            "title": "Status"
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionTraceSpan"
+            },
+            "type": "array",
+            "title": "Spans"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "number",
+            "title": "Updated At"
+          },
+          "expires_at": {
+            "type": "number",
+            "title": "Expires At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "trace_id",
+          "session_id",
+          "run_id",
+          "status",
+          "spans",
+          "created_at",
+          "updated_at",
+          "expires_at"
+        ],
+        "title": "QuestionTraceResponse",
+        "description": "Reservation status and its ordered spans."
+      },
+      "QuestionTraceSpan": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "start_time": {
+            "type": "number",
+            "title": "Start Time"
+          },
+          "end_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Time"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "details": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Details"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "parent_id",
+          "name",
+          "status",
+          "start_time",
+          "end_time",
+          "duration_ms",
+          "details"
+        ],
+        "title": "QuestionTraceSpan",
+        "description": "A metadata-only span; timestamps are Unix seconds."
+      },
       "QuestionType": {
         "type": "string",
         "enum": [
@@ -11672,17 +14220,30 @@
           "judge",
           "blank",
           "compute",
+          "proof",
           "essay"
         ],
         "title": "QuestionType"
       },
       "QuestionUpdateBody": {
         "properties": {
+          "expected_updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Updated At"
+          },
           "type": {
             "anyOf": [
               {
                 "type": "string",
-                "pattern": "^(single|multiple|judge|blank|compute|essay)$"
+                "pattern": "^(single|multiple|judge|blank|compute|proof|essay)$"
               },
               {
                 "type": "null"
@@ -11706,14 +14267,12 @@
           "difficulty": {
             "anyOf": [
               {
-                "type": "string",
-                "pattern": "^(低|中|高|地狱)$"
+                "$ref": "#/components/schemas/Difficulty"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Difficulty"
+            ]
           },
           "stem": {
             "anyOf": [
@@ -11731,8 +14290,7 @@
             "anyOf": [
               {
                 "items": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "$ref": "#/components/schemas/OptionItem"
                 },
                 "type": "array"
               },
@@ -11778,7 +14336,8 @@
           }
         },
         "type": "object",
-        "title": "QuestionUpdateBody"
+        "title": "QuestionUpdateBody",
+        "description": "手动编辑题目。提交完整题面、选项、答案和解析时必须附带更新时间。"
       },
       "RagSettingsBody": {
         "properties": {
@@ -12010,11 +14569,20 @@
             ],
             "title": "Document Id"
           },
+          "source": {
+            "type": "string",
+            "enum": [
+              "simplified",
+              "original"
+            ],
+            "title": "Source",
+            "default": "simplified"
+          },
           "mode": {
             "type": "string",
             "pattern": "^(dense|sparse|hybrid|hybrid_rerank)$",
             "title": "Mode",
-            "description": "仅检索 ready 文档；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
+            "description": "检索当前发布版本；hybrid 融合向量与稀疏结果，hybrid_rerank 额外调用重排",
             "default": "hybrid_rerank"
           }
         },
@@ -12023,6 +14591,198 @@
           "query"
         ],
         "title": "SearchBody"
+      },
+      "SearchHit": {
+        "properties": {
+          "chunk_id": {
+            "type": "string",
+            "title": "Chunk Id"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "chunk_type": {
+            "type": "string",
+            "title": "Chunk Type"
+          },
+          "section": {
+            "type": "string",
+            "title": "Section"
+          },
+          "document_id": {
+            "type": "string",
+            "title": "Document Id"
+          },
+          "doc_name": {
+            "type": "string",
+            "title": "Doc Name"
+          },
+          "chunk_index": {
+            "type": "integer",
+            "title": "Chunk Index"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "simplified",
+              "original"
+            ],
+            "title": "Source"
+          },
+          "source_version": {
+            "type": "string",
+            "title": "Source Version"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "paragraph": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph"
+          },
+          "original_source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Source Version"
+          },
+          "original_paragraph_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Paragraph Start"
+          },
+          "original_paragraph_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Paragraph End"
+          },
+          "original_page_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Page Start"
+          },
+          "original_page_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Page End"
+          },
+          "doc_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Id"
+          },
+          "distance": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Distance"
+          },
+          "bm25": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bm25"
+          },
+          "rrf": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrf"
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunk_id",
+          "text",
+          "chunk_type",
+          "section",
+          "document_id",
+          "doc_name",
+          "chunk_index",
+          "source",
+          "source_version",
+          "page",
+          "paragraph"
+        ],
+        "title": "SearchHit",
+        "description": "发布切片及其出处，排序字段由检索阶段决定。"
       },
       "ServiceTestBody": {
         "properties": {
@@ -12089,6 +14849,32 @@
           "message"
         ],
         "title": "ServiceTestResult"
+      },
+      "SingleModeSearchResponse": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "dense",
+              "sparse"
+            ],
+            "title": "Mode"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "type": "array",
+            "title": "Results"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "results"
+        ],
+        "title": "SingleModeSearchResponse",
+        "description": "单路检索响应。"
       },
       "SpaceCreateBody": {
         "properties": {
@@ -12260,39 +15046,6 @@
           "target_user_id"
         ],
         "title": "TransferBody"
-      },
-      "TypeCountBody": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "pattern": "^(single|multiple|judge|blank|compute|essay)$",
-            "title": "Type"
-          },
-          "count": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Count"
-          },
-          "difficulty": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^(低|中|高|地狱)$"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Difficulty"
-          }
-        },
-        "type": "object",
-        "required": [
-          "type",
-          "count"
-        ],
-        "title": "TypeCountBody"
       },
       "UserNoBody": {
         "properties": {
@@ -12574,6 +15327,351 @@
           "message"
         ],
         "title": "VectorStoreStatus"
+      },
+      "ChatOriginalShortageConfirmation": {
+        "description": "绑定到待确认助手消息的原题缺额选择。",
+        "properties": {
+          "message_id": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Message Id",
+            "type": "string"
+          },
+          "choice": {
+            "enum": [
+              "original_only",
+              "fill_with_variants"
+            ],
+            "title": "Choice",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "choice"
+        ],
+        "title": "ChatOriginalShortageConfirmation",
+        "type": "object"
+      },
+      "ExistingQuestion": {
+        "description": "Question fields needed to compare an existing preview or saved question.",
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/QuestionType"
+          },
+          "stem": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Stem",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/OptionItem"
+            },
+            "maxItems": 8,
+            "title": "Options",
+            "type": "array"
+          }
+        },
+        "required": [
+          "type",
+          "stem"
+        ],
+        "title": "ExistingQuestion",
+        "type": "object"
+      },
+      "ChatMessageBody": {
+        "description": "旧版 JSON 发送入口所接受的对话消息。",
+        "properties": {
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Id"
+          },
+          "revision_version": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision Version"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Of"
+          },
+          "source_clarification_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Clarification Id"
+          },
+          "original_shortage_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOriginalShortageConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode Suggestion Id"
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "deprecated": true,
+            "description": "仅兼容绑定 source_clarification_id 的旧确认；普通消息不接受来源覆盖",
+            "title": "Source Mode"
+          },
+          "message": {
+            "default": "",
+            "description": "消息文本；发送附件、重试或提交结构化确认时可为空",
+            "maxLength": 2048,
+            "title": "Message",
+            "type": "string"
+          },
+          "existing_stems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Existing Stems",
+            "type": "array"
+          },
+          "existing_questions": {
+            "items": {
+              "$ref": "#/components/schemas/ExistingQuestion"
+            },
+            "maxItems": 200,
+            "title": "Existing Questions",
+            "type": "array"
+          },
+          "images": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Images",
+            "type": "array"
+          },
+          "mode": {
+            "default": "generate",
+            "title": "Mode",
+            "type": "string"
+          },
+          "switch_only": {
+            "default": false,
+            "title": "Switch Only",
+            "type": "boolean"
+          }
+        },
+        "title": "ChatMessageBody",
+        "type": "object"
+      },
+      "ChatMessageMetadata": {
+        "description": "对话消息参数，可与 multipart 文件或已保存附件配合使用。",
+        "properties": {
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Request Id"
+          },
+          "revision_version": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision Version"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Of"
+          },
+          "source_clarification_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Clarification Id"
+          },
+          "original_shortage_confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatOriginalShortageConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mode_suggestion_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode Suggestion Id"
+          },
+          "source_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "original",
+                  "variant_data",
+                  "variant_context",
+                  "new"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "deprecated": true,
+            "description": "仅兼容绑定 source_clarification_id 的旧确认；普通消息不接受来源覆盖",
+            "title": "Source Mode"
+          },
+          "message": {
+            "default": "",
+            "description": "消息文本；发送附件、重试或提交结构化确认时可为空",
+            "maxLength": 2048,
+            "title": "Message",
+            "type": "string"
+          },
+          "existing_stems": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Existing Stems",
+            "type": "array"
+          },
+          "existing_questions": {
+            "items": {
+              "$ref": "#/components/schemas/ExistingQuestion"
+            },
+            "maxItems": 200,
+            "title": "Existing Questions",
+            "type": "array"
+          },
+          "images": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Images",
+            "type": "array"
+          },
+          "mode": {
+            "default": "generate",
+            "title": "Mode",
+            "type": "string"
+          },
+          "switch_only": {
+            "default": false,
+            "title": "Switch Only",
+            "type": "boolean"
+          }
+        },
+        "title": "ChatMessageMetadata",
+        "type": "object"
       }
     }
   }

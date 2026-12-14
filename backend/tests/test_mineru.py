@@ -1,10 +1,13 @@
 """通过真实 PDF 与 HTTP 假传输验证 MinerU 分片缓存、错误字段和脱敏出口。"""
 
+import hashlib
 import io
 import json
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pymupdf
@@ -12,9 +15,12 @@ import pytest
 from fastapi.testclient import TestClient
 from redis import Redis
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile
 
+from app.config import settings
 from app.models import Document
-from app.services import cache, mineru
+from app.services import cache, chat_attachments, mineru
+from app.services.generation_cancellation import GenerationCanceled
 from app.services.rag import vectorstore
 from conftest import create_bank
 
@@ -70,6 +76,7 @@ class _MineruServer:
     """假供应商只模拟 HTTP，不替换真实 OCR 服务和错误分类逻辑。"""
 
     fail_parse: bool = True
+    pending_parse: bool = False
     archive_prefix: str = ""
     requests: list[httpx.Request] = field(default_factory=list)
     submitted: list[str] = field(default_factory=list)
@@ -98,7 +105,9 @@ class _MineruServer:
             f"{_FAKE_BASE_URL}/extract-results/batch/fake-cache-batch"
         ):
             self.poll_count += 1
-            if self.fail_parse:
+            if self.pending_parse:
+                items = [{"file_name": name, "state": "running"} for name in self.submitted]
+            elif self.fail_parse:
                 items = [{
                     "file_name": self.submitted[0], "state": "failed",
                     "err_code": -60007, "err_msg": _FAKE_PROVIDER_TEXT,
@@ -117,6 +126,12 @@ class _MineruServer:
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w") as result:
                 result.writestr(f"{self.archive_prefix}full.md", _result_markdown(index))
+                result.writestr(f"{self.archive_prefix}fake_content_list.json", json.dumps([
+                    {"type": "text", "text": f"Downloaded part {index:02d}", "text_level": 1,
+                     "page_idx": 0},
+                    {"type": "text", "text": "Fake newly parsed OCR content.", "page_idx": 0},
+                    {"type": "text", "text": "Unknown paragraph.", "page_idx": 0},
+                ]))
             return httpx.Response(200, content=archive.getvalue())
         pytest.fail(f"意外的假服务请求：{request.method} {request.url.host} {request.url.path}")
 
@@ -199,6 +214,10 @@ def test_extract_pdf_merges_cached_and_downloaded_parts_in_page_order(
     assert [pages for _, pages in mineru_server.uploads] == expected_uploaded_pages
     assert mineru_server.downloaded == list(reversed(range(4, total_parts)))
     assert mineru_server.poll_count == 1
+    pages = mineru.markdown_page_lookup(source, result_dir, page_count)
+    plan = mineru._plan_parts(page_count)
+    assert pages["# Downloaded part 04"] == plan[4][0] + 1
+    assert "Fake newly parsed OCR content." not in pages
     assert progress == [(done, total_parts) for done in range(4, total_parts + 1)]
     for index, content in enumerate(cached):
         assert (result_dir / f"part_{index:02d}" / "full.md").read_text("utf-8") == content
@@ -207,6 +226,16 @@ def test_extract_pdf_merges_cached_and_downloaded_parts_in_page_order(
     assert mineru.extract_pdf(_FAKE_TOKEN, source, result_dir) == (expected, result_dir)
     assert len(mineru_server.requests) == requests_before_retry
     _assert_batch_record(result_dir)
+
+    # A later part can have a valid manifest while the previously merged OCR is still active.
+    part_dir = result_dir / "part_04"
+    part_manifest = json.loads((part_dir / "full.manifest.json").read_bytes())
+    mineru._publish_markdown(
+        part_dir, _result_markdown(4) + "\n\nNew OCR output.",
+        part_manifest["identity"], structured_content=part_manifest["structured_content"],
+    )
+    assert mineru.read_cached_markdown(source, result_dir) == expected
+    assert mineru.markdown_page_lookup(source, result_dir, page_count) == {}
 
 
 def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
@@ -222,6 +251,10 @@ def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
     markdown, returned_dir = mineru.extract_pdf(_FAKE_TOKEN, source, result_dir)
 
     assert markdown == _result_markdown(0)
+    assert mineru.markdown_page_lookup(source, result_dir, 1) == {
+        "# Downloaded part 00": 1,
+        "Fake newly parsed OCR content.": 1,
+    }
     assert returned_dir == result_dir / "fake-result"
     assert (returned_dir / "full.md").read_text(encoding="utf-8") == markdown
     assert mineru_server.submitted == ["fake-scan.pdf"]
@@ -235,6 +268,97 @@ def test_extract_pdf_single_page_uploads_and_downloads_nested_zip(
         else:
             assert "Authorization" not in request.headers
     _assert_batch_record(result_dir)
+
+
+def test_historical_ocr_cache_reuses_markdown_without_unbound_page_numbers(
+    tmp_path: Path, mineru_server: _MineruServer,
+) -> None:
+    """旧缓存同目录的内容列表即使匹配正文，也无法证明页码属于该次识别。"""
+    source = tmp_path / "fake-scan.pdf"
+    source.write_bytes(_make_pdf(2))
+    result_dir = tmp_path / "ocr"
+    relative = Path("historical-result/full.md")
+    markdown = "# Exercises\n\nSolve the equation."
+    mineru._publish_markdown(result_dir, markdown, mineru._cache_identity(source, 2), relative)
+    sidecar = result_dir / relative.parent / "fake_content_list.json"
+    sidecar.write_text(
+        json.dumps([{"type": "text", "text": "Solve the equation.", "page_idx": 1}]),
+        encoding="utf-8",
+    )
+
+    assert mineru.extract_pdf(_FAKE_TOKEN, source, result_dir) == (
+        markdown, result_dir / relative.parent,
+    )
+    assert mineru.markdown_page_lookup(source, result_dir, 2) == {}
+    assert mineru_server.requests == []
+
+
+@pytest.mark.parametrize("damage", ["none", "range", "hash", "full", "upload_hash"])
+def test_missing_pdf_requires_validated_full_content_and_parts(tmp_path, monkeypatch, damage):
+    """只有完整分片范围、源身份及正文哈希一致时才可离线恢复。"""
+    monkeypatch.setattr(mineru, "MAX_PAGES", 15)
+    source = tmp_path / "scan.pdf"
+    source.write_bytes(_make_pdf(16))
+    result_dir = tmp_path / "ocr"
+    identity = mineru._cache_identity(source, 16)
+    first, second = "第一片：函数定义。", "第二片：求函数的导数。"
+    mineru._publish_markdown(
+        result_dir / "part_00", first,
+        identity | {"page_start": 0, "page_end": 15, "part_index": 0},
+    )
+    second_dir = result_dir / "part_01"
+    sidecar = "[{\"type\":\"text\",\"text\":\"第二片：求函数的导数。\",\"page_idx\":0}]".encode()
+    second_dir.mkdir()
+    (second_dir / "structured.json").write_bytes(sidecar)
+    mineru._publish_markdown(
+        second_dir, second,
+        identity | {"page_start": 14 if damage == "range" else 15, "page_end": 16, "part_index": 1},
+        structured_content={"path": "structured.json", "sha256": hashlib.sha256(sidecar).hexdigest()},
+    )
+    full = f"{first}\n\n{second}"
+    mineru._publish_markdown(result_dir, "不同全文" if damage == "full" else full, identity)
+    if damage == "hash":
+        (second_dir / "full.md").write_text("第二片：求函数的积分。", encoding="utf-8")
+    source.unlink()
+    upload_hash = "0" * 64 if damage == "upload_hash" else identity["source_sha256"]
+    cached = mineru.read_cached_without_pdf(result_dir, page_count=16, source_sha256=upload_hash)
+    assert cached == ((full, 16, {second: 16}) if damage == "none" else None)
+
+
+@pytest.mark.parametrize(("page_count", "cancel_during_wait"), [(1, False), (1, True), (16, False)])
+def test_chat_scan_cancellation_stops_pending_mineru_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mineru_server: _MineruServer,
+    page_count: int,
+    cancel_during_wait: bool,
+) -> None:
+    """真实扫描附件经假 HTTP 进入 OCR，取消后清理文件并结束本地轮询。"""
+    monkeypatch.setattr(settings, "chat_attachment_dir", str(tmp_path))
+    monkeypatch.setattr(mineru, "MAX_PAGES", 15)
+    monkeypatch.setattr(mineru, "POLL_INTERVAL", 5)
+    mineru_server.pending_parse = True
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        if not cancel_during_wait or sleeps or seconds > 0.5:
+            pytest.fail(f"OCR polling did not stop promptly after cancellation: {seconds=}")
+        sleeps.append(seconds)
+
+    def cancel_check() -> None:
+        if mineru_server.poll_count and (not cancel_during_wait or sleeps):
+            raise GenerationCanceled
+
+    monkeypatch.setattr(mineru, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    scan = UploadFile(io.BytesIO(_make_pdf(page_count)), filename="fake-scan.pdf")
+    with pytest.raises(GenerationCanceled):
+        with chat_attachments.prepare_attachments([scan], _FAKE_TOKEN, cancel_check):
+            pytest.fail("The canceled attachment reached promotion")
+
+    assert mineru_server.poll_count == 1
+    assert len(mineru_server.uploads) == (2 if page_count > 15 else 1)
+    assert mineru_server.downloaded == []
+    assert list((tmp_path / ".staging").iterdir()) == []
 
 
 @pytest.mark.parametrize(

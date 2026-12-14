@@ -1,5 +1,6 @@
 /** 题库信息编辑弹窗：基本信息、创建者管理成员、文档预览与入库进度 */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { SetStateAction } from 'react'
 import {
   Download,
   Eye,
@@ -17,10 +18,12 @@ import { openPdfDocument } from '../../../api/documentPreview'
 import { assertCurrentSession, getSessionGeneration } from '../../../api/session'
 import { useToast } from '../../../store/ToastContext'
 import { updateBank } from '../../../api/backend'
-import { Avatar, DocumentDropZone, DocumentFailure, FormatBadge, SectionTitle } from './shared'
+import { Avatar, DocumentDropZone, DocumentFailure, FormatBadge, OriginalPdfButton, SectionTitle } from './shared'
+import { DocumentSources } from '../../ui/DocumentSources'
 import DocPreviewModal from './DocPreviewModal'
 import { useDocUpload } from './useDocUpload'
 import { useDocDeletion } from './useDocDeletion'
+import { useDocReprocess } from './useDocReprocess'
 
 export default function BankEditModal({
   bank,
@@ -38,18 +41,35 @@ export default function BankEditModal({
   const [memberAccount, setMemberAccount] = useState('')
   const [memberRole, setMemberRole] = useState<'editor' | 'readonly'>('readonly')
   const [docs, setDocs] = useState(bank.docs)
-  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocs, onChanged)
+  const documentVersion = useRef(0)
+  const setDocsWithVersion = useCallback((next: SetStateAction<BankDoc[]>) => {
+    documentVersion.current += 1
+    setDocs(next)
+  }, [])
   const [members, setMembers] = useState(bank.members)
   const [preview, setPreview] = useState<BankDoc | null>(null)
   const [saving, setSaving] = useState(false)
   const session = useRef(getSessionGeneration())
-  const { start, busy: uploading } = useDocUpload(bank.id, () => {
-    onChanged()
-    void bankApi.getBankDetail(bank.id).then((fresh) => {
+  const refreshDocs = useCallback(async () => {
+    const version = documentVersion.current
+    try {
+      const fresh = await bankApi.getBankDetail(bank.id)
       assertCurrentSession(session.current)
-      setDocs(fresh.docs)
-    })
-      .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+      if (version !== documentVersion.current) return
+      setDocsWithVersion(fresh.docs)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
+    }
+  }, [bank.id, setDocsWithVersion, showToast])
+  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, (id) => {
+    onChanged(id)
+    void refreshDocs()
+  })
+  const { reprocess, reprocessingIds } = useDocReprocess(bank.id, setDocsWithVersion, onChanged, refreshDocs)
+  const { start, busy: uploading } = useDocUpload(bank.id, () => {
+    documentVersion.current += 1
+    onChanged()
+    void refreshDocs()
   }, showToast)
 
   const iconBtn = 'flex h-7 w-7 items-center justify-center rounded-md transition-colors'
@@ -60,16 +80,10 @@ export default function BankEditModal({
     if (!processing) return
     const timer = window.setInterval(() => {
       if (session.current !== getSessionGeneration()) return
-      void bankApi
-        .getBankDetail(bank.id)
-        .then((fresh) => {
-          assertCurrentSession(session.current)
-          setDocs(fresh.docs)
-        })
-        .catch((err) => showToast(err instanceof Error ? err.message : '刷新文档失败', 'error'))
+      void refreshDocs()
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [processing, bank.id, showToast])
+  }, [processing, refreshDocs])
 
   const close = () => {
     if (uploading || saveLock.current) {
@@ -100,7 +114,7 @@ export default function BankEditModal({
       const fresh = await bankApi.getBankDetail(bank.id)
       assertCurrentSession(session.current)
       setName(fresh.name)
-      setDocs(fresh.docs)
+      setDocsWithVersion(fresh.docs)
       setMembers(fresh.members)
       onChanged()
       showToast('题库信息已保存', 'success')
@@ -280,20 +294,22 @@ export default function BankEditModal({
               {docs.map((d) => {
                 const deleting = d.status === 'deleting'
                 const deletingNow = pendingIds.has(d.id)
-                const busy = d.status && !['ready', 'failed', 'deleting'].includes(d.status)
-                const failed = d.status === 'failed'
+                const reprocessing = reprocessingIds.has(d.id)
+                const busy = reprocessing || (d.status && !['ready', 'failed', 'deleting'].includes(d.status))
+                const failed = !reprocessing && d.status === 'failed'
+                const partial = d.sourceAvailability?.original === true && d.sourceAvailability.simplified === false
                 return (
                   <li key={d.id} className="rounded-lg border border-line px-3 py-2">
                     <div className="flex items-center gap-2.5">
                       <FormatBadge format={d.format} />
                       <span className="flex-1 truncate text-sm text-ink">{d.name}</span>
                       <span
-                        title={failed ? d.stage ?? '' : undefined}
+                        role="status"
                         className={`mr-3 text-xs ${
-                          deleting || deletingNow ? 'text-amber-700' : failed ? 'text-red-500' : busy ? 'text-primary' : 'text-emerald-600'
+                          deleting || deletingNow ? 'text-amber-700' : failed ? 'text-red-500' : busy ? 'text-primary' : partial ? 'text-amber-700' : 'text-emerald-600'
                         }`}
                       >
-                        {deleting || deletingNow ? '删除中' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : '可用'}
+                        {deleting || deletingNow ? '删除中' : reprocessing ? '正在提交重试…' : failed ? '入库失败' : busy ? `${d.stage ?? '处理中'} ${d.progress ?? 0}%` : partial ? '部分可用' : '可用'}
                       </span>
                       <button
                         type="button"
@@ -337,19 +353,11 @@ export default function BankEditModal({
                       </button>
                     </div>
                     {!deleting && !deletingNow && ['DOCX', 'XLSX'].includes(d.format.toUpperCase()) && <p className="mt-1 text-xs text-ink-3">暂不支持内联预览，请使用下载按钮。</p>}
-                    <DocumentFailure doc={d} onRetry={bank.canUpload && !deletingNow ? async () => {
-                      try {
-                        await bankApi.reprocessDoc(bank.id, d.id)
-                        assertCurrentSession(session.current)
-                        onChanged()
-                        showToast(`「${d.name}」已重新排队解析`, 'success')
-                        const fresh = await bankApi.getBankDetail(bank.id)
-                        assertCurrentSession(session.current)
-                        setDocs(fresh.docs)
-                      } catch (err) {
-                        showToast(err instanceof Error ? err.message : '重新解析失败', 'error')
-                      }
-                    } : undefined} />
+                    <div className="flex flex-wrap items-center gap-x-2">
+                      <DocumentSources availability={d.sourceAvailability} processing={!!busy} showErrors={!failed} />
+                      <OriginalPdfButton bankId={bank.id} doc={d} disabled={deleting || deletingNow} />
+                    </div>
+                    <DocumentFailure doc={d} reprocessing={reprocessing} onRetry={bank.canUpload && !deletingNow && !saving ? (source) => void reprocess(d, source) : undefined} />
                   </li>
                 )
               })}

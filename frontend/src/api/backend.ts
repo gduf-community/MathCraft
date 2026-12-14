@@ -1,25 +1,32 @@
 /** 真实后端 API 层：统一封装 fetch、token、字段映射。 */
 import type {
   AssembleRecord,
-  ChatMode,
-  ChatReply,
   Difficulty,
   DocumentStatus,
   ExamWindow,
   FavoriteGroup,
+  GenerationSourceMode,
   KbDocument,
   KnowledgeBase,
   OptionItem,
   PaperModule,
   Question,
+  QuestionClassification,
+  QuestionDifficultyReview,
+  QuestionProvenance,
+  QuestionRevision,
+  ChatAttachment,
+  ChatMode,
   QuestionType,
   StudySpace,
   TeacherProfile,
 } from '../types'
+import type { ChapterDelivery, TargetChapter } from '../types/chapter'
 
 import { apiUrl } from './urls'
 import { downloadDocument as downloadPreviewDocument, fetchDocumentText as fetchPreviewText, openPdfDocument as openPdfPreview } from './documentPreview'
 import type { TextDocumentFormat } from './documentPreview'
+import { mapDocumentSourceAvailability } from './documentSourceAvailability'
 import { ApiError, authenticatedOperation, request } from './session'
 export { ApiError, request, setApiToken } from './session'
 
@@ -274,6 +281,10 @@ export interface ApiDocument {
   stage?: string | null
   progress: number
   chunk_count: number
+  original_status?: 'ready' | 'unavailable'
+  simplified_status?: 'ready' | 'unavailable'
+  original_error?: string | null
+  simplified_error?: string | null
   ocr_status?: string | null
   error_message?: string | null
   created_at: string
@@ -287,7 +298,8 @@ export function formatFileSize(bytes: number): string {
 
 export function mapDocument(doc: ApiDocument): KbDocument & { api: ApiDocument } {
   return { id: doc.id, kbId: doc.bank_id, name: doc.name,
-    status: doc.status, stage: doc.stage, progress: doc.progress, api: doc }
+    status: doc.status, stage: doc.stage, progress: doc.progress,
+    sourceAvailability: mapDocumentSourceAvailability(doc), api: doc }
 }
 
 export async function listDocuments(bankId: string, signal?: AbortSignal): Promise<ApiDocument[]> {
@@ -349,8 +361,18 @@ export async function uploadDocument(
   }))
 }
 
-export async function reprocessDocument(bankId: string, docId: string): Promise<void> {
-  await request<void>(`/api/banks/${bankId}/documents/${docId}/reprocess`, { method: 'POST' })
+export type DocumentReprocessSource = 'original' | 'simplified'
+export type DocumentReprocessResult = Pick<ApiDocument, 'status' | 'stage' | 'progress'>
+
+export async function reprocessDocument(
+  bankId: string,
+  docId: string,
+  source?: DocumentReprocessSource,
+): Promise<DocumentReprocessResult> {
+  return request(`/api/banks/${bankId}/documents/${docId}/reprocess`, {
+    method: 'POST',
+    body: source === undefined ? undefined : JSON.stringify({ source }),
+  })
 }
 
 export async function deleteDocument(bankId: string, docId: string): Promise<void> {
@@ -379,36 +401,21 @@ export async function viewDocument(bankId: string, docId: string): Promise<void>
 
 /* ---------------- 出题与题目 ---------------- */
 
-export interface GenerateBody {
-  request_id?: string
-  bank_id: string
-  document_id: string
-  types: { type: QuestionType; count: number }[]
-  difficulty: Difficulty
-  scope?: string
-  source_mode?: string
-  existing_stems?: string[]
-}
+type ApiQuestionDifficulty = Difficulty | '地狱'
 
 export interface ApiQuestion {
   id: string
+  updated_at?: string | null
   paper_question_id?: string
   source_question_id?: string | null
   type: QuestionType
   score: number
-  difficulty: Difficulty
-  /** 盲评加权总分 1~5，0 表示未评估（列表接口用 snake_case，出题结果用 camelCase） */
+  difficulty: ApiQuestionDifficulty
+  /** 四维加权总分 1~5，0 表示未评估（列表接口用 snake_case，出题结果用 camelCase） */
   difficulty_score?: number
   difficultyScore?: number
-  /** 盲评明细：各维分、判定档与缺陷码 */
-  difficulty_review?: {
-    total?: number
-    tier?: string
-    scores?: Record<string, number>
-    defectCodes?: string[]
-    suggestion?: string
-    passed?: boolean
-  } | null
+  difficulty_review?: QuestionDifficultyReview | null
+  difficultyReview?: QuestionDifficultyReview | null
   stem: string
   options: OptionItem[]
   answer?: string
@@ -417,6 +424,11 @@ export interface ApiQuestion {
   starred?: boolean
   favorite_group_id?: string | null
   doc_name?: string
+  docName?: string
+  classification?: QuestionClassification | null
+  provenance?: QuestionProvenance | null
+  target_chapter?: TargetChapter | null
+  source_mode?: GenerationSourceMode | null
   bank_id?: string
   document_id?: string
   batch_id?: string
@@ -426,12 +438,13 @@ export interface ApiQuestion {
 export function mapQuestion(q: ApiQuestion): Question {
   return {
     id: q.paper_question_id ?? q.id,
+    updatedAt: q.updated_at ?? undefined,
     no: q.no,
     type: q.type,
     score: q.score,
-    difficulty: q.difficulty,
+    difficulty: q.difficulty === '地狱' ? '高' : q.difficulty,
     difficultyScore: q.difficulty_score ?? q.difficultyScore ?? 0,
-    difficultyReview: q.difficulty_review ?? undefined,
+    difficultyReview: q.difficulty_review ?? q.difficultyReview ?? undefined,
     stem: q.stem,
     options: q.options ?? [],
     answer: q.answer ?? '',
@@ -439,52 +452,33 @@ export function mapQuestion(q: ApiQuestion): Question {
     knowledgePoint: q.knowledge_point ?? '',
     starred: !!q.starred,
     favGroupId: q.favorite_group_id ?? undefined,
-    docName: q.doc_name ?? '',
+    docName: q.doc_name ?? q.docName ?? '',
+    classification: q.classification ?? undefined,
+    provenance: q.provenance ?? undefined,
+    targetChapter: q.target_chapter ?? undefined,
+    sourceMode: q.source_mode ?? undefined,
   }
 }
 
-export async function startGeneration(body: GenerateBody): Promise<{ task_id: string }> {
-  return request<{ task_id: string }>('/api/generate/start', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
-}
-
-export interface GenerateProgress {
-  status: 'queued' | 'running' | 'canceling' | 'canceled' | 'done' | 'failed' | 'interrupted'
-  execution_finished: boolean
-  question_ids?: string[]
-  progress: number
-  stage: string
-  done: boolean
+export interface LatestGenerationBatch {
   batch_id: string | null
   questions: ApiQuestion[]
-  /** 出题中间件的处理统计：去重、重出、补解析的题数 */
-  review?: { duplicates: number; repaired?: number; regenerated: number; solved: number } | null
-  error: { message?: string; kind?: string; available?: number; requested?: number } | null
-}
-
-export async function getGenerationProgress(taskId: string): Promise<GenerateProgress> {
-  return request<GenerateProgress>(`/api/generate/progress/${taskId}`)
-}
-
-export async function findGenerationRequest(requestId: string): Promise<{ task_id: string }> {
-  return request(`/api/generate/requests/${requestId}`)
-}
-
-export async function cancelGeneration(taskId: string): Promise<GenerateProgress & { question_ids: string[] }> {
-  return request(`/api/generate/cancel/${taskId}`, { method: 'POST' })
+  chapter_delivery?: ChapterDelivery | null
 }
 
 export async function latestBatch(
   bankId?: string,
   documentId?: string,
   signal?: AbortSignal,
-): Promise<{ batch_id: string | null; questions: ApiQuestion[] }> {
+): Promise<LatestGenerationBatch> {
   const params = new URLSearchParams()
   if (bankId) params.set('bank_id', bankId)
   if (documentId) params.set('document_id', documentId)
   return request(`/api/generate/batches/latest?${params.toString()}`, { signal })
+}
+
+export function getGenerationBatch(batchId: string, signal?: AbortSignal): Promise<LatestGenerationBatch> {
+  return request(`/api/generate/batches/${encodeURIComponent(batchId)}`, { signal })
 }
 
 export async function listQuestions(params: {
@@ -505,6 +499,7 @@ export async function updateQuestionApi(q: Question): Promise<ApiQuestion> {
   return request<ApiQuestion>(`/api/questions/${q.id}`, {
     method: 'PUT',
     body: JSON.stringify({
+      expected_updated_at: q.updatedAt,
       type: q.type,
       score: q.score,
       difficulty: q.difficulty,
@@ -933,12 +928,12 @@ export interface ApiAttempt {
   submitted_at: string | null
 }
 
-export interface ApiAttemptQuestion {
+export interface ApiAttemptQuestion extends Pick<ApiQuestion, 'classification' | 'provenance'> {
   paper_question_id: string
   no: number
   type: QuestionType
   score: number
-  difficulty: Difficulty
+  difficulty: ApiQuestionDifficulty
   stem: string
   options: OptionItem[]
   knowledge_point: string
@@ -1000,6 +995,7 @@ export interface ModelSettings {
   deepseek_model_id: string
   deepseek_key_configured: boolean
   deepseek_key_masked: string | null
+  deepseek_base_url: string
   mineru_token_configured: boolean
   mineru_token_masked: string | null
   mineru_using_default: boolean
@@ -1016,6 +1012,7 @@ export async function getModelSettings(): Promise<ModelSettings> {
 
 export async function saveModelSettings(payload: {
   deepseek_api_key?: string
+  deepseek_base_url?: string
   mineru_token?: string
 }): Promise<void> {
   await request<void>('/api/users/me/model-settings', {
@@ -1024,10 +1021,13 @@ export async function saveModelSettings(payload: {
   })
 }
 
-export async function testDeepSeek(key?: string): Promise<void> {
+export async function testDeepSeek(key?: string, baseUrl?: string): Promise<void> {
   await request<void>('/api/users/me/model-settings/test-deepseek', {
     method: 'POST',
-    body: JSON.stringify(key ? { deepseek_api_key: key } : {}),
+    body: JSON.stringify({
+      ...(key ? { deepseek_api_key: key } : {}),
+      deepseek_base_url: baseUrl,
+    }),
   })
 }
 
@@ -1040,120 +1040,90 @@ export async function testMinerU(token?: string): Promise<void> {
 
 /* ---------------- 对话出题 ---------------- */
 
-export interface ChatSession {
-  session_id: string
-  bank_id: string
-  document_id: string
-  welcome?: string
+import {
+  cancelChat as cancelChatApi,
+  confirmChat as confirmChatApi,
+  createChatSession as createChatSessionApi,
+  createQuestionRevisionSession as createQuestionRevisionSessionApi,
+  deleteChatSession as deleteChatSessionApi,
+  downloadChatAttachment as downloadChatAttachmentApi,
+  getChatProgress as getChatProgressApi,
+  getChatSession as getChatSessionApi,
+  getChatTurn as getChatTurnApi,
+  listChatSessions as listChatSessionsApi,
+  readChatAttachment as readChatAttachmentApi,
+  resolveQuestionRevision as resolveQuestionRevisionApi,
+  sendChatMessage as sendChatMessageApi,
+  readChatConfirmation as readChatConfirmationApi,
+} from './chat'
+import type { ApiQuestionRevision, ChatSessionCreateBody, QuestionPreview } from './chat'
+
+export type {
+  ApiChatMessage,
+  ApiChatSessionSummary,
+  ApiQuestionRevision,
+  BackendChatDetail,
+  ChatMessageResult,
+  ChatSession,
+  ChatTurnStatus,
+  ChatTurnError,
+  OriginalShortageConfirmation,
+} from './chat'
+
+export function mapQuestionRevision(revision: ApiQuestionRevision): QuestionRevision {
+  return {
+    version: revision.version,
+    hasDraft: revision.has_draft,
+    question: mapQuestion(revision.question),
+  }
 }
 
-/** 历史会话列表项：标题取首条用户消息，按账号隔离 */
-export interface ApiChatSessionSummary {
-  session_id: string
-  title: string
-  bank_id: string
-  document_id: string
-  document_name?: string | null
-  last_message_at?: string | null
-  created_at?: string | null
+export function listChatSessions() { return listChatSessionsApi() }
+export function getChatSession(sessionId: string, signal?: AbortSignal) { return getChatSessionApi(sessionId, signal) }
+export function createChatSession(body: ChatSessionCreateBody, signal?: AbortSignal) {
+  return createChatSessionApi(body, signal)
 }
-
-export async function listChatSessions(): Promise<ApiChatSessionSummary[]> {
-  const data = await request<{ items: ApiChatSessionSummary[] }>('/api/chat/sessions')
-  return data.items
+export function createQuestionRevisionSession(questionId: string, signal?: AbortSignal) {
+  return createQuestionRevisionSessionApi(questionId, signal)
 }
-
-export interface ApiChatMessage {
-  id: string
-  role: 'user' | 'assistant'
-  text: string
-  batch_id?: string | null
-  created_at?: string
+export function resolveQuestionRevision(
+  sessionId: string, action: 'save' | 'discard', version: number, signal?: AbortSignal,
+) {
+  return resolveQuestionRevisionApi(sessionId, action, version, signal)
 }
-
-export interface BackendChatDetail {
-  mode: ChatMode
-  messages: ApiChatMessage[]
-}
-
-export async function getChatSession(sessionId: string, signal?: AbortSignal): Promise<BackendChatDetail> {
-  return request(`/api/chat/sessions/${sessionId}`, { signal })
-}
-
-export async function createChatSession(bankId: string, documentId: string, signal?: AbortSignal): Promise<ChatSession> {
-  return request<ChatSession>('/api/chat/sessions', {
-    method: 'POST',
-    body: JSON.stringify({ bank_id: bankId, document_id: documentId }),
-    signal,
-  })
-}
-
-export type ChatMessageResult = Omit<ChatReply, 'questions'> & { questions: ApiQuestion[] }
-
-export interface ChatTurnStatus {
-  status: 'running' | 'canceled' | 'done' | 'failed' | 'interrupted'
-  execution_finished: boolean
-  batch_id: string | null
-  result: ChatMessageResult | null
-}
-
-export async function sendChatMessage(
+export function sendChatMessage(
   sessionId: string,
   message: string,
-  existingStems: string[],
+  existingQuestions: QuestionPreview[],
   signal?: AbortSignal,
-  images: string[] = [],
+  attachments: readonly File[] | readonly string[] = [],
   mode: ChatMode = 'generate',
   switchOnly = false,
   requestId?: string,
-): Promise<ChatMessageResult> {
-  return request(`/api/chat/sessions/${sessionId}/messages`, {
-    method: 'POST',
-    body: JSON.stringify({
-      message,
-      existing_stems: existingStems,
-      mode,
-      switch_only: switchOnly,
-      request_id: requestId,
-      ...(images.length ? { images } : {}),
-    }),
-    signal,
-  })
+  options?: Parameters<typeof sendChatMessageApi>[8],
+) {
+  return sendChatMessageApi(sessionId, message, existingQuestions, signal, attachments, mode, switchOnly, requestId, options)
 }
-
-export async function confirmChat(
-  sessionId: string,
-  confirmId: string,
-  accepted: boolean,
-  signal?: AbortSignal,
-): Promise<{ reply: string; done: boolean }> {
-  return request(`/api/chat/sessions/${sessionId}/confirm`, {
-    method: 'POST',
-    body: JSON.stringify({ confirm_id: confirmId, accepted }),
-    signal,
-  })
+export function readChatAttachment(sessionId: string, attachment: ChatAttachment, signal: AbortSignal) {
+  return readChatAttachmentApi(sessionId, attachment, signal)
 }
-
-export async function getChatProgress(
-  sessionId: string,
-  signal?: AbortSignal,
-): Promise<{ active: boolean; percent: number; stage: string }> {
-  return request(`/api/chat/sessions/${sessionId}/progress`, { signal })
+export function downloadChatAttachment(sessionId: string, attachment: ChatAttachment, signal: AbortSignal) {
+  return downloadChatAttachmentApi(sessionId, attachment, signal)
 }
-
-export async function cancelChat(sessionId: string, requestId: string, signal: AbortSignal): Promise<ChatTurnStatus> {
-  return request(`/api/chat/sessions/${sessionId}/cancel?request_id=${encodeURIComponent(requestId)}`, {
-    method: 'POST', signal,
-  })
+export function confirmChat(sessionId: string, confirmId: string, accepted: boolean, signal?: AbortSignal) {
+  return confirmChatApi(sessionId, confirmId, accepted, signal)
 }
-
-export async function getChatTurn(sessionId: string, requestId: string, signal: AbortSignal): Promise<ChatTurnStatus> {
-  return request(`/api/chat/sessions/${sessionId}/requests/${encodeURIComponent(requestId)}`, { signal })
+export function readChatConfirmation(sessionId: string, confirmId: string, signal?: AbortSignal) {
+  return readChatConfirmationApi(sessionId, confirmId, signal)
 }
-
-export async function deleteChatSession(sessionId: string): Promise<void> {
-  await request<void>(`/api/chat/sessions/${sessionId}`, { method: 'DELETE' })
+export function getChatProgress(sessionId: string, signal?: AbortSignal) { return getChatProgressApi(sessionId, signal) }
+export function cancelChat(sessionId: string, requestId: string, signal: AbortSignal) {
+  return cancelChatApi(sessionId, requestId, signal)
 }
+export function getChatTurn(sessionId: string, requestId: string, signal: AbortSignal) {
+  return getChatTurnApi(sessionId, requestId, signal)
+}
+export function deleteChatSession(sessionId: string) { return deleteChatSessionApi(sessionId) }
 
 /* ---------------- 站内通知 ---------------- */
 

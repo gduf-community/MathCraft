@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -12,6 +12,7 @@ from app.config import BASE_DIR, settings
 from app.db import SessionLocal
 from app.errors import AppError
 from app.models import Bank, DeletionOperation, Document, DocumentChunk, RagSetting
+from app.models.bank import LEGACY_SOURCE_VERSION
 from app.schemas.rag_settings import (
     ActiveSettings, PendingSettings, RagSettingsBody, RagSettingsResult,
     RebuildStatus, ServiceTestBody, ServiceTestResult, VectorStoreStatus,
@@ -245,7 +246,15 @@ def run_rebuild(job_id: str) -> None:
             docs = db.query(Document).join(Bank, Bank.id == Document.bank_id).filter(
                 Bank.status == "active", Document.status == "ready"
             ).order_by(Document.bank_id, Document.id).all()
-            total = sum(doc.chunk_count for doc in docs)
+            published_chunks = db.query(DocumentChunk).filter(
+                or_(DocumentChunk.has_original.is_(True), DocumentChunk.has_simplified.is_(True)),
+            )
+            total = published_chunks.join(
+                Document, (Document.id == DocumentChunk.document_id)
+                & (Document.bank_id == DocumentChunk.bank_id),
+            ).join(Bank, Bank.id == Document.bank_id).filter(
+                Bank.status == "active", Document.status == "ready",
+            ).count()
             completed = 0
             dimension: int | None = None
             with use_snapshot(RuntimeSnapshot(candidate, job_id)):
@@ -256,10 +265,15 @@ def run_rebuild(job_id: str) -> None:
                     raise ValueError("embedding probe invalid")
                 dimension = len(probe[0])
                 for doc in docs:
-                    chunks = db.query(DocumentChunk).filter(
-                        DocumentChunk.document_id == doc.id
-                    ).order_by(DocumentChunk.chunk_index).all()
-                    if not chunks or len(chunks) != doc.chunk_count:
+                    versions = {
+                        version for version in (doc.original_version, doc.simplified_version)
+                        if version is not None
+                    } or {LEGACY_SOURCE_VERSION}
+                    chunks = published_chunks.filter(
+                        DocumentChunk.document_id == doc.id, DocumentChunk.bank_id == doc.bank_id,
+                    ).order_by(DocumentChunk.source_version, DocumentChunk.chunk_index).all()
+                    active_count = sum(chunk.source_version in versions for chunk in chunks)
+                    if not active_count or active_count != doc.chunk_count:
                         raise ValueError("ready document chunks inconsistent")
                     for offset in range(0, len(chunks), 32):
                         batch = chunks[offset:offset + 32]
@@ -273,6 +287,9 @@ def run_rebuild(job_id: str) -> None:
                                 "chunk_type": chunk.chunk_type or "general",
                                 "section": chunk.section or "",
                                 "chunk_index": chunk.chunk_index,
+                                "source_version": chunk.source_version,
+                                "has_original": chunk.has_original,
+                                "has_simplified": chunk.has_simplified,
                             }) for chunk in batch], vectors,
                             chunk_ids=[chunk.id for chunk in batch],
                         )

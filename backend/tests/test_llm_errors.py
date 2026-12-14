@@ -7,13 +7,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openai import OpenAI
-from sqlalchemy.orm import Session
 
-from app.models import Document, DocumentChunk
-from app.models.base import new_id
 from app.config import settings
 from app.services.rag import fts, llm, vectorstore
-from conftest import create_bank
 
 
 FAKE_KEY = "fake-llm-key-for-error-regression-only"
@@ -80,7 +76,10 @@ def _reject(request: httpx.Request, failure: int | str) -> httpx.Response:
     if failure == "connect":
         raise httpx.ConnectError(PRIVATE_ERROR, request=request)
     assert isinstance(failure, int)
-    return httpx.Response(failure, json={"error": {"message": PRIVATE_ERROR}})
+    return httpx.Response(failure, headers={"x-request-id": PRIVATE_MARKER}, json={"error": {
+        "message": PRIVATE_ERROR, "code": PRIVATE_MARKER, "param": "model",
+        "type": "invalid_request_error", PRIVATE_MARKER: PRIVATE_ERROR,
+    }})
 
 
 @pytest.mark.parametrize("failure,expected", FAILURES)
@@ -135,7 +134,16 @@ def test_llm_creation_error_is_safely_wrapped(
 
     assert len(requests) == 1, "传输与鉴权错误不能触发 JSON 修复重试"
     assert str(caught.value) == expected
-    exposed = "".join(traceback.format_exception(caught.value)) + caplog.text
+    diagnostic = caught.value.diagnostic
+    if isinstance(failure, int):
+        assert diagnostic.http_status == failure and diagnostic.kind == "http"
+        assert diagnostic.provider_code == "other" and diagnostic.provider_param == "model"
+        assert diagnostic.provider_type == "invalid_request_error"
+        assert diagnostic.request_ref and len(diagnostic.request_ref) == 16
+        assert diagnostic.response_shape["message"] == "string"
+    else:
+        assert diagnostic.kind == ("timeout" if failure == "timeout" else "connection")
+    exposed = diagnostic.model_dump_json() + "".join(traceback.format_exception(caught.value)) + caplog.text
     for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
         assert private not in exposed
 
@@ -210,76 +218,6 @@ def test_llm_stream_iteration_error_is_redacted_and_closed(
         assert private not in exposed
 
 
-@pytest.mark.parametrize("failure,expected", FAILURES + [
-    pytest.param("stream", GENERIC_ERROR, id="stream-iteration"),
-])
-def test_generation_sdk_error_is_redacted_in_progress(
-    client: TestClient, teacher: dict[str, str], db: Session,
-    sdk_transport: SdkTransport, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, failure: int | str, expected: str,
-) -> None:
-    """真实出题编排遇到 SDK 错误后，公开 progress 只含固定提示且释放生成锁。"""
-    bank = create_bank(client, teacher)
-    user_id = client.get("/api/auth/me", headers=teacher).json()["user"]["id"]
-    document_id = new_id("doc")
-    chunk_id = new_id("chunk")
-    db.add(Document(
-        id=document_id, bank_id=bank["id"], name="导数.md", format="MD", size_bytes=1,
-        storage_path="fake-unused-document.md", status="ready", uploader_id=user_id,
-    ))
-    db.flush()
-    db.add(DocumentChunk(
-        id=chunk_id, bank_id=bank["id"], document_id=document_id, chunk_index=0,
-        text="导数与求导法则", tokens="导数 求导 法则", char_count=8,
-    ))
-    fts.insert_rows(db, [{
-        "chunk_id": chunk_id, "bank_id": bank["id"], "document_id": document_id,
-        "tokens": "导数 求导 法则",
-    }])
-    db.commit()
-    # 向量存储为外部边界；实际 SQL/FTS 检索与出题编排均执行。
-    monkeypatch.setattr(vectorstore, "search", lambda *args, **kwargs: [])
-    assert client.put(
-        "/api/users/me/model-settings", headers=teacher, json={"deepseek_api_key": FAKE_KEY},
-    ).status_code == 200
-    requests: list[httpx.Request] = []
-
-    def reject(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        if failure == "stream":
-            # HyDE 使用非流接口，直接失败并降级；出题的流在交付增量后失败。
-            if json.loads(request.content).get("stream"):
-                return httpx.Response(
-                    200, headers={"content-type": "text/event-stream"},
-                    stream=ResponseStream("sse"),
-                )
-            return _reject(request, 400)
-        return _reject(request, failure)
-
-    sdk_transport(reject)
-    body = {
-        "bank_id": bank["id"], "document_id": document_id,
-        "types": [{"type": "single", "count": 1}], "difficulty": "中", "scope": "导数",
-    }
-    started = client.post("/api/generate/start", headers=teacher, json=body)
-    assert started.status_code == 202, started.text
-    task_id = started.json()["task_id"]
-
-    response = client.get(f"/api/generate/progress/{task_id}", headers=teacher)
-
-    assert requests, "必须到达真实 SDK 的假传输边界"
-    assert response.status_code == 200
-    progress = response.json()
-    assert progress["done"] is True
-    assert progress["error"] == {"message": expected}
-    assert progress["questions"] == []
-    assert progress["batch_id"] is None
-    for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
-        assert private not in response.text + caplog.text
-    # 同一用户再次请求可受理，说明失败任务没有遗留生成锁。
-    assert client.post("/api/generate/start", headers=teacher, json=body).status_code == 202
-
-
 @pytest.mark.parametrize("mode", ["text", "json", "stream"])
 def test_missing_key_keeps_fixed_configuration_hint(
     sdk_transport: SdkTransport, monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -352,17 +290,27 @@ def test_json_repairs_output_after_budget_escalation(sdk_transport: SdkTransport
     assert MESSAGES == [{"role": "user", "content": "fake test prompt"}]
 
 
+@pytest.mark.parametrize("content,category,fragment", [
+    ('{"synthetic-private": ["sensitive {},:[]",', "truncated", "{*:[*,"),
+    ('["synthetic-private"]', "top_level_non_object", "[*]"),
+    (PRIVATE_ERROR, "invalid_syntax", "*"),
+])
 def test_json_exhaustion_keeps_fixed_parse_hint(
     sdk_transport: SdkTransport, caplog: pytest.LogCaptureFixture,
+    content: str, category: str, fragment: str,
 ) -> None:
     """非法 JSON 重试耗尽后保留解析类别，异常栈与日志不输出模型内容。"""
-    sdk_transport(lambda request: _completion(PRIVATE_ERROR))
+    sdk_transport(lambda request: _completion(content))
 
     with pytest.raises(llm.LLMError) as caught:
         llm.chat_json(MESSAGES, api_key=FAKE_KEY, retries=0)
 
     assert str(caught.value) == INVALID_JSON_ERROR
     assert llm.friendly_error(caught.value) == INVALID_JSON_ERROR
+    diagnostic = caught.value.diagnostic
+    assert diagnostic.format_error == category and diagnostic.response_fragment == fragment
+    assert diagnostic.json_error_position is not None and diagnostic.finish_reason == "stop"
+    assert "synthetic-private" not in diagnostic.model_dump_json()
     exposed = "".join(traceback.format_exception(caught.value)) + caplog.text
     for private in (PRIVATE_MARKER, FAKE_KEY, PRIVATE_URL, "Bearer"):
         assert private not in exposed

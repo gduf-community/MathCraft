@@ -20,6 +20,8 @@ export default function FavoritesTab() {
     deleteQuestion,
     updateQuestion,
     showToast,
+    role,
+    openQuestionRevision,
   } = useApp()
   const [activeGroupId, setActiveGroupId] = useState('default')
   // 默认分组 id 由后端返回，首次加载后自动对齐
@@ -220,6 +222,7 @@ export default function FavoritesTab() {
             <button
               type="button"
               disabled={!checked.length}
+              title="永久删除所选原题，相关修题记录仅供查看"
               onClick={() => void batchDelete()}
               className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors ${
                 checked.length
@@ -261,6 +264,7 @@ export default function FavoritesTab() {
                 key={q.id}
                 q={q}
                 index={idx + 1}
+                onRevise={role === 'teacher' ? openQuestionRevision : undefined}
                 snapshot={snapshotCtx(checked, setChecked, toggleStar, deleteQuestion, updateQuestion, showToast)}
               />
             ))}
@@ -291,16 +295,14 @@ function snapshotCtx(
   setChecked: (v: string[]) => void,
   toggleStar: (id: string) => Promise<void>,
   deleteQuestion: (id: string) => Promise<void>,
-  updateQuestion: (q: Question) => Promise<void>,
+  updateQuestion: (q: Question) => Promise<boolean>,
   showToast: (msg: string) => void,
 ) {
   return {
     selectedIds: checked,
     toggleSelect: (id: string) =>
       setChecked(checked.includes(id) ? checked.filter((v) => v !== id) : [...checked, id]),
-    updateQuestion: (q: Question) => {
-      void updateQuestion(q)
-    },
+    updateQuestion,
     deleteQuestion: (id: string) => {
       void deleteQuestion(id)
       setChecked(checked.filter((v) => v !== id))

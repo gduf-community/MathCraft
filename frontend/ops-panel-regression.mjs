@@ -96,7 +96,23 @@ await context.route('**/*', async route => {
       const limit = Number(url.searchParams.get('limit') ?? 20), offset = Number(url.searchParams.get('offset') ?? 0)
       body = { ...meta, window: windowFor(url.searchParams), items: rows.slice(offset, offset + limit),
         page: { limit, offset, has_more: rows.length > offset + limit } }
-    } else body = { ...meta, run: fixture.find(run => run.run_id === decodeURIComponent(path.split('/').at(-1))) ?? fixture[0] }
+    } else {
+      const run = fixture.find(run => run.run_id === decodeURIComponent(path.split('/').at(-1))) ?? fixture[0]
+      body = { ...meta, run }
+      if (run.run_id === 'test_run_003' || run.run_id === 'test_run_009') {
+        body.model_diagnostic = run.run_id === 'test_run_003' ? {
+          kind: 'http', http_status: 429, provider_code: 'insufficient_quota', stage: 'question_turn',
+          request_ref: '0123456789abcdef', message: 'synthetic-private-do-not-render',
+        } : null
+        body.model_observations = [
+          { kind: 'candidate_schema', stage: 'candidate', format_error: 'schema_mismatch',
+            json_error_position: 0, response_fragment: '{*:[*]}',
+            response_shape: { content: 'string', unknown: 'synthetic-private-do-not-render' } },
+          { kind: 'no_candidates', stage: 'refill' },
+        ]
+        body.diagnostics_truncated = run.run_id === 'test_run_003'
+      }
+    }
   } else { unexpected.push(request.method() + ' ' + path); status = 404; body = {} }
   try { await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }) }
   catch (error) { if (!request.failure()) throw error }
@@ -162,6 +178,23 @@ try {
 
   })
   await nav('出题运行').click(); await rows().nth(19).waitFor()
+  await check('诊断解析拒绝越界数值、未脱敏片段及开放文本', async () => {
+    const rejected = await page.evaluate(async run => {
+      const { parseOpsRunDetail } = await import('/src/api/adminOps.ts')
+      const meta = { schema_version: 'v2', generated_at: run.accepted_at, run }
+      const invalid = [
+        { response_fragment: '{private}' }, { response_fragment: '*'.repeat(97) },
+        { json_error_position: -1 }, { model_ref: 'private-name' }, { format_error: 'private' },
+        { http_status: 600 }, { provider_type: 'private' }, { response_shape: { message: 'private' } },
+      ].map(fields => ({ model_observations: [{ kind: 'invalid_json', ...fields }] }))
+      invalid.push({ diagnostics_truncated: 'yes' }, { model_observations: Array(9).fill({ kind: 'http' }) })
+      return invalid.every(fields => {
+        try { parseOpsRunDetail({ ...meta, ...fields }); return false }
+        catch (error) { return error.code === 'INVALID_OPS_RESPONSE' }
+      })
+    }, fixture[0])
+    assert.ok(rejected)
+  })
   await check('offset 前后页、固定窗口及每页数量重置', async () => {
     await page.getByRole('button', { name: '下一页', exact: true }).click()
     await page.getByText('第 2 页', { exact: false }).waitFor()
@@ -202,6 +235,7 @@ try {
     await opener.click(); const dialog = page.getByRole('dialog', { name: '运行详情', exact: true })
     await dialog.getByRole('heading', { name: '运行结果', exact: true }).waitFor()
     assert.equal(await fact(dialog, '请求数量').innerText(), '未知')
+    assert.equal(await dialog.getByRole('heading', { name: '模型诊断' }).count(), 0)
     assert.equal(await fact(dialog, '已保存数量').innerText(), '未知')
     for (let index = 0; index < 6; index++) { await page.keyboard.press('Tab'); assert.ok(await dialog.evaluate(el => el.contains(document.activeElement))) }
     await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
@@ -210,6 +244,32 @@ try {
     await dialog.getByRole('heading', { name: '运行结果', exact: true }).waitFor()
     assert.equal(await fact(dialog, '已保存数量').innerText(), '0')
     await page.keyboard.press('Escape')
+  })
+  await check('终止原因、多项观测、截断提示与安全字段展示', async () => {
+    for (const [runId, terminal] of [['test_run_003', true], ['test_run_009', false]]) {
+      await page.getByRole('button', { name: `查看运行 ${runId}`, exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: '运行详情' })
+      await dialog.getByRole('heading', { name: '模型诊断' }).waitFor()
+      assert.equal(await dialog.getByRole('heading', { name: '终止原因' }).count(), Number(terminal))
+      assert.equal(await dialog.getByText(/观测记录已截断/).count(), Number(terminal))
+      if (terminal) {
+        await dialog.getByText('配额不足（insufficient_quota）').waitFor()
+        await dialog.getByText('0123456789abcdef').waitFor()
+      }
+      await dialog.getByRole('button', { name: '刷新详情' }).focus()
+      await page.keyboard.press('Tab')
+      const summary = dialog.getByText('候选题生成 · 候选题格式校验失败', { exact: true })
+      assert.ok(await summary.evaluate(el => el === document.activeElement))
+      await page.keyboard.press('Enter')
+      const observation = dialog.locator('details[open]')
+      assert.equal(await fact(observation, 'JSON 错误字符偏移').innerText(), '0')
+      assert.equal(await fact(observation, '脱敏结构片段').innerText(), '{*:[*]}')
+      assert.equal(await fact(observation, '格式错误').innerText(), '字段结构不符合要求')
+      assert.equal(await fact(observation, '响应结构').innerText(), 'content: string')
+      await dialog.getByText('补题 · 未生成候选题', { exact: true }).waitFor()
+      assert.ok(!(await dialog.textContent()).includes('synthetic-private'))
+      await page.keyboard.press('Escape')
+    }
   })
   await check('404仅不存在、503不可用及私有错误不回显', async () => {
     for (const [code, text] of [[404, '运行记录不存在'], [503, '运行数据暂不可用']]) {

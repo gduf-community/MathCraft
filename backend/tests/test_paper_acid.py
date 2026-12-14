@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import AttemptAnswer, Paper, PaperAttempt, User
+from app.models.base import new_id
 from app.schemas.paper import AttemptAnswerBody
 from app.services import attempts, grading
 from conftest import make_questions
@@ -220,9 +221,27 @@ def test_deleted_paper_history_can_be_found_and_removed_questions_explained(
     assert client.get(
         f"/api/papers/{paper_id}/attempt?space_id={space_id}", headers=student,
     ).json()["attempt"]["status"] == "submitted"
+    submitted = db.get(PaperAttempt, started["attempt"]["id"])
+    for snapshot in (None, "[]"):
+        db.add(PaperAttempt(
+            id=new_id("attempt"),
+            paper_id=paper_id,
+            space_id=space_id,
+            student_id=submitted.student_id,
+            status="submitted",
+            question_ids_json=snapshot,
+            total_score=8,
+        ))
+    db.commit()
+
     statistics = client.get(
         f"/api/papers/{paper_id}/statistics?space_id={space_id}", headers=teacher,
     )
     assert statistics.status_code == 200, statistics.text
-    assert {row["paper_question_id"] for row in statistics.json()["questions"]} == set(question_ids)
+    payload = statistics.json()
+    assert payload["submitted_count"] == 1
+    question_stats = payload["questions"]
+    assert [row["paper_question_id"] for row in question_stats] == question_ids
+    assert [row["average_score"] for row in question_stats] == [2.5, 1.5]
+    assert [row["correct_rate"] for row in question_stats] == [0.5, 0.5]
     assert client.get(f"/api/papers/{paper_id}?history=true", headers=teacher).status_code == 200

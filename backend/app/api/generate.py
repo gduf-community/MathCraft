@@ -1,185 +1,20 @@
-"""出题接口：异步任务（start + progress 轮询）、同步出题、最近批次（v2 5.5）。"""
+"""Read delivered question batches for the workbench."""
+import json
 
-from uuid import UUID
-
-from fastapi import APIRouter, BackgroundTasks, Depends, Response
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.deps import BankAccess, get_current_user, resolve_bank_access
+from app.deps import get_current_user
 from app.errors import AppError
-from app.models import Document, GenerationBatch, Question, User
-from app.models.ops_run import RunEntrypoint, RunErrorCode
-from app.schemas.api import (
-    GenerateCancellationResponse,
-    GenerateProgressResponse,
-    GenerateStartBody,
-    GenerateTaskResponse,
-)
-from app.schemas.auth import ErrorResponse
-from app.services import auth, generation, rag_settings
-from app.services.generation_lifecycle import GenerationRun, rollback_business
-from app.services.phoenix_tracing import trace_run
-from app.services.model_settings import require_deepseek_key
+from app.models import Favorite, GenerationBatch, Question, User
+from app.schemas.api import LatestGenerationBatch
+from app.services import generation
 
 router = APIRouter(prefix="/api/generate", tags=["generate"])
 
 
-def _resolve(access_body: GenerateStartBody, user: User, db: Session) -> BankAccess:
-    bank_id = access_body.bank_id or access_body.kb_id
-    if not bank_id:
-        raise AppError("BANK_NOT_FOUND", "缺少题库 id", status_code=400)
-    return resolve_bank_access(db, user, bank_id)
-
-
-def _validate_ready(access: BankAccess, body: GenerateStartBody, db: Session) -> Document:
-    document_id = body.document_id or body.doc_id
-    if not document_id:
-        raise AppError("DOCUMENT_NOT_FOUND", "缺少文档 id", status_code=400)
-    doc = db.get(Document, document_id)
-    if doc is None or doc.bank_id != access.bank.id:
-        raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", status_code=404)
-    if doc.status != "ready":
-        raise AppError(
-            "DOCUMENT_NOT_READY",
-            f"文档尚未完成入库（当前状态 {doc.status}），请稍后再试",
-            status_code=400,
-        )
-    return doc
-
-
-@router.post("/start", status_code=202, response_model=GenerateTaskResponse)
-def start_generation(
-    body: GenerateStartBody,
-    background: BackgroundTasks,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """创建异步出题任务。同一用户同时只允许一个进行中任务（409 GENERATION_BUSY）。"""
-    user_id, auth_version = user.id, user.auth_version
-    if body.request_id is not None and generation.find_request(db, user_id, str(body.request_id)):
-        task, _ = generation.accept_task_once(db, user_id, body, auth_version=auth_version)
-        return {"task_id": task.id}
-    access = _resolve(body, user, db)
-    _validate_ready(access, body, db)
-    api_key = require_deepseek_key(db, user.id)
-    task, created = generation.accept_task_once(db, user_id, body, auth_version=auth_version)
-    if not created:
-        return {"task_id": task.id}
-    try:
-        background.add_task(
-            generation.run_generation_task, task.id, user_id, api_key, body, run_id=task.run_id,
-            auth_version=auth_version,
-        )
-    except Exception:
-        generation.fail_submission(task)
-        raise
-    return {"task_id": task.id}
-
-
-@router.get("/requests/{request_id}", response_model=GenerateTaskResponse)
-def find_generation_request(
-    request_id: UUID, user: User = Depends(get_current_user), db: Session = Depends(get_db),
-):
-    """在当前账号内找回启动响应丢失的原任务。"""
-    task = generation.find_request(db, user.id, str(request_id))
-    if task is None:
-        raise AppError("TASK_NOT_FOUND", "任务不存在", 404)
-    return {"task_id": task.id}
-
-
-@router.post("/cancel/{task_id}", response_model=GenerateCancellationResponse, responses={
-    202: {"model": GenerateCancellationResponse, "description": "取消已受理，等待后台执行退出"},
-})
-def cancel_generation_task(
-    task_id: str, response: Response, user: User = Depends(get_current_user),
-):
-    """幂等取消指定任务；正在执行时保留忙碌门禁直到全部工作退出。"""
-    state = generation.cancel_task(task_id, user.id, user.auth_version)
-    if state["status"] == "canceling":
-        response.status_code = 202
-    return state
-
-
-@router.get("/progress/{task_id}", response_model=GenerateProgressResponse)
-def get_progress(task_id: str, user: User = Depends(get_current_user)):
-    """查询任务进度；任务完成时携带题目与批次 id。"""
-    data = generation.read_task(task_id, user_id=user.id)
-    if data is None:
-        raise AppError(
-            "TASK_NOT_FOUND",
-            "任务不存在、已失效或属于升级前任务；请检查最近生成批次，未完成的任务请重新生成",
-            status_code=404,
-        )
-    return data
-
-
-@router.post("", responses={
-    503: {"model": ErrorResponse, "description": "向量存储或嵌入服务暂不可用"},
-})
-@trace_run("parameterized", force_new=True)
-def generate_sync(
-    body: GenerateStartBody,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """同步出题（脚本与旧前端回退用）。原题数量不足时返回 422 need_confirm。"""
-    from app.services.rag import question_gen
-
-    auth_version = user.auth_version
-    access = _resolve(body, user, db)
-    doc = _validate_ready(access, body, db)
-    api_key = require_deepseek_key(db, user.id)
-    params = generation.build_params(body)
-    user_id, bank_id, document_id, doc_name = user.id, access.bank.id, doc.id, doc.name
-    db.rollback()
-    run = GenerationRun(RunEntrypoint.PARAMETERIZED, user_id, bank_id, document_id)
-    with run.observe(db):
-        run.begin(params)
-        hyde_text = generation.get_hyde(params, body, api_key)
-        try:
-            questions = question_gen.generate_questions(
-                params,
-                doc_name,
-                scope=body.scope or None,
-                existing_stems=body.existing_stems,
-                api_key=api_key,
-                hyde_text=hyde_text,
-            )
-        except question_gen.NeedConfirmError as exc:
-            run.fail(RunErrorCode.NEED_CONFIRM)
-            raise AppError(
-                "NEED_CONFIRM",
-                f"材料中「{exc.type_label}」的原题只有 {exc.available} 道，不足 {exc.requested} 道",
-                status_code=422,
-                kind="need_confirm",
-                available=exc.available,
-                requested=exc.requested,
-            ) from exc
-        from app.services import question_review
-
-        questions, _stats = question_review.review_questions(
-            db, user_id, questions, params, doc_name, api_key, hyde_text
-        )
-        db.rollback()
-        auth.assert_version(db, user_id, auth_version)
-        rag_settings.assert_mutations_allowed(db)
-        generation.validate_resources(db, user_id, bank_id, document_id)
-        generation.persist_batch(
-            db, user_id, bank_id, document_id, "parametric", params, hyde_text, questions,
-            commit=False, run=run,
-        )
-        try:
-            db.commit()
-        except BaseException:
-            rollback_business(db)
-            run.unknown()
-            raise
-        run.committed()
-        return [q.model_dump() for q in questions]
-
-
-@router.get("/batches/latest")
+@router.get("/batches/latest", responses={200: {"model": LatestGenerationBatch}})
 def latest_batch(
     bank_id: str = "",
     document_id: str = "",
@@ -198,13 +33,52 @@ def latest_batch(
     if batch is None:
         return {"batch_id": None, "questions": []}
     try:
-        document = generation.validate_resources(db, user.id, batch.bank_id, batch.document_id)
+        document_name = _document_name(db, user.id, batch)
     except AppError:
         return {"batch_id": None, "questions": []}
-    rows = db.query(Question).filter(Question.batch_id == batch.id).order_by(Question.created_at).all()
+    return _batch_payload(db, batch, document_name)
+
+
+@router.get("/batches/{batch_id}", responses={200: {"model": LatestGenerationBatch}})
+def saved_batch(
+    batch_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> dict:
+    """Read one owned batch and its surviving questions in a single question query."""
+    batch = db.query(GenerationBatch).filter_by(id=batch_id, user_id=user.id, status="done").first()
+    if batch is None:
+        raise AppError("BATCH_NOT_FOUND", "找不到出题批次", 404)
+    return _batch_payload(db, batch, _document_name(db, user.id, batch))
+
+
+def _document_name(db: Session, user_id: str, batch: GenerationBatch) -> str:
+    """Personal batches need ownership; material batches retain current source checks."""
+    if batch.bank_id is None and batch.document_id is None:
+        return ""
+    if batch.bank_id is None or batch.document_id is None:
+        raise AppError("QUESTION_RESOURCE_UNAVAILABLE", "批次来源绑定不完整", 409)
+    return generation.validate_resources(db, user_id, batch.bank_id, batch.document_id).name
+
+
+def _batch_payload(db: Session, batch: GenerationBatch, document_name: str) -> dict:
+    rows = db.query(Question).filter(
+        Question.batch_id == batch.id, generation.personal_question_access(batch.user_id),
+    ).order_by(
+        Question.created_at, Question.id,
+    ).all()
+    groups = {
+        favorite.question_id: favorite.group_id
+        for favorite in db.query(Favorite).filter(
+            Favorite.user_id == batch.user_id, Favorite.question_id.in_([row.id for row in rows]),
+        )
+    }
     return {
         "batch_id": batch.id,
+        **({"chapter_delivery": json.loads(batch.chapter_delivery_json)}
+           if batch.chapter_delivery_json else {}),
         "questions": [
-            generation.question_to_api(r, doc_name=document.name) for r in rows
+            generation.question_to_api(
+                row, doc_name=document_name, starred=row.id in groups,
+                favorite_group_id=groups.get(row.id),
+            ) for row in rows
         ],
     }

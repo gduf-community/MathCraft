@@ -10,10 +10,12 @@ import pytest
 
 from app import db as db_module
 from app.config import settings
+from app.models import ChatSession, Document, User
 from app.services import model_settings, secure_store
 from app.services.generation_cancellation import GenerationCanceled
 from app.services.rag import llm, qa, skills
 from app.services.rag.chat_flow import ChatCanceled
+from test_generation_runs import resources as resources
 from test_llm_merge_runtime import REAL_JSON, REAL_PLATFORM, runtime_sdk
 
 A = ("fake-a-key", "https://a.example.test/v1", "a-model")
@@ -176,20 +178,41 @@ def test_invalidation_prevents_inflight_old_read_from_republishing_cache(monkeyp
     assert len(reads) == 2
 
 
-def _ctx(canceled):
-    return SimpleNamespace(
-        session=SimpleNamespace(bank_id="fake-bank", document_id="fake-doc"),
+def _ctx(canceled, db, resources):
+    user = db.get(User, resources["owner"])
+    session = db.get(ChatSession, resources["session_id"])
+    document = db.get(Document, resources["document_id"])
+    assert user is not None and session is not None and document is not None
+    document.simplified_version = "test-version"
+    db.commit()
+    return skills.ChatContext(
+        db=db, user=user, session=session, slot_state={}, existing_stems=None, hyde_text=None,
         message="解释定义", history=[], api_key="fake-personal-key", doc_name="fake.pdf",
         progress_cb=lambda *_: None, cancel_check=canceled.is_set,
+        images=None, image_filenames=(), attachment_context="",
+        qa_source="simplified", has_original=False,
     )
 
 
-def test_qa_skill_cancel_after_invalid_json_stops_sdk_retry(runtime_sdk, monkeypatch):
+def test_qa_skill_cancel_after_invalid_json_stops_sdk_retry(
+    runtime_sdk, monkeypatch, resources, db,
+):
     canceled = Event()
+    context = _ctx(canceled, db, resources)
+    scope = qa.material_retrieval.MaterialScope(
+        context.session.bank_id, context.session.document_id, simplified_version="test-version",
+    )
     calls = []
     monkeypatch.setattr(llm, "get_platform_llm", lambda: None)
-    monkeypatch.setattr(qa, "chat_json", REAL_JSON)
-    monkeypatch.setattr(qa, "retrieve_for_generation", lambda *a, **k: [{"text": "fixture"}])
+    monkeypatch.setattr(qa, "answer_with_sdk", lambda msgs, **kw: REAL_JSON(
+        msgs, api_key=kw["api_key"], cancel_check=kw["cancel_check"],
+    ))
+    def prefetch(bank_id, document_id, *args, **kwargs):
+        assert (bank_id, document_id) == (scope.bank_id, scope.document_id)
+        assert kwargs["user_id"] == context.user.id and kwargs["pinned_scope"] == scope
+        return qa.material_retrieval.MaterialHits("test-version", [{"text": "fixture"}]), scope
+
+    monkeypatch.setattr(qa, "_prefetch_material", prefetch)
 
     def respond(request):
         calls.append(request)
@@ -201,32 +224,37 @@ def test_qa_skill_cancel_after_invalid_json_stops_sdk_retry(runtime_sdk, monkeyp
 
     runtime_sdk(("fake-personal-key", settings.deepseek_base_url, settings.deepseek_model), respond)
     with pytest.raises(ChatCanceled):
-        skills.run_qa(_ctx(canceled))
+        skills.run_qa(context)
     assert len(calls) == 1
 
 
 @pytest.mark.parametrize("stage", ["before-retrieval", "retrieval", "model-direct"])
-def test_qa_skill_cancellation_never_becomes_fallback_reply(monkeypatch, stage):
+def test_qa_skill_cancellation_never_becomes_fallback_reply(monkeypatch, stage, resources, db):
     canceled = Event()
+    context = _ctx(canceled, db, resources)
+    scope = qa.material_retrieval.MaterialScope(
+        context.session.bank_id, context.session.document_id, simplified_version="test-version",
+    )
     calls = []
     if stage == "before-retrieval":
         canceled.set()
 
     def retrieve(*args, **kwargs):
+        assert args[0] == scope
         calls.append("retrieve")
         if stage == "retrieval":
             canceled.set()
-            return []
-        return [{"text": "fixture"}]
+            return qa.material_retrieval.MaterialHits("test-version", [])
+        return qa.material_retrieval.MaterialHits("test-version", [{"text": "fixture"}])
 
     def model(*args, **kwargs):
         calls.append("model")
         raise GenerationCanceled("fixture direct cancel")
 
-    monkeypatch.setattr(qa, "retrieve_for_generation", retrieve)
-    monkeypatch.setattr(qa, "chat_json", model)
+    monkeypatch.setattr(qa.material_retrieval, "search_pinned", retrieve)
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
     with pytest.raises(ChatCanceled):
-        skills.run_qa(_ctx(canceled))
+        skills.run_qa(context)
     assert calls == ([] if stage == "before-retrieval" else (
         ["retrieve"] if stage == "retrieval" else ["retrieve", "model"]
     ))

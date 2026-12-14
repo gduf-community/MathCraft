@@ -1,5 +1,7 @@
 /** 题库真实 API 适配层：保留题库页原有数据结构，数据全部来自后端。 */
 import type { ApiBank, ApiBankMember, ApiDocument } from './backend'
+import type { DocumentSourceAvailability, KbDocument, KnowledgeBase } from '../types'
+import { mapDocumentSourceAvailability } from './documentSourceAvailability'
 import { assertCurrentSession, getSessionGeneration } from './session'
 import {
   createBank as createBankApi,
@@ -13,6 +15,8 @@ import {
   joinBank,
   listBankMembers,
   addBankMember,
+  mapBankToKnowledgeBase,
+  mapDocument,
   listBanks,
   listDocuments,
   quitBank,
@@ -31,12 +35,14 @@ export interface BankDoc {
   name: string
   format: string
   size: string
+  isScanned: boolean
   status?: string
   /** 当前处理阶段描述（如「正在解析文档」「OCR 完成，正在切片」） */
   stage?: string | null
   progress?: number
   errorMessage?: string | null
   ocrStatus?: string | null
+  sourceAvailability?: DocumentSourceAvailability
 }
 
 export interface BankMember {
@@ -79,17 +85,28 @@ export function setCurrentUser(name: string) {
   CURRENT_USER = name
 }
 
+export async function listKnowledgeBases(): Promise<KnowledgeBase[]> {
+  const banks = await listBanks('all')
+  return banks.filter((bank) => bank.status === 'active').map(mapBankToKnowledgeBase)
+}
+
+export async function listKnowledgeBaseDocuments(bankId: string): Promise<KbDocument[]> {
+  return (await listDocuments(bankId)).map(mapDocument)
+}
+
 function mapDoc(d: ApiDocument): BankDoc {
   return {
     id: d.id,
     name: d.name,
     format: d.format,
     size: formatFileSize(d.size_bytes),
+    isScanned: d.is_scanned,
     status: d.status,
     stage: d.stage,
     progress: d.progress,
     errorMessage: d.error_message,
     ocrStatus: d.ocr_status,
+    sourceAvailability: mapDocumentSourceAvailability(d),
   }
 }
 
@@ -216,9 +233,7 @@ export async function viewDoc(bankId: string, docId: string): Promise<void> {
   await viewDocument(bankId, docId)
 }
 
-export async function reprocessDoc(bankId: string, docId: string): Promise<void> {
-  await reprocessDocument(bankId, docId)
-}
+export const reprocessDoc = reprocessDocument
 
 export async function uploadDoc(
   bankId: string,

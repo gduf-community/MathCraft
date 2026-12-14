@@ -20,14 +20,16 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from app.db import Base, FTS_CREATE_SQL
+from app.api import documents as document_api
+from app.config import settings
+from app.db import Base, FTS_CREATE_SQL, SessionLocal
 from app.deps import resolve_bank_access
 from app.errors import AppError
 from app.main import app as fastapi_app
 from app.models import Bank, BankMember, Document, DocumentChunk, RagSetting, User
 from app.models.deletion import DeletionOperation
 from app.services import banks, cache, documents, knowledge_simplify, mineru, rag_settings
-from app.services.rag import embeddings, vectorstore
+from app.services.rag import embeddings, retrieval, vectorstore
 from app.services.rag.chunking import Chunk
 from app.services.rag_runtime import RuntimeConfig, RuntimeSnapshot, use_snapshot
 from app.services import rag_runtime
@@ -96,6 +98,7 @@ def test_only_native_not_found_is_idempotent(monkeypatch, snapshot):
 
     monkeypatch.setattr(vectorstore, "_client", SimpleNamespace(
         get_collection=missing, get_or_create_collection=missing, delete_collection=missing,
+        list_collections=list,
     ))
     assert vectorstore.search("bank_missing", [1.0, 0.0], 1) == []
     assert vectorstore.count_question_chunks("bank_missing", "doc") == []
@@ -114,6 +117,8 @@ def test_vector_operations_propagate_failures(monkeypatch, snapshot, operation):
     monkeypatch.setattr(vectorstore, "_client", SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, delete_collection=fail,
+        list_collections=list,
+        get_max_batch_size=lambda: 128,
     ))
     with pytest.raises(vectorstore.VectorStoreError) as error:
         if operation == "query":
@@ -152,6 +157,30 @@ def test_native_chroma_persists_queries_and_deletes_fake_vectors(monkeypatch, tm
     assert vectorstore.search("bank_native", [1.0, 0.0], 1) == []
     vectorstore.delete_bank_collection("bank_native")
     assert vectorstore.get_collection("bank_native", create=False) is None
+
+
+def test_large_native_vector_write_and_rollback(monkeypatch, tmp_path, snapshot):
+    """超过 Chroma 批次上限时，整份写入并能按 ID 回收，不影响已发布向量。"""
+    client = chromadb.PersistentClient(
+        path=str(tmp_path / "chroma"), settings=Settings(anonymized_telemetry=False),
+    )
+    monkeypatch.setattr(vectorstore, "_client", client)
+    bank_id = "bank_large"
+    vectorstore.add_chunks(bank_id, "doc", "book", [Chunk("旧版正文")], [[1.0, 0.0]],
+                           chunk_ids=["published"])
+    size = client.get_max_batch_size() + 1
+    ids = [f"draft_{index}" for index in range(size)]
+    chunks = [Chunk(f"片段 {index}") for index in range(size)]
+
+    vectorstore.add_chunks(bank_id, "doc", "book", chunks, [[0.0, 1.0]] * size, chunk_ids=ids)
+    collection = vectorstore.get_collection(bank_id)
+    assert collection.count() == size + 1
+    tail = collection.get(ids=ids[-1:])
+    assert tail["documents"] == [chunks[-1].text]
+    assert tail["metadatas"][0]["chunk_index"] == size - 1
+
+    vectorstore.delete_chunks(bank_id, ids)
+    assert collection.get(include=[])["ids"] == ["published"]
 
 
 @pytest.mark.parametrize(("failure", "category", "message"), [
@@ -238,6 +267,8 @@ def document_store(monkeypatch):
     client = SimpleNamespace(
         get_collection=lambda **kwargs: collection,
         get_or_create_collection=lambda **kwargs: collection, heartbeat=lambda: 1,
+        list_collections=list,
+        get_max_batch_size=lambda: 128,
     )
     monkeypatch.setattr(vectorstore, "_client", client)
     return collection
@@ -256,22 +287,24 @@ def _upload_scan(client, teacher, bank_id):
 
 
 def _successful_ocr(monkeypatch):
-    def extract(token, file_path, result_dir, on_progress=None):
+    def extract(token, file_path, result_dir, on_progress=None, *, cancel_check=None):
         result_dir.mkdir(parents=True, exist_ok=True)
         (result_dir / "full.md").write_text("# 假 OCR\n\n导数的定义。", encoding="utf-8")
         return "# 假 OCR\n\n导数的定义。", result_dir
 
     monkeypatch.setattr(mineru, "extract_pdf", extract)
-    monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", lambda *a, **k: (
-        "# 《假教材》知识点简化版\n\n## 导数\n\n导数是差商的极限。", {},
-    ))
+    def simplify(*args, source_ranges, **kwargs):
+        source_ranges[4] = (2, 2)
+        return "# 《假教材》知识点简化版\n\n---\n\n## 导数\n\n导数是差商的极限。", {}
+
+    monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", simplify)
 
 
 @pytest.mark.parametrize("error_type", [mineru.MinerUError, RuntimeError])
 def test_ocr_failure_updates_both_statuses_and_can_recover(
     client, teacher, db, monkeypatch, document_store, error_type,
 ):
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise error_type("fake OCR failure")
 
     monkeypatch.setattr(mineru, "extract_pdf", fail)
@@ -303,7 +336,7 @@ def test_ocr_failure_redacts_status_cache_logs_and_notifications(
     """外部异常可携带整份 OCR 响应；所有展示和持久化出口只保留分类文案。"""
     private = f"Bearer {_FAKE_SECRET} {_FAKE_PRIVATE}?token=fake-token&signature=fake-signature"
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         if failure in ("authentication", "response"):
             response = httpx.Response(
                 403 if failure == "authentication" else 502,
@@ -350,11 +383,11 @@ def test_embedding_failure_keeps_completed_ocr(client, teacher, monkeypatch, doc
     assert "限流" in failed["error_message"]
 
 
-@pytest.mark.parametrize("failure", ["service", "content", "parser"])
+@pytest.mark.parametrize("failure", ["service", "content"])
 def test_post_ocr_failure_redacts_details_and_keeps_completed_ocr(
     client, teacher, db, monkeypatch, document_store, isolated_redis, caplog, failure,
 ):
-    """简化服务失败、内容回退及后续解析兜底不转存上游异常正文。"""
+    """简化失败仍发布原文，诊断不会转存上游异常正文。"""
     _successful_ocr(monkeypatch)
     private = f"Bearer {_FAKE_SECRET} {_FAKE_PRIVATE}?token=fake-token&signature=fake-signature"
 
@@ -363,14 +396,13 @@ def test_post_ocr_failure_redacts_details_and_keeps_completed_ocr(
             raise knowledge_simplify.SimplifyServiceError(private)
         raise ValueError(private)
 
-    if failure == "parser":
-        monkeypatch.setattr(documents, "get_parser", lambda *args: SimpleNamespace(parse=fail))
-    else:
-        monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", fail)
+    monkeypatch.setattr(knowledge_simplify, "build_simplified_markdown", fail)
     url = _upload_scan(client, teacher, create_bank(client, teacher)["id"])
     response = client.get(url, headers=teacher)
     result = response.json()
-    assert result["status"] == ("ready" if failure == "content" else "failed")
+    assert result["status"] == "ready"
+    assert result["original_status"] == "ready"
+    assert result["simplified_status"] == "unavailable"
     assert result["ocr_status"] == "done"
     doc = db.get(Document, result["id"])
     assert doc.ocr_error is None
@@ -381,13 +413,84 @@ def test_post_ocr_failure_redacts_details_and_keeps_completed_ocr(
     exposed = response.text + notices.text + json.dumps(cached) + caplog.text
     for secret in (_FAKE_SECRET, _FAKE_PRIVATE, "Bearer", "fake-token", "fake-signature"):
         assert secret not in exposed
-    if failure == "service":
-        assert "简化" in result["error_message"]
-        assert "重新解析" in result["error_message"]
-    elif failure == "parser":
-        assert "文件格式" in result["error_message"]
-    else:
-        assert result["error_message"] is None
+    assert "简化" in result["simplified_error"]
+    assert "重新生成简化稿" in result["simplified_error"]
+
+
+def test_source_reprocess_repairs_original_then_simplified(
+    client, teacher, db, monkeypatch, document_store,
+):
+    """原文和简化稿可以先后独立恢复，并保持已发布原文的回链。"""
+    def unexpected(*args, **kwargs):
+        pytest.fail("调用了与本次处理目标无关的服务")
+
+    def ocr_failure(*args, **kwargs):
+        raise httpx.ConnectError("test-only OCR failure")
+
+    monkeypatch.setattr(mineru, "extract_pdf", ocr_failure)
+    url = _upload_scan(client, teacher, create_bank(client, teacher)["id"])
+    assert client.post(
+        f"{url}/reprocess", headers=teacher, json={"source": "simplified"},
+    ).status_code == 400
+
+    matching_input = "# 假 OCR\n\n导数的定义。"
+
+    def extract(token, file_path, result_dir, *args, **kwargs):
+        mineru._publish_markdown(result_dir, matching_input, mineru._cache_identity(file_path, 1))
+        return matching_input, result_dir
+
+    with monkeypatch.context() as original_only:
+        original_only.setattr(mineru, "extract_pdf", extract)
+        original_only.setattr(knowledge_simplify, "build_simplified_markdown", unexpected)
+        original_only.setattr(document_api, "get_effective_deepseek_key", unexpected)
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "original"})
+    assert response.status_code == 202
+    original = client.get(url, headers=teacher).json()
+    assert original["original_status"] == "ready"
+    assert original["simplified_status"] == "unavailable"
+    assert original["simplified_error"] is None
+    assert original["ocr_status"] == "done"
+
+    doc = db.get(Document, original["id"])
+    from app.config import BASE_DIR
+
+    result_dir = BASE_DIR / doc.ocr_result_path
+    file_path = BASE_DIR / doc.storage_path
+    identity = mineru._cache_identity(file_path, 1)
+
+    def regenerate(text, name, progress, *, api_key, source_ranges, chapter_starts=None):
+        assert text == matching_input
+        source_ranges[4] = (2, 2)
+        return "# 知识点简化版\n\n---\n\n## 导数\n\n导数是差商的极限。", {}
+
+    with monkeypatch.context() as simplified_only:
+        simplified_only.setattr(mineru, "extract_pdf", unexpected)
+        simplified_only.setattr(mineru, "detect_scanned_pdf", unexpected)
+        simplified_only.setattr(document_api, "get_effective_mineru_token", unexpected)
+        simplified_only.setattr(knowledge_simplify, "build_simplified_markdown", unexpected)
+        mineru._publish_markdown(result_dir, "# 假 OCR\n\n不同的原文。", identity)
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "simplified"})
+        assert response.status_code == 202
+        mismatch = client.get(url, headers=teacher).json()
+        assert mismatch["original_version"] == original["original_version"]
+        assert mismatch["ocr_status"] == "done"
+        assert mismatch["original_error"] is None
+        assert "重新解析原文后再生成简化稿" in mismatch["simplified_error"]
+
+        mineru._publish_markdown(result_dir, matching_input, identity)
+        simplified_only.setattr(knowledge_simplify, "build_simplified_markdown", regenerate)
+        file_path.unlink()
+        response = client.post(f"{url}/reprocess", headers=teacher, json={"source": "simplified"})
+    assert response.status_code == 202
+    repaired = client.get(url, headers=teacher).json()
+    assert repaired["original_version"] == original["original_version"]
+    assert repaired["simplified_status"] == "ready"
+    assert repaired["simplified_error"] is None
+    assert repaired["ocr_status"] == "done"
+    linked = db.query(DocumentChunk).filter_by(source_version=repaired["simplified_version"]).all()
+    assert linked
+    assert all(row.original_source_version == original["original_version"] for row in linked)
+    assert all(row.original_paragraph_start == row.original_paragraph_end == 2 for row in linked)
 
 
 def test_reprocess_clears_stale_database_and_cache_state(
@@ -414,19 +517,57 @@ def test_reprocess_clears_stale_database_and_cache_state(
     assert response.status_code == 202
     queued = client.get(url, headers=teacher).json()
     assert queued["progress"] == 0
-    assert queued["chunk_count"] == 0
+    assert queued["chunk_count"] == 23
+    assert queued["original_status"] == queued["simplified_status"] == "ready"
     assert queued["ocr_status"] is None
     assert queued["error_message"] is None
     db.refresh(doc)
     assert doc.ocr_error is None
     assert doc.ocr_task_id is None
-    assert doc.ocr_result_path is None
-    assert doc.text_source is None
-    assert doc.page_count is None
-    assert doc.is_scanned is False
+    assert doc.ocr_result_path == "last-path"
+    assert doc.text_source == "ocr"
+    assert doc.page_count == 5
+    assert doc.is_scanned is True
     cached = isolated_redis.hgetall(cache.PREFIX_INGEST_TASK.format(document_id=doc.id))
     assert cached["status"] == "uploaded"
     assert cached["progress"] == "0"
+
+
+@pytest.mark.parametrize("failure", ["configuration", "scheduling"])
+@pytest.mark.parametrize("initial_status", ["ready", "failed"])
+def test_reprocess_acceptance_failure_is_immediately_retryable(
+    client, teacher, db, monkeypatch, document_store, isolated_redis, failure, initial_status,
+):
+    """受理失败保留已有状态，下一次请求无需重启即可重新解析。"""
+    bank_id = create_bank(client, teacher)["id"]
+    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
+    doc = db.get(Document, doc_id)
+    doc.status = initial_status
+    doc.error_message = "previous attempt"
+    db.commit()
+    url = f"/api/banks/{bank_id}/documents/{doc_id}"
+    before = client.get(url, headers=teacher).json()
+    key = cache.PREFIX_INGEST_TASK.format(document_id=doc_id)
+    cached_before = isolated_redis.hgetall(key)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("test-only acceptance failure")
+
+    with monkeypatch.context() as fault:
+        if failure == "configuration":
+            fault.setattr(document_api, "get_effective_deepseek_key", fail)
+        else:
+            fault.setattr(BackgroundTasks, "add_task", fail)
+        http = TestClient(fastapi_app, raise_server_exceptions=False)
+        assert http.post(f"{url}/reprocess", headers=teacher).status_code == 500
+
+    assert client.get(url, headers=teacher).json() == before
+    assert isolated_redis.hgetall(key) == cached_before
+    accepted = client.post(f"{url}/reprocess", headers=teacher)
+    assert accepted.status_code == 202, accepted.text
+    published = client.get(url, headers=teacher).json()
+    assert published["status"] == "ready"
+    assert published["original_version"] != before["original_version"]
 
 
 @pytest.mark.parametrize("method", ["hset", "expire"])
@@ -469,27 +610,119 @@ def test_reprocess_cache_outage_still_schedules_ingestion_and_allows_retry(
     assert _FAKE_SECRET not in caplog.text
 
 
-def test_reprocess_vector_cleanup_failure_preserves_existing_sql_chunks(
+
+@pytest.mark.parametrize("boundary", ["parse", "embed", "vector_write"])
+def test_ingestion_cannot_publish_after_deletion_committed(
+    client, teacher, db, monkeypatch, document_store, boundary,
+):
+    """用另一个 SQL 会话提交删除意图，再让已接管资料的入库 worker 继续。"""
+    bank_id = create_bank(client, teacher)["id"]
+    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
+    doc = db.get(Document, doc_id)
+    old_version = doc.original_version
+    old_chunk_count = doc.chunk_count
+    staged_vectors: set[str] = set()
+    deletion_states = []
+
+    def commit_delete():
+        with SessionLocal() as observer:
+            current = observer.get(Document, doc_id)
+            deletion_states.append(current.status)
+            current.status = "deleting"
+            current.stage = "删除已提交"
+            observer.commit()
+
+    parse = documents._native_chunks
+    embed = embeddings.embed_texts
+
+    def parse_source(path):
+        if boundary == "parse":
+            commit_delete()
+        return parse(path)
+
+    def embed_chunks(values):
+        if boundary == "embed":
+            commit_delete()
+        return embed(values)
+
+    def add_vectors(*, ids, **kwargs):
+        staged_vectors.update(ids)
+        commit_delete()
+
+    def delete_vectors(*, ids):
+        staged_vectors.difference_update(ids)
+
+    monkeypatch.setattr(documents, "_native_chunks", parse_source)
+    monkeypatch.setattr(embeddings, "embed_texts", embed_chunks)
+    monkeypatch.setattr(document_store, "add", add_vectors)
+    monkeypatch.setattr(document_store, "delete", delete_vectors)
+    url = f"/api/banks/{bank_id}/documents/{doc_id}"
+    assert client.post(f"{url}/reprocess", headers=teacher).status_code == 202
+    db.refresh(doc)
+    assert deletion_states == ["chunking" if boundary == "parse" else "embedding"]
+    assert doc.status == "deleting"
+    assert doc.stage == "删除已提交"
+    assert doc.original_version == doc.simplified_version == old_version
+    assert not staged_vectors
+    assert db.query(DocumentChunk).filter_by(document_id=doc_id).count() == old_chunk_count
+    assert not retrieval.ordered_blocks(bank_id, doc_id, source="original", version=old_version)
+
+
+def test_restart_recovers_published_document_for_generation(client, teacher, db):
+    """运行真实启动恢复，保留已发布资料并允许生成任务通过资料门禁。"""
+    bank_id = create_bank(client, teacher)["id"]
+    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
+    doc = db.get(Document, doc_id)
+    old_version = doc.simplified_version
+    doc.status = "ocr"
+    doc.ocr_status = "running"
+    assert old_version
+    db.commit()
+    client.put("/api/users/me/model-settings", headers=teacher, json={
+        "deepseek_api_key": "fake-recovery-test-key",
+    })
+
+    with TestClient(fastapi_app) as restarted:
+        status = restarted.get(f"/api/banks/{bank_id}/documents/{doc_id}", headers=teacher).json()
+        assert status["status"] == "ready"
+        assert status["ocr_status"] == "failed"
+        assert "中断" in status["error_message"]
+        assert status["simplified_version"] == old_version
+        from app.services.generation import validate_resources
+
+        owner_id = restarted.get("/api/auth/me", headers=teacher).json()["user"]["id"]
+        usable = validate_resources(db, owner_id, bank_id, doc_id)
+        assert usable.simplified_version == old_version
+
+
+def test_reprocess_vector_write_failure_preserves_existing_search(
     client, teacher, db, monkeypatch, document_store,
 ):
     bank = create_bank(client, teacher)
     uploaded = upload_markdown(client, teacher, bank["id"])
     doc_id = uploaded["document_id"]
     previous = db.query(DocumentChunk).filter(DocumentChunk.document_id == doc_id).count()
-    assert previous > 0
+    old_version = db.get(Document, doc_id).original_version
+    assert previous > 0 and old_version
 
     def fail(**kwargs):
         raise InternalError("database (code: 14) fake-private-path")
 
-    monkeypatch.setattr(document_store, "delete", fail)
+    monkeypatch.setattr(document_store, "add", fail)
     url = f"/api/banks/{bank['id']}/documents/{doc_id}"
     assert client.post(f"{url}/reprocess", headers=teacher).status_code == 202
     failed = client.get(url, headers=teacher).json()
-    assert failed["status"] == "failed"
+    assert failed["status"] == "ready"
+    assert failed["original_version"] == failed["simplified_version"] == old_version
     assert "向量" in failed["error_message"]
     assert "fake-private-path" not in failed["error_message"]
     assert "存储路径与临时目录权限（code 14）" in failed["error_message"]
     assert db.query(DocumentChunk).filter(DocumentChunk.document_id == doc_id).count() == previous
+    response = client.post(f"/api/banks/{bank['id']}/search", headers=teacher, json={
+        "document_id": doc_id, "query": "导数", "mode": "sparse", "source": "original",
+    })
+    assert response.status_code == 200
+    assert {hit["source_version"] for hit in response.json()["results"]} == {old_version}
 
 
 @pytest.mark.parametrize("inline", [False, True])
@@ -722,47 +955,6 @@ def test_delete_sql_commit_failure_preserves_file_and_can_retry(
     assert not path.exists()
 
 
-@pytest.mark.parametrize("failure", ["vector", "embedding"])
-def test_sync_generation_uses_global_safe_service_handler(
-    client, teacher, monkeypatch, document_store, failure,
-):
-    """同步出题未捕获的服务异常由应用统一返回安全 503。"""
-    from app.services.rag import question_gen
-
-    bank_id = create_bank(client, teacher)["id"]
-    doc_id = upload_markdown(client, teacher, bank_id)["document_id"]
-    assert client.put("/api/users/me/model-settings", headers=teacher, json={
-        "deepseek_api_key": "fake-deepseek-only-for-isolated-tests",
-    }).status_code == 200
-
-    def fail_storage(**kwargs):
-        raise InternalError(f"{_FAKE_PRIVATE} {_FAKE_SECRET} fake-private-body")
-
-    def fail_service(*args, **kwargs):
-        raise embeddings.EmbeddingError(
-            f"{_FAKE_PRIVATE} {_FAKE_SECRET} fake-private-body", "server",
-        )
-
-    if failure == "vector":
-        # 原题数量统计驱动真实 Chroma 适配器，异常贯穿同步出题调用链。
-        monkeypatch.setattr(document_store, "get", fail_storage, raising=False)
-    else:
-        # 合成已有服务异常验证 ASGI 全局边界，避免受混合检索降级策略干扰。
-        monkeypatch.setattr(question_gen, "generate_questions", fail_service)
-    with TestClient(fastapi_app, raise_server_exceptions=False) as http:
-        response = http.post("/api/generate", headers=teacher, json={
-            "bank_id": bank_id, "document_id": doc_id, "source_mode": "original",
-            "types": [{"type": "single", "count": 1}],
-        })
-    assert response.status_code == 503
-    assert response.headers["cache-control"] == "no-store"
-    expected = "VECTOR_STORE_UNAVAILABLE" if failure == "vector" else "EMBEDDING_UNAVAILABLE"
-    assert response.json()["detail"]["code"] == expected
-    assert response.json()["detail"]["message"]
-    for private in (_FAKE_PRIVATE, _FAKE_SECRET, "fake-private-body"):
-        assert private not in response.text
-
-
 def test_download_contract_declares_binary_media_and_safe_errors():
     """从实时应用生成 schema 核对声明，不修改生成的契约文件。"""
     fastapi_app.openapi_schema = None
@@ -805,7 +997,11 @@ def wal_delete_store(tmp_path, monkeypatch, document_store):
 
     sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     Base.metadata.create_all(engine)
-    path = tmp_path / "failed.md"
+    upload_root = tmp_path / "uploads"
+    bank_dir = upload_root / "wal_bank"
+    bank_dir.mkdir(parents=True)
+    monkeypatch.setattr(type(settings), "upload_path", lambda self: upload_root)
+    path = bank_dir / "failed.md"
     path.write_bytes(b"fake document with stale chunks")
     with sessions() as db:
         db.add(User(id="wal_user", account="wal_teacher", password_hash="fake-hash",

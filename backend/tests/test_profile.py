@@ -58,6 +58,18 @@ def test_upload_avatar(client, teacher):
     me = client.get("/api/auth/me", headers=teacher).json()["user"]
     assert me["avatar_url"] == url
 
+    replacement = client.post(
+        "/api/users/me/avatar",
+        files={"file": ("avatar.webp", b"replacement", "image/webp")},
+        headers=teacher,
+    )
+    assert replacement.status_code == 200, replacement.text
+    replacement_url = replacement.json()["avatar_url"]
+    assert replacement_url != url
+    assert client.get(url).content == PNG_BYTES
+    assert client.get(replacement_url).content == b"replacement"
+    assert client.get("/api/auth/me", headers=teacher).json()["user"]["avatar_url"] == replacement_url
+
 
 def test_upload_avatar_rejects_non_image(client, teacher):
     resp = client.post(

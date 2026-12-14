@@ -1,12 +1,12 @@
 export default function RobotAvatar() {
   return (
-    <div className="relative flex h-[170px] w-[210px] items-center justify-center">
+    <div className="relative flex h-[136px] min-h-0 w-[168px] shrink items-center justify-center">
       {/* 背景光晕 */}
-      <div className="absolute h-[140px] w-[140px] animate-soft-pulse rounded-full bg-gradient-to-b from-[#d9e9ff] to-[#edf5ff] opacity-80 blur-xl" />
+      <div className="absolute h-[82%] w-[67%] animate-soft-pulse rounded-full bg-gradient-to-b from-[#d9e9ff] to-[#edf5ff] opacity-80 blur-xl" />
       {/* 机器人本体：整体漂浮，眼睛定时眨动 */}
       <svg
         viewBox="0 0 120 120"
-        className="relative h-[120px] w-[120px] animate-float drop-shadow-[0_10px_20px_rgba(59,110,220,0.18)]"
+        className="relative h-[71%] w-[57%] animate-float drop-shadow-[0_10px_20px_rgba(59,110,220,0.18)]"
       >
         <defs>
           <linearGradient id="robot-body" x1="0" y1="0" x2="0" y2="1">

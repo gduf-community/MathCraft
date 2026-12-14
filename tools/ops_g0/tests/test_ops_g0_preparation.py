@@ -136,7 +136,7 @@ class RedactionTests(unittest.TestCase):
 
     def test_ordinary_nested_body_is_preserved_regression(self) -> None:
         value = {
-            "url.full": "http://127.0.0.1/api/generate",
+            "url.full": "http://127.0.0.1/api/chat/sessions/synthetic/messages",
             "metadata": [{"request": {"topic": "continuous", "api_key": "nested-key-canary"}}],
         }
         result = clean_text(json.dumps(value))

@@ -1,4 +1,5 @@
 """Chroma 持久化封装。一个题库一个 collection，chunk 元数据记录在 metadata。"""
+from collections.abc import Collection as IdCollection
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
@@ -74,10 +75,15 @@ def check_health() -> None:
         get_client().heartbeat()
 
 
-def safe_collection(bank_id: str) -> str:
+def _collection_base(bank_id: str) -> str:
     name = re.sub(r"[^a-zA-Z0-9_-]", "_", bank_id)[:50] or "default"
+    return f"kb_{name}"
+
+
+def safe_collection(bank_id: str) -> str:
+    base = _collection_base(bank_id)
     generation = current_snapshot().generation
-    return f"kb_{name}" + (f"_{generation}" if generation else "")
+    return f"{base}_{generation}" if generation else base
 
 
 @overload
@@ -116,23 +122,37 @@ def add_chunks(
     ids = chunk_ids or [f"{doc_id}_{i}" for i in range(len(chunks))]
     vectors: list[PyEmbedding] = [vector for vector in embeddings]
     with _operation("write"):
-        col.add(
-            ids=ids,
-            documents=[c.text for c in chunks],
-            embeddings=vectors,
-            metadatas=[
-                {
-                    "chunk_id": ids[i],
-                    "bank_id": bank_id,
-                    "doc_id": doc_id,
-                    "doc_name": doc_name,
-                    "chunk_index": c.meta.get("chunk_index", i),
-                    "chunk_type": c.meta.get("chunk_type", "general"),
-                    "section": c.meta.get("section", ""),
-                }
-                for i, c in enumerate(chunks)
-            ],
-        )
+        if len(ids) != len(chunks) or len(vectors) != len(chunks):
+            raise ValueError("vector batch fields must have the same length")
+        if len(set(ids)) != len(ids):
+            raise ValueError("vector chunk IDs must be unique")
+        batch_size = get_client().get_max_batch_size()
+        for start in range(0, len(chunks), batch_size):
+            stop = start + batch_size
+            batch_ids = ids[start:stop]
+            batch_chunks = chunks[start:stop]
+            col.add(
+                ids=batch_ids,
+                documents=[chunk.text for chunk in batch_chunks],
+                embeddings=vectors[start:stop],
+                metadatas=[
+                    {
+                        "chunk_id": chunk_id,
+                        "bank_id": bank_id,
+                        "doc_id": doc_id,
+                        "doc_name": doc_name,
+                        "chunk_index": chunk.meta.get("chunk_index", index),
+                        "chunk_type": chunk.meta.get("chunk_type", "general"),
+                        "section": chunk.meta.get("section", ""),
+                        "source_version": chunk.meta.get("source_version", "legacy"),
+                        "has_original": chunk.meta.get("has_original", True),
+                        "has_simplified": chunk.meta.get("has_simplified", True),
+                    }
+                    for index, (chunk_id, chunk) in enumerate(
+                        zip(batch_ids, batch_chunks, strict=True), start=start,
+                    )
+                ],
+            )
 
 
 def search(
@@ -140,12 +160,26 @@ def search(
     query_embedding: list[float],
     top_k: int,
     doc_id: str | None = None,
+    *,
+    source_version: str | None = None,
+    chunk_ids: IdCollection[str] | None = None,
 ) -> list[dict]:
-    """查询文档切片；不存在的集合返回空列表，存储故障上抛。"""
+    """在候选 ID 范围内查询文档切片；不存在的集合返回空列表。"""
+    if chunk_ids is not None and not chunk_ids:
+        return []
     col = get_collection(bank_id, create=False)
     if col is None:
         return []
-    where: Where | None = {"doc_id": doc_id} if doc_id else None
+    filters: list[Where] = []
+    if doc_id:
+        filters.append({"doc_id": doc_id})
+    if source_version is not None:
+        filters.append({"source_version": source_version})
+    if chunk_ids is not None:
+        filters.append({"chunk_id": {"$in": list(chunk_ids)}})
+    where: Where | None = None
+    if filters:
+        where = filters[0] if len(filters) == 1 else {"$and": filters}
     with _operation("query"):
         res = col.query(query_embeddings=[query_embedding], n_results=top_k, where=where)
         metadata, documents, distances = res["metadatas"], res["documents"], res["distances"]
@@ -169,24 +203,47 @@ def search(
         return hits
 
 
-def delete_document_chunks(bank_id: str, doc_id: str) -> None:
-    """删除文档向量；集合不存在可幂等返回，真实删除失败必须上抛。"""
+
+def delete_chunks(bank_id: str, chunk_ids: list[str]) -> None:
+    """撤销未发布的向量写入，保留文档中其他版本。"""
     col = get_collection(bank_id, create=False)
-    if col is None:
-        return
+    if col is not None and chunk_ids:
+        with _operation("delete"):
+            batch_size = get_client().get_max_batch_size()
+            for start in range(0, len(chunk_ids), batch_size):
+                col.delete(ids=chunk_ids[start:start + batch_size])
+
+
+def _deletion_collections(client: ClientAPI, bank_id: str) -> list[str]:
+    active = safe_collection(bank_id)
+    base = _collection_base(bank_id)
+    # Rebuild IDs are 16 lowercase hex characters; a prefix alone can match another bank.
+    rebuilt = re.compile(rf"{re.escape(base)}_[0-9a-f]{{16}}")
+    names = {collection.name for collection in client.list_collections()
+             if collection.name == base or rebuilt.fullmatch(collection.name)}
+    return [active, *sorted(names - {active})]
+
+
+def delete_document_chunks(bank_id: str, doc_id: str) -> None:
+    """Delete the document from every retained generation of its bank's index."""
+    client = get_client()
     with _operation("delete"):
-        col.delete(where={"doc_id": doc_id})
+        for name in _deletion_collections(client, bank_id):
+            try:
+                client.get_collection(name=name).delete(where={"doc_id": doc_id})
+            except NotFoundError:
+                continue
 
 
 def delete_bank_collection(bank_id: str) -> None:
-    """删除整个集合，只有原生 NotFound 可视作幂等成功。"""
+    """Delete the bank's collections across all retained generations."""
     client = get_client()
-    name = safe_collection(bank_id)
     with _operation("delete"):
-        try:
-            client.delete_collection(name=name)
-        except NotFoundError:
-            return
+        for name in _deletion_collections(client, bank_id):
+            try:
+                client.delete_collection(name=name)
+            except NotFoundError:
+                continue
 
 
 def count_question_chunks(bank_id: str, doc_id: str) -> list[dict]:

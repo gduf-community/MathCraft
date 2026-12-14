@@ -4,11 +4,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.question import QuestionClassification, QuestionProvenance
+
 from app.schemas.question import OptionItem
 
 
 class PaperModuleBody(BaseModel):
-    type: str = Field(pattern="^(single|multiple|judge|blank|compute|essay)$")
+    type: str = Field(pattern="^(single|multiple|judge|blank|compute|proof|essay)$")
     count: int = Field(ge=0)
     total_score: int = Field(ge=0)
 
@@ -83,6 +85,8 @@ class PaperPublicationRead(BaseModel):
 
 
 class PaperQuestionRead(BaseModel):
+    classification: QuestionClassification | None = None
+    provenance: QuestionProvenance | None = None
     """试卷题目快照；答案和解析仅在调用方获准时出现。"""
 
     id: str
@@ -146,6 +150,8 @@ class AttemptSpaceRead(BaseModel):
 
 
 class AttemptQuestionRead(BaseModel):
+    classification: QuestionClassification | None = None
+    provenance: QuestionProvenance | None = None
     """本次作答的题目；答案和解析仅在已交卷且允许复盘时出现。"""
 
     paper_question_id: str

@@ -1,6 +1,6 @@
 """ID 与时间戳公共工具。"""
 import secrets
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Annotated
 
 from sqlalchemy import DateTime, String
@@ -13,6 +13,11 @@ def new_id(prefix: str) -> str:
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def as_utc(value: datetime) -> datetime:
+    """Normalize a database timestamp, whose timezone SQLite may omit."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 # 公共列类型简写

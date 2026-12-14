@@ -1,6 +1,6 @@
 """题目集合导出为 Word 文档：按题型分组，题号全卷连续，公式转 OMML。
 
-- 分组只保留题型名称与题目序号，不含难度、分值等信息
+- 按题型分组，题干可带目标章名
 - 答案与解析可选，位置支持每题下方或文末集中
 - 排版规则：全文宋体；仅大标题加粗；题型标题四号加粗；正文小四不加粗
 - LaTeX 公式经 MathML 转 OMML 内嵌；拆段前先把跨行展示公式压平成单行，
@@ -31,7 +31,7 @@ TITLE_PT = 16   # 大标题三号
 _CN_NUMS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
 
 TYPE_CN = {"single": "选择题", "multiple": "多选题", "judge": "判断题",
-           "blank": "填空题", "compute": "计算题", "essay": "简答题"}
+           "blank": "填空题", "compute": "计算题", "proof": "证明题", "essay": "简答题"}
 
 _MATH_TOKEN = re.compile(r"\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$")
 _DISPLAY_BLOCK = re.compile(r"\$\$\s*([\s\S]+?)\s*\$\$")
@@ -52,6 +52,10 @@ def flatten_display_math(text: str) -> str:
 def _latex_to_omml(latex: str):
     """LaTeX → MathML → OMML；任一步失败返回 None，由调用方降级为文本。"""
     try:
+        # latex2mathml 支持无编号的 align*，独立公式可用它保留 aligned 的行与对齐列。
+        aligned = re.fullmatch(r"\\begin\{aligned\}(?!\s*\[)(.*)\\end\{aligned\}", latex, re.S)
+        if aligned:
+            latex = r"\begin{align*}" + aligned[1] + r"\end{align*}"
         mathml = latex2mathml.converter.convert(latex)
         omml = mathml2omml.convert(mathml)
         if not omml or "oMath" not in omml:
@@ -108,6 +112,7 @@ def _add_section_title(doc: DocumentType, text: str) -> None:
     """题型标题与文末节标题：四号加粗。"""
     paragraph = doc.add_paragraph()
     _styled_run(paragraph, text, HEADING_PT, True)
+    paragraph.paragraph_format.keep_with_next = True
     paragraph.paragraph_format.space_before = 8
     paragraph.paragraph_format.space_after = 4
 
@@ -147,7 +152,9 @@ def build_export_docx(
         _add_section_title(doc, f"{_CN_NUMS[group_index - 1]}、{TYPE_CN.get(qtype, qtype)}")
         for question in groups[qtype]:
             number += 1
-            _add_body_text(doc, flatten_display_math(question.stem), indent_first=f"{number}. ")
+            chapter = question.target_chapter.title.strip() if question.target_chapter else ""
+            prefix = f"{number}. 【{chapter}】" if chapter else f"{number}. "
+            _add_body_text(doc, flatten_display_math(question.stem), indent_first=prefix)
             for option in question.options:
                 _add_body_text(doc, flatten_display_math(f"{option.label}. {option.text}"))
             if placement == "inline":

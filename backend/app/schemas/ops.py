@@ -8,6 +8,8 @@ from pydantic import (
 )
 from typing_extensions import Self
 
+from app.schemas.model_diagnostic import MAX_DIAGNOSTICS, ModelDiagnostic
+
 OpsStatus = Literal["accepted", "running", "completed", "failed", "canceled", "unknown"]
 OpsEntrypoint = Literal["parameterized", "conversation"]
 OpsId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
@@ -159,3 +161,6 @@ class OpsRunDetail(OpsResponse):
     """基本详情与列表共用最小运行事实，不查询业务正文。"""
 
     run: OpsRun
+    model_diagnostic: ModelDiagnostic | None = None
+    model_observations: list[ModelDiagnostic] = Field(default_factory=list, max_length=MAX_DIAGNOSTICS)
+    diagnostics_truncated: bool = False

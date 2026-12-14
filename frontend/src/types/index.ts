@@ -1,8 +1,57 @@
+import type { ChapterDelivery, TargetChapter } from './chapter'
+
 /** 题型 */
-export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute' | 'essay'
+export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'compute' | 'proof' | 'essay'
 
 /** 题目难度 */
-export type Difficulty = '低' | '中' | '高' | '地狱'
+export type Difficulty = '低' | '中' | '高'
+
+export type QuestionClassification = 'original' | 'variant' | 'innovative'
+export type OriginalShortageChoice = 'original_only' | 'fill_with_variants'
+
+export interface QuestionPlanAllocation {
+  target_chapter: TargetChapter | null
+  type: QuestionType
+  difficulty: Difficulty
+  count: number
+}
+
+/** 服务端校验后的只读方案；取材证据和候选池不对外返回。 */
+export interface QuestionPlan {
+  total_count: number
+  reason: string
+  allocations: QuestionPlanAllocation[]
+}
+
+export interface QuestionProvenance {
+  source_role: 'original' | 'simplified'
+  document_id: string
+  document_name: string
+  chunk_ids: string[]
+  page: number | null
+  section: string
+  paragraph: number | null
+  question_number: string | null
+}
+
+export interface OriginalShortage {
+  scope: string
+  choices: OriginalShortageChoice[]
+  groups: {
+    target_chapter?: TargetChapter | null
+    type: QuestionType
+    difficulty: Difficulty
+    requested: number
+    available: number
+    reasons: Record<string, number>
+    items: {
+      question_number: string | null
+      excerpt: string
+      provenance: QuestionProvenance | null
+      reason: string | null
+    }[]
+  }[]
+}
 
 export interface OptionItem {
   label: string
@@ -10,25 +59,35 @@ export interface OptionItem {
   text: string
 }
 
+export interface QuestionDifficultyReview {
+  total?: number
+  tier?: string
+  scores?: Record<string, number>
+  defectCodes?: string[]
+  suggestion?: string
+  passed?: boolean
+  judgeTotals?: number[]
+  shadow?: {
+    version: string
+    tier: Difficulty | '待复核' | '不可用'
+    evidence: string
+  }
+}
+
 export interface Question {
   id: string
+  /** 接口返回的原始更新时间，用于校验手动编辑版本。 */
+  updatedAt?: string
   /** 试卷快照中的原始题号；题库题目没有题号。 */
   no?: number
   type: QuestionType
   /** 分值 */
   score: number
   difficulty: Difficulty
-  /** 盲评加权总分 1~5，0 表示未评估 */
+  /** 四维加权总分 1~5，0 表示未评估 */
   difficultyScore?: number
-  /** 盲评明细：各维分、判定档与缺陷码 */
-  difficultyReview?: {
-    total?: number
-    tier?: string
-    scores?: Record<string, number>
-    defectCodes?: string[]
-    suggestion?: string
-    passed?: boolean
-  }
+  /** 四维评分与试行盲评明细 */
+  difficultyReview?: QuestionDifficultyReview
   /** 题干，内联 LaTeX 用 $...$ 包裹 */
   stem: string
   /** 客观题选项；主观题为空数组 */
@@ -43,6 +102,10 @@ export interface Question {
   favGroupId?: string
   /** 生成时使用的文档名 */
   docName: string
+  classification?: QuestionClassification
+  provenance?: QuestionProvenance
+  targetChapter?: TargetChapter
+  sourceMode?: GenerationSourceMode
 }
 
 export interface KnowledgeBase {
@@ -53,6 +116,22 @@ export interface KnowledgeBase {
 /** 文档入库状态，与后端文档契约一致。 */
 export type DocumentStatus = 'uploaded' | 'parsing' | 'ocr' | 'chunking' | 'embedding' | 'ready' | 'failed' | 'deleting'
 
+export const GENERATION_SOURCE_LABELS = {
+  original: '取教材原题',
+  variant_data: '变式 · 改数据',
+  variant_context: '变式 · 换背景',
+  new: '全新命题',
+} as const
+
+export type GenerationSourceMode = keyof typeof GENERATION_SOURCE_LABELS
+
+export interface DocumentSourceAvailability {
+  simplified?: boolean
+  original?: boolean
+  originalError?: string | null
+  simplifiedError?: string | null
+}
+
 export interface KbDocument {
   id: string
   kbId: string
@@ -60,6 +139,7 @@ export interface KbDocument {
   status?: DocumentStatus
   stage?: string | null
   progress?: number
+  sourceAvailability?: DocumentSourceAvailability
 }
 
 export interface StudySpace {
@@ -152,25 +232,81 @@ export interface AssembleRecord {
   answered?: boolean
 }
 
+export interface QuestionRevision {
+  version: number
+  hasDraft: boolean
+  question: Question
+}
+
+export interface ChatAttachment {
+  id: string
+  filename: string
+  kind: 'document' | 'image'
+  mime_type: string
+  size_bytes: number
+  truncated: boolean
+  download_url: string
+}
+
 export interface ChatMessage {
   id: string
+  batch_id?: string | null
   role: 'user' | 'assistant'
+  mode?: ChatMode
+  data_receipt?: ChatDataReceipt | null
+  original_shortage?: OriginalShortage | null
+  chapter_delivery?: ChapterDelivery | null
   text: string
-  /** 随消息发送的图片（data URL），仅在当前会话内存中保留 */
-  images?: string[]
+  revision?: QuestionRevision
+  attachments?: ChatAttachment[] | null
 }
 
 export type ChatMode = 'generate' | 'creative' | 'qa' | 'data'
 
+export function isGenerationMode(mode: ChatMode | null): mode is 'generate' | 'creative' {
+  return mode === 'generate' || mode === 'creative'
+}
+
 export const CHAT_MODE_LABELS: Record<ChatMode, string> = {
-  generate: '快速出题',
-  creative: '创新命题',
+  generate: '出题模式',
+  creative: '出题模式',
   qa: '知识答疑',
   data: '数据管理',
 }
 
-/** 数据管理高危操作的确认载荷 */
+export const CHAT_DATA_OPERATION_LABELS = {
+  remove_record: '移除组卷记录',
+  delete_paper: '整卷删除',
+  remove_favorite: '取消收藏',
+  rename_paper: '改名',
+} as const
+
+export type ChatDataOperation = keyof typeof CHAT_DATA_OPERATION_LABELS
+
+export interface ChatDataTarget {
+  id: string
+  expected_name: string
+  version: string
+  new_name?: string | null
+}
+
+export interface ChatDataReceipt {
+  operation?: ChatDataOperation | null
+  explanation?: string | null
+  confirm_id: string
+  task_id: string | null
+  session_id: string
+  targets: ChatDataTarget[]
+  reply: string
+  done: boolean
+  accepted: boolean | null
+  status?: 'pending' | 'accepted' | 'rejected' | 'expired'
+  expires_at?: string
+}
+
+/** 数据管理高危操作的确认载荷，旧预览可能没有逐项目标。 */
 export interface ChatConfirm {
+  operation?: ChatDataOperation | null
   id: string
   action: 'delete' | 'update'
   entity: string
@@ -178,14 +314,24 @@ export interface ChatConfirm {
   affected: number
   samples: string[]
   explanation: string
+  new_name?: string | null
+  targets?: ChatDataTarget[]
+  task_id?: string | null
+  session_id?: string | null
+  expires_at?: string | null
 }
 
 export interface ChatReply {
   reply: string
+  delivery_status?: 'complete' | 'partial' | 'budget_exhausted' | 'waiting_input' | 'failed' | null
+  delivery_reason?: string | null
   questions: unknown[]
   done: boolean
   batch_id: string | null
   slot_state: Record<string, unknown>
+  question_plan?: QuestionPlan | null
+  original_shortage?: OriginalShortage | null
+  chapter_delivery?: ChapterDelivery | null
   kind: 'reply' | 'mode_mismatch' | 'mode_confirm'
   mode: ChatMode
   mode_changed: boolean

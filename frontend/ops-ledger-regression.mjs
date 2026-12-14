@@ -1,6 +1,7 @@
 /* global AbortController, URL, console, process */
-/** 正式临时迁移库 + 实际三条 HTTP 生成路径 + 实际管理员页面；后端模型与 Redis 为替身。 */
+/** 正式临时迁移库 + 实际对话出题 HTTP 入口 + 实际管理员页面；后端模型与 Redis 为替身。 */
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +10,7 @@ import { createServer } from 'vite'
 
 assert.ok(process.env.OPS_LEDGER_SEED, '先按本批说明启动隔离后端；不得指向业务数据库')
 const seed = JSON.parse(await readFile(process.env.OPS_LEDGER_SEED, 'utf8'))
-assert.equal(seed.migration, 'n9a0b1c23456')
+assert.match(seed.migration, /^[a-z0-9_]+$/i)
 assert.match(seed.backend, /^http:\/\/127\.0\.0\.1:\d+$/)
 const root = fileURLToPath(new URL('.', import.meta.url))
 const output = process.env.OPS_TEST_OUTPUT ?? fileURLToPath(new URL('./.test-results/ops-ledger/', import.meta.url))
@@ -40,13 +41,16 @@ try {
   const headers = { Authorization: `Bearer ${login.access_token}`, Origin: origin }
   const forbidden = await teacher.request.get(`${origin}/api/admin/ops/runs`, { headers })
   assert.equal(forbidden.status(), 403)
-  const chat = await json(await teacher.request.post(`${origin}/api/chat/sessions/${seed.resources.session_id}/messages`, {
-    headers, data: { message: '出两道导数选择题，改数据，中等难度' },
-  }))
-  assert.ok(chat)
-  await json(await teacher.request.post(`${origin}/api/generate`, { headers, data: seed.body }))
-  const background = await json(await teacher.request.post(`${origin}/api/generate/start`, { headers, data: seed.body }))
-  assert.ok(background.task_id)
+  const chatBatchIds = new Set()
+  for (let turn = 0; turn < 3; turn++) {
+    const chat = await json(await teacher.request.post(`${origin}/api/chat/sessions/${seed.resources.session_id}/messages`, {
+      headers, data: { request_id: randomUUID(), message: '出两道导数选择题，改数据，中等难度' },
+    }))
+    assert.ok(chat.batch_id, `对话未交付题目批次：${chat.kind ?? chat.reply}`)
+    assert.equal(chat.questions.length, 2)
+    chatBatchIds.add(chat.batch_id)
+  }
+  assert.equal(chatBatchIds.size, 3)
   await page.goto(origin)
   await page.getByLabel('登录账号', { exact: true }).fill('ops-e2e-admin')
   await page.getByLabel('密码', { exact: true }).fill('Ops-test-only-123')
@@ -67,9 +71,15 @@ try {
   assert.deepEqual(actual.details.map(detail => detail.run), actual.list.items)
   assert.equal(new Set(actual.list.items.map(run => run.run_id)).size, 3)
   assert.ok(actual.list.items.every(run => run.requested_count === 2 && run.delivered_count === 2 && run.batch_id && run.status === 'completed'))
-  assert.equal(actual.list.items.filter(run => run.entrypoint === 'conversation' && run.session_id === seed.resources.session_id).length, 1)
-  assert.equal(actual.list.items.filter(run => run.entrypoint === 'parameterized' && run.task_id === background.task_id).length, 1)
-  assert.equal(actual.list.items.filter(run => run.entrypoint === 'parameterized' && run.task_id === null).length, 1)
+  assert.deepEqual(new Set(actual.list.items.map(run => run.batch_id)), chatBatchIds)
+  for (const run of actual.list.items) {
+    assert.equal(run.entrypoint, 'conversation')
+    assert.equal(run.owner_user_id, seed.resources.owner)
+    assert.equal(run.session_id, seed.resources.session_id)
+    assert.equal(run.bank_id, seed.resources.bank_id)
+    assert.equal(run.document_id, seed.resources.document_id)
+    assert.equal(run.task_id, null)
+  }
   await page.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button', { name: '出题运行', exact: true }).click()
   for (const run of actual.list.items) {
     await page.getByRole('button', { name: `查看运行 ${run.run_id}`, exact: true }).click()
@@ -79,7 +89,7 @@ try {
     for (const [label, expected] of [['请求数量', '2'], ['已保存数量', '2']]) {
       assert.equal(await dialog.getByText(label, { exact: true }).locator('..').locator('dd').innerText(), expected)
     }
-    await page.screenshot({ path: join(output, `${run.entrypoint}-${run.task_id ? 'background' : 'direct'}.png`) })
+    await page.screenshot({ path: join(output, `${run.entrypoint}-${run.run_id}.png`) })
     await page.keyboard.press('Escape')
   }
   const again = await page.evaluate(async ids => {
@@ -88,9 +98,9 @@ try {
   }, actual.list.items.map(run => run.run_id))
   assert.deepEqual(again.map(detail => detail.run), actual.list.items, '查询不能改写台账事实或观察时间')
   assert.deepEqual(errors, []); assert.deepEqual(unexpected, [])
-  await writeFile(join(output, 'result.json'), JSON.stringify({ paths: 3, runs: actual.list.items,
+  await writeFile(join(output, 'result.json'), JSON.stringify({ migration: seed.migration, paths: 1, runs: actual.list.items,
     administratorQueries: opsCalls.length, errors, unexpected, realModelCalls: 0 }, null, 2))
-  console.log('PASS 正式迁移 + 三条实际 HTTP 路径 + 管理员三接口 + 页面详情；真实模型调用 0')
+  console.log('PASS 正式迁移 + 三轮实际对话出题 + 管理员三接口 + 页面详情；真实模型调用 0')
 } catch (error) { await page.screenshot({ path: join(output, 'failure.png') }); throw error }
 finally { await teacher.close() }
 

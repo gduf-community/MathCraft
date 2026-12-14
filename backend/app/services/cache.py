@@ -7,8 +7,6 @@ from app.config import settings
 
 PREFIX_AUTH_TOKEN = "auth:token:"
 PREFIX_AUTH_USER_TOKENS = "auth:user:{user_id}:tokens"
-PREFIX_GEN_TASK = "gen:task:{task_id}"
-PREFIX_GEN_LOCK = "gen:lock:{user_id}"
 PREFIX_INGEST_TASK = "ingest:task:{document_id}"
 PREFIX_INGEST_LOCK = "ingest:lock:{document_id}"
 PREFIX_CHAT_SESSION = "chat:session:{session_id}"

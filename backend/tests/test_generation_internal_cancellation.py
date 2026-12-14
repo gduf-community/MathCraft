@@ -95,45 +95,45 @@ def test_review_json_cancellation_prevents_retry(monkeypatch):
 
     monkeypatch.setattr(question_review.llm, "chat_text", chat)
     with pytest.raises(GenerationCanceled):
-        question_review._chat_json_low([], None, cancel_check=_cancel_check(canceled))
+        question_review._chat_json_low(
+            [{"role": "system", "content": "低层取消检查"}], None,
+            cancel_check=_cancel_check(canceled),
+        )
     assert calls == ["model"]
 
 
-@pytest.mark.parametrize("phase", ["evaluate", "repair", "regenerate", "solve"])
+@pytest.mark.parametrize("phase", ["judge", "repair", "solve"])
 @pytest.mark.parametrize("raise_directly", [False, True])
 def test_review_cancellation_propagates_across_fallbacks(monkeypatch, phase, raise_directly):
     canceled = Event()
     calls = []
 
-    def chat(messages, **kwargs):
-        prompt = messages[-1]["content"]
-        kind = "evaluate" if prompt.startswith("你是独立数学审题人") else "repair"
-        if len(messages) > 1:
+    def chat(messages, api_key=None, **kwargs):
+        system = messages[0]["content"]
+        if system.startswith("你是数学审题人"):
+            kind = "judge"
+        elif system.startswith("独立求解学生看到的最终数学题"):
             kind = "solve"
+        elif system.startswith("你负责数学题终稿检查修复"):
+            kind = "final"
+        else:
+            kind = "repair"
         calls.append(kind)
         if kind == phase:
             canceled.set()
             if raise_directly:
                 raise GenerationCanceled("direct model cancellation")
-        if kind == "evaluate":
-            return json.dumps({
-                "scores": dict.fromkeys(question_review._SCORE_KEYS, 3),
-                "passed": phase == "solve",
-            })
+        if kind in ("judge", "final"):
+            return {"passed": True, "evidence": "题干条件明确"}
         if kind == "repair":
-            return json.dumps(_question().model_dump(mode="json"))
-        return json.dumps({"answer": "1", "analysis": "fake analysis"})
-
-    def regenerate(*args, **kwargs):
-        calls.append("regenerate")
-        assert kwargs["cancel_check"] is not None
-        raise GenerationCanceled("regeneration canceled")
+            return _question().model_dump(mode="json")
+        status = "false_proposition" if phase == "repair" else "solved"
+        return {"status": status, "evidence": "检查导数定义", "answer": "1",
+                "analysis": "由导数定义可得1", "options": []}
 
     monkeypatch.setattr(question_review, "load_corpus", lambda *a: [])
     monkeypatch.setattr(question_review, "_drop_duplicates", lambda qs, *a, **k: (qs, []))
-    monkeypatch.setattr(question_review.llm, "chat_text", chat)
-    monkeypatch.setattr(question_review.llm, "chat_json", lambda *a, **k: json.loads(chat(*a, **k)))
-    monkeypatch.setattr(question_gen, "generate_questions", regenerate)
+    monkeypatch.setattr(question_review, "_review_json", chat)
     monkeypatch.setattr(question_review, "_THINK_WORKERS", 1)
     with SessionLocal() as db, pytest.raises(GenerationCanceled):
         real_review(
@@ -142,7 +142,7 @@ def test_review_cancellation_propagates_across_fallbacks(monkeypatch, phase, rai
         )
     assert phase in calls
     last = calls.index(phase)
-    assert calls[last:] == [phase]
+    assert set(calls[last:]) == {phase}
 
 
 def test_solve_cancellation_joins_active_worker_and_skips_queued_models(monkeypatch):
@@ -285,9 +285,10 @@ def test_cancellation_does_not_leak_into_unbound_calls(monkeypatch):
     canceled = Event()
     canceled.set()
     monkeypatch.setattr(question_review.llm, "chat_text", lambda *a, **k: "{}")
+    messages = [{"role": "system", "content": "低层取消检查"}]
     with pytest.raises(GenerationCanceled):
-        question_review._chat_json_low([], None, cancel_check=_cancel_check(canceled))
-    assert question_review._chat_json_low([], None) == {}
+        question_review._chat_json_low(messages, None, cancel_check=_cancel_check(canceled))
+    assert question_review._chat_json_low(messages, None) == {}
 
 
 @pytest.mark.parametrize("phase", ["planning", "judge", "repair", "solve"])
@@ -306,7 +307,8 @@ def test_direct_cancellation_exception_is_never_downgraded(monkeypatch, phase):
         elif phase == "judge":
             question_review._judge_once(_question(), Difficulty.mid, "", None, cancel_check=check)
         elif phase == "repair":
-            question_review._repair(_question(), {}, Difficulty.mid, None, cancel_check=check)
+            finding = question_review._Finding("题设不足", "缺少函数定义域")
+            question_review._repair(_question(), finding, Difficulty.mid, None, cancel_check=check)
         else:
             question_review._solve_all(
                 [_question()], None, question_review.ReviewStats(), cancel_check=check,

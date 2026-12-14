@@ -1,10 +1,14 @@
 """模型配置接口测试：读取、保存、掩码、清除、测试连接。"""
 from collections.abc import Callable
+from types import SimpleNamespace
 
+import httpcore
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
+from app.config import settings
 from app.services import mineru, model_settings
 from app.services.rag import llm
 
@@ -12,6 +16,7 @@ from app.services.rag import llm
 FAKE_MINERU_TOKEN = "fake-mineru-token-for-regression-tests-only"
 FAKE_MINERU_BASE_URL = "https://mineru.example.test/api/v4"
 MineruResponseStub = Callable[[httpx.Response], list[httpx.Request]]
+_HTTP_CLIENT = httpx.Client
 
 
 @pytest.fixture
@@ -26,13 +31,10 @@ def mineru_response(monkeypatch: pytest.MonkeyPatch) -> MineruResponseStub:
             requests.append(request)
             return response
 
-        def fake_get(
-            url: str, *, headers: dict[str, str], timeout: float,
-        ) -> httpx.Response:
-            with httpx.Client(transport=httpx.MockTransport(handle)) as http_client:
-                return http_client.get(url, headers=headers, timeout=timeout)
+        def make_client(**kwargs: object) -> httpx.Client:
+            return _HTTP_CLIENT(transport=httpx.MockTransport(handle), **kwargs)
 
-        monkeypatch.setattr(httpx, "get", fake_get)
+        monkeypatch.setattr(httpx, "Client", make_client)
         return requests
 
     return install
@@ -195,15 +197,17 @@ def test_mineru_ping_redacts_transport_errors(
     private_url = "https://private.example.test/fake-probe?secret=fake-probe-secret"
     attempted: list[str] = []
 
-    def fail_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        attempted.append(url)
+    def fail_request(request: httpx.Request) -> httpx.Response:
+        attempted.append(str(request.url))
         raise error_type(
             f"Bearer {FAKE_MINERU_TOKEN} {private_url}",
             request=httpx.Request("GET", private_url),
         )
 
     monkeypatch.setattr(mineru, "BASE_URL", FAKE_MINERU_BASE_URL)
-    monkeypatch.setattr(httpx, "get", fail_get)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: _HTTP_CLIENT(
+        transport=httpx.MockTransport(fail_request), **kwargs,
+    ))
 
     ok, detail = mineru.ping_token(FAKE_MINERU_TOKEN)
 
@@ -212,6 +216,79 @@ def test_mineru_ping_redacts_transport_errors(
     assert expected_detail in detail
     for private in (FAKE_MINERU_TOKEN, private_url, "fake-probe-secret", "Bearer"):
         assert private not in detail + caplog.text
+
+
+@pytest.mark.parametrize(
+    "discovered,override,expected_host",
+    [
+        ({}, "", "mineru.example.test"),
+        ({"https": "http://system.example.test:8080"}, "", "system.example.test"),
+        ({"https": "http://system.example.test:8080", "no": "mineru.example.test"},
+         "", "mineru.example.test"),
+        ({"https": "http://system.example.test:8080", "no": "mineru.example.test"},
+         "http://explicit.example.test:8080", "explicit.example.test"),
+    ],
+)
+def test_mineru_probe_uses_expected_connection_route(
+    monkeypatch: pytest.MonkeyPatch, discovered: dict[str, str], override: str,
+    expected_host: str,
+) -> None:
+    """从实际 HTTPX 调用观察连接目标，保护系统代理、绕过规则和专用配置。"""
+    attempted: list[str] = []
+
+    def reject_connect(_backend: object, host: str, **_kwargs: object) -> None:
+        attempted.append(host)
+        raise httpcore.ConnectError("fake connection error")
+
+    monkeypatch.setattr(mineru, "getproxies_environment", lambda: discovered)
+    monkeypatch.setattr(httpx._utils, "getproxies", lambda: discovered)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", reject_connect)
+    monkeypatch.setattr(settings, "mineru_proxy_url", SecretStr(override))
+    monkeypatch.setattr(mineru, "BASE_URL", FAKE_MINERU_BASE_URL)
+
+    ok, _ = mineru.ping_token(FAKE_MINERU_TOKEN)
+
+    assert ok is False
+    assert attempted == [expected_host]
+
+
+@pytest.mark.parametrize("routing", ["system", "environment", "dedicated"])
+def test_mineru_windows_proxy_exclusion(
+    monkeypatch: pytest.MonkeyPatch, routing: str,
+) -> None:
+    """系统排除只分流目标 CDN，并服从进程代理和专用代理的优先级。"""
+    api = "mineru.example.test"
+    cdn = "cdn.example.test"
+    system = "http://system.example.test:8080"
+    environment = "http://env.example.test:8080"
+    dedicated = "http://dedicated.example.test:8080"
+    attempted: list[str] = []
+
+    def reject_connect(_backend: object, host: str, **_kwargs: object) -> None:
+        attempted.append(host)
+        raise httpcore.ConnectError("fake connection error")
+
+    env = {"https": environment} if routing == "environment" else {}
+    proxy = SecretStr(dedicated if routing == "dedicated" else "")
+    monkeypatch.setattr(mineru, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mineru, "getproxies_environment", lambda: env)
+    monkeypatch.setattr(mineru, "getproxies", lambda: {"https": system})
+    monkeypatch.setattr(mineru, "proxy_bypass", lambda host: host == cdn)
+    monkeypatch.setattr(httpx._utils, "getproxies", lambda: env)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", reject_connect)
+    monkeypatch.setattr(settings, "mineru_proxy_url", proxy)
+
+    with mineru._http_client(1, "probe") as client:
+        for host in (api, cdn):
+            with pytest.raises(httpx.ConnectError):
+                client.get(f"https://{host}/")
+
+    expected = {
+        "system": ["system.example.test", cdn],
+        "environment": ["env.example.test", "env.example.test"],
+        "dedicated": ["dedicated.example.test", "dedicated.example.test"],
+    }
+    assert attempted == expected[routing]
 
 
 @pytest.mark.parametrize(
@@ -359,7 +436,24 @@ def test_test_deepseek_without_key(client, teacher):
     assert resp.json()["detail"]["code"] == "DEEPSEEK_KEY_MISSING"
 
 
-def test_test_deepseek_with_key(client, teacher):
+@pytest.fixture
+def deepseek_requests(monkeypatch: pytest.MonkeyPatch) -> list[llm.LlmRuntime]:
+    """替换连接客户端，记录本次探测使用的配置快照。"""
+    requests: list[llm.LlmRuntime] = []
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Pong"))])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=lambda **kwargs: completion,
+    )))
+
+    def get_client(*, runtime: llm.LlmRuntime) -> SimpleNamespace:
+        requests.append(runtime)
+        return client
+
+    monkeypatch.setattr(llm, "get_client", get_client)
+    return requests
+
+
+def test_test_deepseek_with_key(client, teacher, deepseek_requests):
     client.put(
         "/api/users/me/model-settings",
         json={"deepseek_api_key": "sk-test-deepseek-1234"},
@@ -367,18 +461,70 @@ def test_test_deepseek_with_key(client, teacher):
     )
     resp = client.post("/api/users/me/model-settings/test-deepseek", headers=teacher)
     assert resp.status_code == 200
-    assert resp.json()["ok"] is True
+    assert resp.json() == {"ok": True, "model": "DeepSeek Flash", "reply": "Pong"}
+    assert len(deepseek_requests) == 1
 
 
-def test_test_deepseek_prefers_provided_key(client, teacher, monkeypatch):
+def test_personal_deepseek_url_probe_requires_personal_key(
+    client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    deepseek_requests: list[llm.LlmRuntime],
+) -> None:
+    """个人地址只能接收当前用户提供或保存的密钥。"""
+    monkeypatch.setattr(
+        llm, "get_platform_llm",
+        lambda: ("fake-platform-key", "https://platform.example.test/v1", "fake-model"),
+    )
+    settings_path = "/api/users/me/model-settings"
+    probe_path = f"{settings_path}/test-deepseek"
+    base_url = "https://personal.example.test/v1"
+    denied = client.post(probe_path, headers=teacher, json={"deepseek_base_url": base_url})
+    assert denied.status_code == 400
+    assert denied.json()["detail"]["code"] == "DEEPSEEK_KEY_MISSING"
+    assert deepseek_requests == []
+
+    saved = client.put(settings_path, headers=teacher, json={
+        "deepseek_api_key": "fake-personal-key",
+        "deepseek_base_url": f" {base_url}/ ",
+    })
+    assert saved.status_code == 200
+    assert client.get(settings_path, headers=teacher).json()["deepseek_base_url"] == base_url
+    assert client.post(probe_path, headers=teacher).status_code == 200
+    assert [runtime.credentials for runtime in deepseek_requests] == [
+        ("fake-personal-key", base_url, "fake-model"),
+    ]
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_clear_deepseek_url_with_new_key(
+    client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    deepseek_requests: list[llm.LlmRuntime], blank: str,
+) -> None:
+    """清空地址时新凭据只发往平台地址，探测不修改已保存的配置。"""
+    platform = "https://platform.example.test/v1"
+    personal = "https://personal.example.test/v1"
+    monkeypatch.setattr(llm, "get_platform_llm", lambda: ("fake-platform", platform, "fake-model"))
+    path = "/api/users/me/model-settings"
+    probe = f"{path}/test-deepseek"
+    original = {"deepseek_api_key": "fake-old", "deepseek_base_url": personal}
+    replacement = {"deepseek_api_key": "fake-new", "deepseek_base_url": blank}
+    assert client.put(path, headers=teacher, json=original).status_code == 200
+    assert client.post(probe, headers=teacher, json=replacement).status_code == 200
+    assert client.post(probe, headers=teacher).status_code == 200
+    key_only = {"deepseek_api_key": "fake-next"}
+    assert client.put(path, headers=teacher, json=key_only).status_code == 200
+    assert client.get(path, headers=teacher).json()["deepseek_base_url"] == personal
+    assert client.put(path, headers=teacher, json=replacement).status_code == 200
+    assert client.get(path, headers=teacher).json()["deepseek_base_url"] == ""
+    assert client.post(probe, headers=teacher).status_code == 200
+    assert [runtime.credentials for runtime in deepseek_requests] == [
+        ("fake-new", platform, "fake-model"),
+        ("fake-old", personal, "fake-model"),
+        ("fake-new", platform, "fake-model"),
+    ]
+
+
+def test_test_deepseek_prefers_provided_key(client, teacher, deepseek_requests):
     """body 提供输入值时连接测试优先使用该值，不落库。"""
-    captured: dict[str, str] = {}
-
-    def fake_chat_text(messages, *, api_key, temperature, max_tokens):
-        captured["api_key"] = api_key
-        return "Pong"
-
-    monkeypatch.setattr(llm, "chat_text", fake_chat_text)
     client.put(
         "/api/users/me/model-settings",
         json={"deepseek_api_key": "sk-saved-key-0001"},
@@ -390,7 +536,7 @@ def test_test_deepseek_prefers_provided_key(client, teacher, monkeypatch):
         json={"deepseek_api_key": "sk-input-key-0002"},
     )
     assert resp.status_code == 200
-    assert captured["api_key"] == "sk-input-key-0002"
+    assert [runtime.api_key for runtime in deepseek_requests] == ["sk-input-key-0002"]
     data = client.get("/api/users/me/model-settings", headers=teacher).json()
     assert data["deepseek_key_masked"] == "sk-****0001"
 
@@ -435,7 +581,7 @@ def test_deepseek_rejects_untrusted_exception_messages(
     def fail(*args, **kwargs) -> str:
         raise error_type(marker)
 
-    monkeypatch.setattr(llm, "chat_text", fail)
+    monkeypatch.setattr(llm, "get_client", fail)
     assert client.put(
         "/api/users/me/model-settings", headers=teacher,
         json={"deepseek_api_key": "fake-api-key-for-exception-test-only"},

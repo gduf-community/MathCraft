@@ -1,12 +1,25 @@
 """对话出题编排：原始查询检索、生成及按题型配额审核补齐。"""
+import re
 from typing import Callable
+from uuid import UUID, uuid4
 
 from app.models.ops_run import RunErrorCode
-from app.schemas.question import Difficulty, GenerateParams, Question, QuestionType, TypeCount
+from app.schemas.api import ChatSourceClarification, GenerationReviewGroup
+from app.schemas.question import (
+    ExistingQuestion, GenerateParams, OriginalShortageChoice, QuestionPlan, SourceMode,
+)
+from app.services.question_planning import finalize_plan, requirements_from_state
 from app.services.generation_cancellation import GenerationCanceled, cancellation_kwargs
-from app.services.rag.llm import friendly_error
+from app.services.question_delivery import review_with_refill as review_with_refill
+from app.services.rag.chat_attachment_context import (
+    SCOPE_ATTACHMENT_REFERENCES, AttachmentContext, declines_all_attachments,
+)
+from app.services.rag.original_source import has_attachment_exercise
 from app.services.rag.prompts import CREATIVE_SYSTEM_EXTRA
-from app.services.rag.question_gen import NeedConfirmError, generate_questions
+from app.services.rag.question_gen import (
+    TYPE_LABELS, FailureCB, NeedConfirmError,
+)
+from app.services.rag.question_gen import ParentRequired as ParentRequired
 from app.services.rag.slots import (
     build_followup, build_natural_followup, build_params, extract_slots, merge_slots,
     missing_keys,
@@ -20,14 +33,132 @@ SHORTFALL_REPLY = (
 EMPTY_REPLY = "这轮题目都被查重或难度校验拦下了，没有可入库的题。换个知识点或降低数量再试试？"
 PAUSED_REPLY = "已暂停本次生成，未写入题目预览。"
 
-CONFIRM_REPLY = """材料中「{type_label}」的原题只有 {available} 道，不足 {requested} 道。你可以：
-1. 只要原题，把数量改为 {available} 道
-2. 保留 {requested} 道，不足的部分用改数据的变式题补齐
-3. 改用改背景或全新题的模式
-直接回复序号或说明你的选择即可。"""
+def original_shortage_reply(exc: NeedConfirmError) -> str:
+    """Explain the missing originals and the choices available in the next turn."""
+    if exc.shortage is None:
+        lines = [f"材料中「{exc.type_label}」的原题只有 {exc.available} 道，不足 {exc.requested} 道。"]
+    else:
+        scope = exc.shortage.scope or "所选文档"
+        lines = [f"「{scope}」内的原题不足。"]
+        for group in exc.shortage.groups:
+            label = TYPE_LABELS[group.type]
+            detail = "、".join(f"{name} {n} 道" for name, n in group.reasons.items())
+            lines.append(
+                f"- {label}（{group.difficulty.value}档）可用 {group.available}/{group.requested} 道"
+                + (f"。{detail}" if detail else "")
+            )
+            for item in group.items[:5]:
+                location = item.provenance
+                where = ""
+                if location and location.page is not None:
+                    where = f"第 {location.page} 页"
+                elif location:
+                    where = f"{location.section}第 {location.paragraph} 段"
+                lines.append(
+                    f"  - {where}题 {item.question_number or '未编号'}：{item.excerpt}"
+                    + (f"（{item.reason}）" if item.reason else "")
+                )
+    lines.append(
+        "请在缺额卡片中选择只交付可用原题，或用变式题补齐缺额。"
+        if exc.shortage is not None else "请调整范围或题量后重新发送出题需求。"
+    )
+    return "\n".join(lines)
+
+
+def is_legacy_shortage_reply(message: str) -> bool:
+    """识别旧确认文字，用于提示用户改用当前卡片。"""
+    return message.strip().rstrip("。.!！") in {
+        "1", "只要原题", "只用原题", "只交付可用原题",
+        "2", "同意补变式题", "用变式题补齐", "同意用变式题补齐缺额",
+    }
+
+
+def original_shortage_result(state: dict, exc: NeedConfirmError) -> dict:
+    """Keep the requested slots available for the user's decision."""
+    return {
+        "reply": original_shortage_reply(exc),
+        "slot_state": {
+            **state,
+            "original_shortage_pending": (
+                exc.shortage.model_dump(mode="json") if exc.shortage is not None else True
+            ),
+        },
+        "original_shortage": exc.shortage,
+        "approved_originals": exc.approved_questions,
+        "questions": [],
+        "done": False,
+        "generation_error": RunErrorCode.NEED_CONFIRM,
+    }
+
 
 ProgressCB = Callable[[int, str], None]
 CancelCheck = Callable[[], bool]
+
+_DOCUMENT_REFERENCE = re.compile(
+    r"(?P<negated>不要|不需要|无需|不用|不必|不再|别|勿|不)?\s*(?:只|仅)?\s*"
+    r"(?:按照?|根据|依据|基于|参照|参考|围绕|结合|使用|用|以)\s*"
+    r"(?:(?P<attachment>(?:这份|这个|本轮|本次)?附件|(?:我)?上传的(?:文档|文件|资料))"
+    r"|(?P<selected>(?:当前(?:所选|选中的)?|所选|选中的|这份|本)(?:文档|教材|资料)))"
+)
+
+
+_SCREENSHOT_REFERENCE = re.compile(
+    r"(?P<negated>不要|不需要|无需|不用|不必|不再|不是|别|勿|不|排除|忽略)?\s*"
+    r"(?:只|仅)?\s*(?:按照?|根据|依据|基于|参照|参考|围绕|结合|使用|用|以)?\s*"
+    r"(?:(?P<previous>上一张|上张|上轮|上次|之前|原来|旧)(?:上传)?的?"
+    r"|这张|这幅|这个|本轮上传的|上传的|新)?(?:截图|图片|图中|图里|图上的|图(?=[，。,.\s出命做]|$))"
+    r"(?:\s*(?P<excluded_after>不用|不使用|不参考|不采用|不要用|不要参考|不再用)"
+    r"(?:了|啦)?(?=\s*(?:[，,。.!！?？;；:：\r\n]|$)))?"
+)
+_SCREENSHOT_REPLACEMENT = re.compile(r"改为|改按|改成|换成|换为|换作|改用|只考|只按|仅按|仅考")
+_SCREENSHOT_SCOPE = "截图覆盖的知识点"
+_SOURCE_CHOICES: list[SourceMode] = ["original", "variant_data", "variant_context", "new"]
+
+
+def screenshot_reference(message: str, *, current_images: bool = False) -> str | None:
+    """有新上传时，只用针对当前图片的指令决定是否使用它们。"""
+    if declines_all_attachments(message):
+        return "exclude"
+    matches = [match for match in _SCREENSHOT_REFERENCE.finditer(message)
+               if not (current_images and match["previous"])]
+    if any(match["negated"] or match["excluded_after"] for match in matches):
+        return "exclude"
+    return "include" if matches else None
+
+
+def confirms_knowledge_only(state: dict, message: str, source_mode: str | None) -> bool:
+    """Recognize a reply granting the pending generation permission."""
+    return bool(state.get("parent_confirmation_pending")) and (
+        message.strip().rstrip("。.!！") in {"同意只按知识点创新", "只按知识点创新", "仅按知识点创新"}
+        and source_mode in (None, "new", state.get("source_mode"))
+    )
+
+
+def repeats_source_prompt(state: dict, message: str, source_mode: str | None) -> bool:
+    """A resend or generic continuation leaves a pending conflict open."""
+    if source_mode or not state.get("source_clarification_pending"):
+        return False
+    text = message.strip().rstrip("。.!！")
+    conflict = str(state.get("source_conflict_message") or "").strip().rstrip("。.!！")
+    return bool(text and text in {conflict, "继续", "继续出题", "重新生成", "再试一次"})
+
+
+def pending_source_clarification(state: dict) -> ChatSourceClarification | None:
+    """Read the current source choices from stored generation state."""
+    identifier = state.get("source_clarification_id")
+    if not isinstance(identifier, str):
+        return None
+    return ChatSourceClarification(id=UUID(identifier), choices=_SOURCE_CHOICES)
+
+
+def _await_source(state: dict, *, conflict: bool) -> dict:
+    if not state.get("source_clarification_id"):
+        state["source_clarification_id"] = str(uuid4())
+    reply = (
+        "这次的取材要求有冲突，请确认要取教材原题、改数据、换背景，还是全新命题？"
+        if conflict else "请用文字说明要取教材原题、改数据、换背景、全新命题，或允许哪些混合来源。"
+    )
+    return {"reply": reply, "slot_state": state, "questions": [], "done": False}
 
 
 class ChatCanceled(GenerationCanceled):
@@ -37,8 +168,30 @@ class ChatCanceled(GenerationCanceled):
 def build_result_reply(
     actual: int, requested: int, stats=None, type_label: str | None = None,
     scope: str | None = None,
+    groups: list[GenerationReviewGroup] | None = None,
 ) -> str:
     """按审核后的真实结果写回复，数量对不上时说明原因。"""
+    if groups is not None:
+        title = (
+            f"出题完成，共 {actual} 道（请求 {requested} 道，缺额 {requested - actual} 道）。"
+            if actual else f"没有可入库的题（请求 {requested} 道，缺额 {requested} 道）。"
+        )
+        lines = [title]
+        if provider_message := getattr(stats, "provider_message", None):
+            lines.append(provider_message)
+        for group in groups:
+            line = (
+                f"- {TYPE_LABELS[group.type]}（{group.difficulty.value}档）"
+                f" 请求 {group.requested} 道，交付 {group.delivered} 道，缺额 {group.missing} 道"
+            )
+            if group.rejections:
+                reasons = "、".join(f"{name} {n} 道" for name, n in group.rejections.items())
+                line += f"。候选题拦截 {reasons}"
+            if group.generation_events:
+                events = "、".join(f"{name} {n} 次" for name, n in group.generation_events.items())
+                line += f"。补题情况 {events}"
+            lines.append(line)
+        return "\n".join(lines)
     if actual <= 0:
         return EMPTY_REPLY
     if actual >= requested:
@@ -68,6 +221,49 @@ def _guard(cancel_check: CancelCheck | None) -> None:
         raise ChatCanceled
 
 
+def _with_document_scope(
+    state: dict, message: str, document_id: str, attachment_context: str | AttachmentContext,
+    *, replace_scope: bool = False,
+) -> tuple[dict, str]:
+    context = (
+        attachment_context if isinstance(attachment_context, AttachmentContext)
+        else AttachmentContext(text=attachment_context, fresh_text=attachment_context)
+    )
+    fresh_text = context.fresh_text
+    state.pop(SCOPE_ATTACHMENT_REFERENCES, None)
+    references = list(_DOCUMENT_REFERENCE.finditer(message))
+    attachment_declined = declines_all_attachments(message)
+    if attachment_declined:
+        fresh_text = ""
+    if str(state.get("scope") or "").strip():
+        if attachment_declined:
+            return state, ""
+        reads = [] if replace_scope else list(context.carried_reads)
+        reads.extend(read for read in context.fresh_reads if read not in reads)
+        if reads:
+            state[SCOPE_ATTACHMENT_REFERENCES] = [
+                read.model_dump(exclude_defaults=True) for read in reads
+            ]
+        return state, context.text if context.carried_reads and not replace_scope else fresh_text
+
+    for reference in references:
+        if reference["negated"]:
+            continue
+        if reference["attachment"] and fresh_text.strip():
+            if context.fresh_reads:
+                state[SCOPE_ATTACHMENT_REFERENCES] = [
+                    read.model_dump(exclude_defaults=True) for read in context.fresh_reads
+                ]
+            return {**state, "scope": "附件参考片段覆盖的知识点"}, fresh_text
+        if reference["selected"] and document_id:
+            return {**state, "scope": "当前所选知识库文档覆盖的知识点"}, fresh_text
+    if context.carried_reads and not attachment_declined:
+        state[SCOPE_ATTACHMENT_REFERENCES] = [
+            read.model_dump(exclude_defaults=True) for read in context.carried_reads
+        ]
+        return {**state, "scope": "附件参考片段覆盖的知识点"}, context.text
+    return state, fresh_text
+
 def handle_chat(
     bank_id: str,
     document_id: str,
@@ -83,96 +279,181 @@ def handle_chat(
     progress_cb: ProgressCB | None = None,
     cancel_check: CancelCheck | None = None,
     on_generate: Callable[[GenerateParams], None] | None = None,
+    on_generation_failure: FailureCB | None = None,
+    *,
+    attachment_context: str | AttachmentContext = "",
+    existing_questions: list[ExistingQuestion] | None = None,
+    source_mode: str | None = None,
+    shortage_choice: OriginalShortageChoice | None = None,
+    extracted_slots: dict | None = None,
+    screenshot_message_id: str | None = None,
 ) -> dict:
+    """从用户要求补齐槽位，再将附件资料传给命题。"""
+
     def report(percent: int, stage: str) -> None:
         if progress_cb:
             progress_cb(percent, stage)
 
     report(3, "正在理解你的要求")
-    state = merge_slots(slot_state or {}, extract_slots(
-        message, history, api_key=api_key, images=images,
-    ))
-    missing = missing_keys(state)
+    replace_scope = False
+    task_action = None
+    if repeats_source_prompt(slot_state, message, source_mode):
+        return _await_source(dict(slot_state), conflict=True)
+    confirmed_parent = confirms_knowledge_only(slot_state, message, source_mode)
+    if shortage_choice or confirmed_parent:
+        state = {**slot_state}
+        if confirmed_parent:
+            state["source_mode"] = "new"
+            state["allowed_sources"] = ["new"]
+    else:
+        extracted = extracted_slots if extracted_slots is not None else extract_slots(
+            message, history, api_key=api_key, images=images,
+        )
+        task_action = extracted.get("task_action")
+        try:
+            state = merge_slots(slot_state or {}, extracted)
+        except ValueError:
+            return {"reply": "出题要求包含无效题量、题型或难度，请更正后继续。",
+                    "slot_state": dict(slot_state), "questions": [], "done": False}
+        replace_scope = bool(
+            state.get("scope")
+            and state.get("scope") != slot_state.get("scope")
+        )
+        reference = screenshot_reference(message, current_images=bool(images))
+        replaces_scope = reference is None and bool(
+            extracted.get("scope") and _SCREENSHOT_REPLACEMENT.search(message)
+        )
+        if images or reference == "exclude" or replaces_scope:
+            state.pop("image_exercise", None)
+        if reference == "exclude" or replaces_scope:
+            state.pop("image_note", None)
+            state.pop("screenshot_scope", None)
+        elif images or reference == "include":
+            if images and not extracted.get("image_note"):
+                state.pop("image_note", None)
+            transcript = extracted.get("image_exercise") if images else state.get("image_exercise")
+            if (isinstance(transcript, str) and len(transcript) <= 8000
+                    and has_attachment_exercise(transcript)):
+                state["image_exercise"] = transcript.strip()
+                if reference == "include" or state.get("screenshot_scope"):
+                    state["screenshot_scope"] = (
+                        screenshot_message_id or state.get("screenshot_scope") or True
+                    )
+            elif images:
+                state.pop("screenshot_scope", None)
+        state.pop("original_shortage_message_id", None)
+        stated_source = extracted.get("source_mode")
+        disagrees_with_selection = source_mode and stated_source and stated_source != source_mode
+        if stated_source == "conflict" or disagrees_with_selection:
+            state["source_clarification_id"] = str(uuid4())
+            state["source_clarification_pending"] = True
+            state["source_conflict_message"] = message.strip()
+        elif source_mode or stated_source or extracted.get("allowed_sources"):
+            for key in (
+                "source_clarification_pending", "source_clarification_id", "source_conflict_message",
+            ):
+                state.pop(key, None)
+            if source_mode:
+                state["source_mode"] = source_mode
+                state["allowed_sources"] = [source_mode]
+    state.pop("parent_confirmation_pending", None)
+    state.pop("original_shortage_pending", None)
+    source_conflict = bool(state.get("source_clarification_pending"))
+    if source_conflict:
+        state.pop("source_mode", None)
+    generation_state, generation_context = _with_document_scope(
+        state, message, document_id, attachment_context, replace_scope=replace_scope,
+    )
+    if source_conflict:
+        return _await_source(state, conflict=True)
+    if transcript := state.get("image_exercise"):
+        generation_context = f"{generation_context}\n【截图母题】\n{transcript}".strip()
+        if not generation_state.get("scope") and state.get("screenshot_scope"):
+            generation_state = {**generation_state, "scope": _SCREENSHOT_SCOPE}
+    if state.get("planning_clarification") and not (shortage_choice or confirmed_parent):
+        return {"reply": state["planning_clarification"], "slot_state": state,
+                "questions": [], "done": False}
+    requirements = requirements_from_state(generation_state)
+    updates = {}
+    if not requirements.scope and generation_state.get("scope"):
+        updates["scope"] = generation_state["scope"]
+    if requirements.allowed_sources is None and generation_state.get("allowed_sources"):
+        updates["allowed_sources"] = generation_state["allowed_sources"]
+    elif requirements.allowed_sources is None and generation_state.get("source_mode"):
+        updates["allowed_sources"] = [generation_state["source_mode"]]
+    if source_mode or confirmed_parent:
+        updates["allowed_sources"] = ["new" if confirmed_parent else source_mode]
+    if confirmed_parent:
+        updates["require_parent"] = False
+    if updates:
+        requirements = requirements.model_copy(update=updates)
+    state["question_requirements"] = requirements.model_dump(mode="json")
+    generation_state["question_requirements"] = state["question_requirements"]
+    missing = missing_keys(generation_state)
     if missing:
-        reply = (build_natural_followup(message, state, missing, api_key=api_key)
-                 or build_followup(missing, state))
+        reply = (
+            build_natural_followup(
+                message, generation_state, missing, api_key=api_key,
+                **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
+            )
+            or build_followup(missing, generation_state)
+        )
         return {"reply": reply, "slot_state": state,
                 "questions": [], "done": False}
-
     _guard(cancel_check)
-    params, scope = build_params(state, bank_id, document_id)
-    params = params.model_copy(update={"scope": scope, "existing_stems": list(existing_stems or [])})
+    try:
+        existing_plan = generation_state.get("question_plan")
+        plan = finalize_plan(
+            generation_state,
+            QuestionPlan.model_validate(existing_plan) if existing_plan is not None else None,
+            generation_state.pop("_planning_context", None),
+        )
+    except ValueError as exc:
+        return {"reply": str(exc), "slot_state": state, "questions": [], "done": False}
+    state.pop("_planning_context", None)
+    state["question_plan"] = plan.model_dump(mode="json")
+    generation_state["question_plan"] = state["question_plan"]
+    params, scope = build_params(generation_state, bank_id, document_id)
+    if document_id and not params.allowed_sources and "source_mode" not in params.model_fields_set:
+        return _await_source(state, conflict=False)
+    params = params.model_copy(update={
+        "scope": scope, "existing_stems": list(existing_stems or []),
+        "existing_questions": list(existing_questions or []),
+        "original_shortage_choice": shortage_choice, "allow_knowledge_only": confirmed_parent,
+    })
     if on_generate:
         on_generate(params)
-    requested = sum(t.count for t in params.types)
-    report(8, f"已确定 {requested} 道题，开始检索知识点")
-
-    def gen_progress(percent: int, stage: str) -> None:
-        _guard(cancel_check)
-        # 生成阶段占 10~75
-        report(10 + int(percent * 0.65), stage)
-
-    try:
-        questions = generate_questions(
-            params,
-            doc_name,
-            scope=scope,
-            mixed_difficulty=bool(state.get("mixed_difficulty")),
-            difficulty_note=str(state.get("difficulty_note") or ""),
-            existing_stems=existing_stems,
-            api_key=api_key,
-            hyde_text=hyde_text,
-            retrieve_fn=retrieve_fn,
-            progress_cb=gen_progress,
-            **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
-        )
-    except NeedConfirmError as exc:
-        # 询问后清掉来源模式槽位，引导用户重新选择；题型数量保留
-        state.pop("source_mode", None)
-        return {
-            "reply": CONFIRM_REPLY.format(
-                type_label=exc.type_label, available=exc.available, requested=exc.requested
-            ),
-            "slot_state": state,
-            "questions": [],
-            "done": False,
-            "generation_error": RunErrorCode.NEED_CONFIRM,
-        }
-    except ValueError as exc:
-        _guard(cancel_check)
-        return {"reply": friendly_error(exc), "slot_state": state, "questions": [], "done": True,
-                "generation_error": RunErrorCode.GENERATION_ERROR}
-
-    _guard(cancel_check)
-    report(78, f"已生成 {len(questions)} 道，正在查重与评估难度")
+    report(8, "出题需求已确认，交由策略安排首次生成")
+    if scope != _SCREENSHOT_SCOPE:
+        state["scope"] = scope
     return {
-        "reply": DONE_REPLY.format(n=len(questions)),
+        "reply": f"计划共 {plan.total_count} 道。{plan.reason}",
+        "generation_ready": True,
+        "task_action": task_action,
+        "question_task_action": task_action,
+        "generation_params": params,
+        "generation_attachment_context": generation_context,
+        "generation_directive": creative_directive(params, state),
         "slot_state": state,
-        "questions": [q.model_dump() for q in questions],
-        "done": True,
+        "questions": [],
+        "done": False,
     }
 
 
-# ---------------- 创新命题：一次一道，支持图片题型模仿 ----------------
-
-def _creative_missing(state: dict) -> list[str]:
-    missing = []
-    if not state.get("scope"):
-        missing.append("scope")
-    types = state.get("types") or []
-    if not types or not types[0].get("type"):
-        missing.append("types")
-    if not state.get("difficulty"):
-        missing.append("difficulty")
-    return missing
-
-
-def build_creative_followup(missing: list[str]) -> str:
-    from app.services.rag.prompts import CREATIVE_FOLLOWUP_LINES
-
-    lines = [CREATIVE_FOLLOWUP_LINES[k] for k in ("scope", "types", "difficulty") if k in missing]
-    numbered = [f"{i}. {line}" for i, line in enumerate(lines, 1)]
-    return "\n".join(["生成创新题还需要了解以下信息哦", *numbered, "您可以一次性告诉我"])
+def creative_directive(params: GenerateParams, state: dict) -> str:
+    """Keep innovation and image instructions consistent during generation and refill."""
+    constraints = "\n".join(params.constraints)
+    if params.maximum_original_percent is not None:
+        constraints += f"\n最终交付的原题占比不得超过 {params.maximum_original_percent}%。"
+    if params.maximum_original_count is not None:
+        constraints += f"\n最终交付的原题最多 {params.maximum_original_count} 道。"
+    if params.allow_knowledge_only:
+        return CREATIVE_SYSTEM_EXTRA + ("\n" + constraints if constraints else "")
+    if params.source_mode != "new":
+        return constraints.strip()
+    note = state.get("image_note")
+    return (CREATIVE_SYSTEM_EXTRA + (f"\n参考图片的题型说明：{note}" if note else "")
+            + ("\n" + constraints if constraints else ""))
 
 
 def handle_creative(
@@ -189,128 +470,22 @@ def handle_creative(
     progress_cb: ProgressCB | None = None,
     cancel_check: CancelCheck | None = None,
     on_generate: Callable[[GenerateParams], None] | None = None,
+    on_generation_failure: FailureCB | None = None,
+    *,
+    attachment_context: str | AttachmentContext = "",
+    existing_questions: list[ExistingQuestion] | None = None,
+    extracted_slots: dict | None = None,
+    screenshot_message_id: str | None = None,
+    source_mode: str | None = None,
+    shortage_choice: OriginalShortageChoice | None = None,
 ) -> dict:
-    """创新命题：固定单题，题干追求新颖；查重与难度评估复用快速出题中间件。"""
-
-    def report(percent: int, stage: str) -> None:
-        if progress_cb:
-            progress_cb(percent, stage)
-
-    report(3, "正在理解你的要求")
-    state = merge_slots(slot_state or {}, extract_slots(
-        message, history, api_key=api_key, images=images,
-    ))
-    types = state.get("types") or []
-    state["types"] = ([{"type": types[0]["type"], "count": 1}]
-                      if types and types[0].get("type") else [])
-    missing = _creative_missing(state)
-    if missing:
-        return {"reply": build_creative_followup(missing), "slot_state": state,
-                "questions": [], "done": False}
-
-    params, scope = build_params(state, bank_id, document_id)
-    params = params.model_copy(update={
-        "source_mode": "new", "scope": scope, "existing_stems": list(existing_stems or []),
-    })
-    _guard(cancel_check)
-    if on_generate:
-        on_generate(params)
-    directive = CREATIVE_SYSTEM_EXTRA
-    if state.get("image_note"):
-        directive += f"\n参考图片的题型说明：{state['image_note']}"
-    report(8, "正在构思创新题")
-
-    def gen_progress(percent: int, stage: str) -> None:
-        _guard(cancel_check)
-        report(10 + int(percent * 0.65), stage)
-
-    questions = generate_questions(
-        params, doc_name, scope=scope, existing_stems=existing_stems,
-        api_key=api_key, hyde_text=hyde_text, directive=directive,
-        progress_cb=gen_progress,
-        **cancellation_kwargs((lambda: _guard(cancel_check)) if cancel_check else None),
+    """Continue legacy creative conversations using the shared quota and review flow."""
+    return handle_chat(
+        bank_id, document_id, doc_name, message, history,
+        {**slot_state, "source_mode": slot_state.get("source_mode") or "new"},
+        existing_stems=existing_stems, api_key=api_key, hyde_text=hyde_text, images=images,
+        progress_cb=progress_cb, cancel_check=cancel_check, on_generate=on_generate,
+        on_generation_failure=on_generation_failure, attachment_context=attachment_context,
+        source_mode=source_mode, extracted_slots=extracted_slots, existing_questions=existing_questions,
+        shortage_choice=shortage_choice, screenshot_message_id=screenshot_message_id,
     )
-    _guard(cancel_check)
-    report(78, "正在查重与评估难度")
-    return {"reply": DONE_REPLY.format(n=len(questions)), "slot_state": state,
-            "questions": [q.model_dump() for q in questions], "done": True}
-
-
-MAX_REFILL_ROUNDS = 2
-
-
-def review_with_refill(
-    first_pool: list[Question], params: GenerateParams, requested: int,
-    existing_stems: list[str] | None,
-    review_fn: Callable[[list[Question], GenerateParams, list[str]], tuple[list[Question], object]],
-    gen_fn: Callable[[GenerateParams, list[str], ProgressCB], list[Question]],
-    progress_cb: ProgressCB | None = None, cancel_check: CancelCheck | None = None,
-) -> tuple[list[Question], object, bool]:
-    """按各题型实际缺口补齐，累计审核统计与所有已见题干；取消向调用方传播。"""
-    from app.services.question_review import ReviewStats, _norm as normalize
-
-    quota: dict[QuestionType, int] = {}
-    type_difficulty: dict[QuestionType, Difficulty] = {}
-    for item in params.types:
-        quota[item.type] = quota.get(item.type, 0) + item.count
-        if item.difficulty:
-            type_difficulty[item.type] = item.difficulty
-    counts = dict.fromkeys(quota, 0)
-    accepted: list[Question] = []
-    avoid = list(dict[str, None].fromkeys((existing_stems or []) + params.existing_stems))
-
-    seen = {normalize(stem) for stem in avoid if stem}
-    stats = ReviewStats()
-    pool = list(first_pool)
-    last_percent = 78
-
-    def report(percent: int, stage: str) -> None:
-        nonlocal last_percent
-        _guard(cancel_check)
-        last_percent = max(last_percent, min(98, max(0, percent)))
-        if progress_cb:
-            progress_cb(last_percent, stage)
-
-    for round_no in range(MAX_REFILL_ROUNDS + 1):
-        _guard(cancel_check)
-        report(78 + round_no * 8, "正在审核题目" if not round_no else "正在审核补齐题目")
-        review_params = params.model_copy(update={
-            "existing_stems": list(avoid),
-            "types": [TypeCount(type=kind, count=target - counts[kind],
-                                difficulty=type_difficulty.get(kind))
-                      for kind, target in quota.items() if counts[kind] < target],
-        })
-        passed, current_stats = review_fn(pool, review_params, list(avoid))
-        _guard(cancel_check)
-        for field in ("duplicates", "repaired", "regenerated", "solved"):
-            setattr(stats, field, getattr(stats, field) + getattr(current_stats, field, 0))
-        for question in passed:
-            stem = normalize(question.stem)
-            if stem in seen:
-                stats.duplicates += 1
-                continue
-            seen.add(stem)
-            avoid.append(question.stem)
-            if (question.type in quota and counts[question.type] < quota[question.type]
-                    and len(accepted) < requested):
-                accepted.append(question)
-                counts[question.type] += 1
-        for question in pool:
-            if normalize(question.stem) not in seen:
-                seen.add(normalize(question.stem))
-                avoid.append(question.stem)
-        deficits = [TypeCount(type=kind, count=target - counts[kind],
-                              difficulty=type_difficulty.get(kind))
-                    for kind, target in quota.items() if counts[kind] < target]
-        if not deficits or len(accepted) >= requested or round_no == MAX_REFILL_ROUNDS:
-            break
-        refill_params = params.model_copy(update={"types": deficits, "existing_stems": list(avoid)})
-        start = 80 + round_no * 8
-
-        def refill_progress(percent: int, stage: str) -> None:
-            report(start + int(min(100, max(0, percent)) * 0.05), stage)
-
-        pool = gen_fn(refill_params, list(avoid), refill_progress)
-        _guard(cancel_check)
-    report(98, "正在写入题目")
-    return accepted, stats, False

@@ -32,8 +32,8 @@ def main() -> int:
         "退出另外要求本标签的 `Authorization`，仅撤销该访问令牌绑定的会话，",
         "不清除其他会话的共享 Cookie。\n\n",
         "认证、资料字段、错误响应以 OpenAPI schema 为准，不再使用历史单用户设置接口。",
-        "完整认证与迁移约定见 [用户系统实施规格](design/用户系统实施规格.md) 和",
-        "[认证设计](design/用户系统功能规格.md)。\n\n",
+        "完整认证与迁移约定见 [用户系统实施规格](implementation/用户系统实施规格.md) 和",
+        "[认证设计](requirements/用户系统功能规格.md)。\n\n",
         "模型凭据使用 `/api/users/me/model-settings`，知识库资料使用 `/api/banks`；",
         "旧 `/api/settings` 与 `/api/knowledge-bases` 不属于当前后端契约。",
         "平台模型与检索通过管理员专用 `/api/admin/rag-settings` 维护；",
@@ -42,10 +42,15 @@ def main() -> int:
         "配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，",
         "权限、完成情况及验收边界见 [知识库模块说明](design/知识库模块说明.md) 和",
         "[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。\n\n",
+        "`PUT /api/users/me/model-settings` 和 `POST /api/users/me/model-settings/test-deepseek` "
+        "省略 `deepseek_base_url` 或传入 `null` 时沿用已保存的个人地址。"
+        "空字符串或全空白表示使用平台默认地址。测试仅对本次请求生效，保存时才清除个人地址。\n\n",
+        "`GET /api/health/live` 返回进程存活状态。`GET /api/health/ready` 检查数据库、Redis 和 Chroma，"
+        "任一失败返回 `503`。`GET /api/health` 保留诊断响应，依赖故障使用固定状态。\n\n",
         "个人 DeepSeek 连接测试与出题任务进度仅返回固定脱敏错误提示。",
         "个人模型设置的 `mineru_using_default` 仅在未配置个人 Token 且服务端默认 Token 存在时为真，",
         "不代表凭据已通过鉴权；两者均缺失时连接测试返回 `400 MINERU_TOKEN_MISSING`，不发起外部请求。",
-        "检索仅发布 ready 文档；`hybrid` 只融合向量与稀疏结果，",
+        "检索使用文档已发布的内容来源，`hybrid` 只融合向量与稀疏结果，",
         "`hybrid_rerank` 另行调用重排。修复与验收记录见",
         "[设置设计](design/设置拆分与保存反馈设计.md#模型配置与检索审查修复2026-11-14)。\n\n",
         "删除资料或题库时，SQLite 写锁有限重试耗尽返回 `503 DATABASE_BUSY`；",
@@ -56,16 +61,97 @@ def main() -> int:
         "失败状态或零切片计数不能作为跳过向量清理的依据。",
         "试卷关闭、历史作答保留、任务持久化与删除边界见",
         "[数据一致性与故障恢复设计](design/数据一致性与故障恢复设计.md)。\n\n",
-        "单 worker 启动恢复将未完成的持久任务及运行中的会话标为 `interrupted`，",
+        "单 worker 启动恢复将运行中的会话标为 `interrupted`，",
         "同一事务将对应仍为 `accepted`/`running` 的台账标为 `unknown`，",
         "错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。\n\n",
-        "对话支持快速出题、创新命题、知识答疑和数据管理四种模式。",
+        "聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，",
+        "历史 `creative` 会话可在同一出题模式续聊。",
+        "消息响应、请求状态的 `result` 和会话详情可返回只读 `question_plan`，"
+        "包含 `total_count`、`reason` 和 `allocations`；分组含 `target_chapter`、`type`、"
+        "`difficulty`、`count`。内部要求、候选母题和审核进度不通过 `slot_state` 暴露。"
+        "相同请求 ID 重放已保存的原轮次摘要，规划规则见"
+        "[出题需求规划与配额设计](design/出题需求规划与配额设计.md)。",
+        "确认原题缺额时提交 `original_shortage_confirmation`，包含当前卡片的 `message_id` 和 `choice`。"
+        "旧页面仅发送确认文字时返回 `409 CHAT_ORIGINAL_SHORTAGE_REQUIRED`，提示刷新后重新确认。"
+        "过期卡片返回 `409 CHAT_ORIGINAL_SHORTAGE_STALE`，相同 `request_id` 重放返回已接受的回执。",
+        "本轮文字中的取材要求互相冲突时返回 `done=false` 和空题目列表，"
+        "保留题型、数量和难度。当前工作台用文字回复；旧客户端兼容仅发送包含新 `request_id`、"
+        "`source_clarification_id` 和 `source_mode` 的 JSON。"
+        "`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，"
+        "会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。"
+        "已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。",
+        '新建无教材会话时，向 `POST /api/chat/sessions` 发送 '
+        '`{"mode":"generate","source":"attachment"}` 或 `{"mode":"qa","source":"attachment"}`。'
+        '兼容模式 `creative` 也可使用该入口。数据管理单独发送 `{"mode":"data"}`。',
+        "教材会话成对提交 `bank_id` 和 `document_id`，省略 `source`。只传一个 ID、"
+        "将 `source=attachment` 与教材或数据模式并用均返回 422。",
+        "出题和答疑按轮选材。本轮上传默认优先用附件，可明确要求“只用教材”或“结合教材和附件”。"
+        "同一会话可用 JSON 点名历史文件或沿用附件追问。无教材且无附件时发送普通出题或答疑请求"
+        "返回 `422 DOCUMENT_REQUIRED`。",
+        "仅用附件生成的个人题目及批次归创建者，题目和单题修订会话的 `bank_id`、"
+        "`document_id` 均为 `null`。混合取材保留教材绑定。教材撤权后，受限会话详情仅展示"
+        "数据管理及独立附件消息，教材和混合轮次的结果仍需题库权限。"
+        "升级至 `personalquestions20261214` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。",
+        "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
+        "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
+        "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"
+        "按发送顺序重复 `files` 字段。支持 PDF、DOCX、Markdown、PNG、JPEG 和 WebP。",
+        "每条消息最多 4 个附件，单张图片最多 5 MiB，单个文档最多 20 MiB，"
+        "合计最多 25 MiB。旧版 JSON 图片按 Base64 解码后的字节计量。",
+        "发送响应和请求状态中的 `user_message` 表示消息已收录。收录后执行失败或中断时，"
+        "可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。",
+        "会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。改名预览的 `new_name` 取自冻结快照。",
+        "确认接口返回 `reply`、`done` 和实际提交的 `accepted`，重放返回已提交的首次决定回执。",
+        "会话详情的 `pending_mode_switch` 和 `mode_suggestion_id` 提供当前建议的模式和标识。"
+        "消息响应和请求状态的 `result` 通过 `suggested_template` 和 `mode_suggestion_id` 返回该轮建议。"
+        "接受建议时提交新 `request_id`、`switch_only=true`、建议标识 `mode_suggestion_id` 和目标 `mode`，"
+        "服务端按原消息正文和附件继续处理。已处理、已替换或目标模式不符时返回"
+        " `409 CHAT_MODE_SUGGESTION_STALE`。收到以上 409 后可重新读取会话详情获取当前状态。",
+        "会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、"
+        "提取截断状态和认证下载路径。旧消息返回空数组。",
+        "历史会话未保存模式时返回 `generate`。",
         "对话消息携带 request_id 时可按轮次暂停与查询结果；",
-        "参数化异步出题支持 request_id 幂等受理、按任务取消及执行退出确认；",
+        "对话出题使用 request_id 幂等受理并支持取消；",
         "取消中仍占用生成门禁，一键清空的完整语义见",
         "[快速出题取消与清空](implementation/快速出题取消与清空.md)。",
-        "图片与数据操作确认的契约和边界见",
-        "[四模式对话与主线整合](design/对话四模式与主线整合.md)。\n\n",
+        "单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。",
+        "文档附件通过普通对话上传。单题修订保留现有 JSON 图片接口。",
+        "会话详情返回当前 revision，各轮结果保留当时的预览。",
+        "保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。",
+        "已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的",
+        " `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。",
+        "题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。",
+        "`PUT /api/questions/{question_id}` 的 `options` 每项须含字符串 `label` 和 `text`，"
+        "格式错误返回 422，传空数组清空选项。",
+        "参见[单题对话修订设计](design/单题对话修订设计.md)。",
+        "数据查询结果保留稳定序号和原任务 ID，可在有效期内续读。",
+        "写预览包含逐项目标、预期值和版本；确认后可重读原任务回执。参见",
+        "[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。\n\n",
+        "扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，",
+        "文档重新处理请求可提交 `source`，`original` 重解析原文，"
+        "`simplified` 仅用已发布的扫描件原文生成简化稿。省略请求体沿用完整入库。"
+        "接口返回 `202` 后可轮询文档详情。"
+        "检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。",
+        "聊天出题支持 `original`、`variant_data`、`variant_context`、`new`，",
+        "在聊天正文里表达取材要求。结果提供 `classification` 和 `provenance`。",
+        "原题和变式需有完整的教材或附件母题。全新命题优先参考母题，用户明确允许时可按材料中的知识点创新。",
+        "缺母题时，用户可以调整范围或在聊天中确认仅按知识点创新。",
+        "原题不足时，消息回执返回 `original_shortage`，会话详情通过消息 ID 恢复确认卡。",
+        "出题回执返回已持久化的题目 ID。"
+        "`GET /api/generate/batches/latest` 按当前资源权限恢复最近已提交批次，"
+        "返回 `batch_id` 和 `questions`。无可恢复批次时分别返回 `null` 和空数组。\n\n",
+        "章名与章号是普通出题范围。旧批次若已有 chapter_delivery，历史助手消息、请求状态与最近批次仍可读回。"
+        "历史题目保留 target_chapter、实际 source_mode 和 provenance.section。"
+        "proof 为独立证明题类型。证明题评分服务不可用时返回 503 PROOF_GRADING_UNAVAILABLE，可重新提交。"
+        "参见[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。\n\n",
+        "出题难度统一为低、中、高。旧值「地狱」按高档兼容，",
+        "题目和收藏的高档筛选也包含历史地狱档题目。",
+        "候选题拦截按题计数，候选产出不足或来源及调用失败按生成事件计数。",
+        "对话消息可通过 `existing_questions` 提交最多 200 道已展示题目，",
+        "每项含 `type`、`stem` 和可选的有序 `options`。旧字段 `existing_stems` 继续接受明确排除的题干。",
+        "已交付题目的 `difficultyReview` 或 `difficulty_review` 可包含 `judgeTotals` 和试行盲评 `shadow`。"
+        "难度缺额区分偏低、偏高与待复核。"
+        "参见[出题审核设计](design/出题审核中间件设计.md)。\n\n",
         "运维 V2 提供管理员只读概览、运行列表及基本详情，响应 `schema_version` 为 `v2`。",
         "查询仅投影正式 SQL 台账，支持受理时间、账号、入口、状态及会话／任务／批次筛选，",
         "列表使用 `limit`/`offset`；未知与空值保留，不返回正文或质量结论。",
@@ -74,15 +160,16 @@ def main() -> int:
         "`503 OPS_DATA_UNAVAILABLE`，不回显内部值或 SQL。",
         "`error_code` 仅展示已确认的 RunErrorCode 安全分类；未知值显示 `UNKNOWN`，",
         "无错误保留 `null`，旧分类和自由文本不直接透传。",
-        "正式模型、增量迁移和两类出题入口已在 V2 分支与查询层整合；部署须先核验并升级迁移，",
+        "对话出题写入正式台账，历史参数化运行仍可查询。部署须先升级迁移。",
         "表缺失、契约不兼容或读取失败返回 `503 OPS_DATA_UNAVAILABLE`，不回退合成数据。",
         "前端 V2 适配及隔离页面联调已完成，合并后及部署仍需验收。完整字段、错误和交接边界见",
         "[运维查询 V2 接口与查询设计](design/运维查询V2接口与查询设计.md)，",
         "职责见[三人分工](implementation/运维后台三人实施分工方案.md)。",
         "依赖监测、告警、质量统计、复杂清理、自监控和正文审计不属于当前接口范围。\n\n",
-        "[Phoenix 可选扩展](design/Phoenix可选扩展.md)使用普通 OpenAI 客户端手工导出 OTLP 元数据，",
-        "默认关闭，不引入 Agent SDK，不采集正文，不新增业务 HTTP 契约；",
-        "其可用性不作为运维查询的前置条件。\n\n",
+        "出题轨迹预约与读取接口按 `question-traces` 分组，需登录并校验归属。",
+        "出题执行的阶段元数据由 `app.services.run_events` 写入标准错误流。",
+        "离线评估使用独立数据集及 `eval` extra。运维查询仍读取 SQL 台账。",
+        "参见[运行事件与离线评估设计](design/运行事件与离线评估设计.md)。\n\n",
     ]
     for tag, rows in groups.items():
         parts.append(f"## {tag}\n\n| 方法 | 路径 | 说明 |\n| --- | --- | --- |\n")

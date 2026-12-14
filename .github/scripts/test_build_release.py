@@ -136,7 +136,8 @@ class ReleaseTests(unittest.TestCase):
                              {"backend/scripts/create_admin.py"})
             self.assertEqual(bundle.read(prefix + "backend/scripts/create_admin.py"),
                              b'"""Fake admin entrypoint."""\n')
-            self.assertTrue({"DEPLOY.md", "compose.yaml", "compose.phoenix.yaml", "LICENSE",
+            self.assertNotIn("compose.phoenix.yaml", paths)
+            self.assertTrue({"DEPLOY.md", "compose.yaml", "LICENSE",
                              "THIRD_PARTY_NOTICES.md", "frontend/dist/index.html",
                              "frontend/dist/assets/app.js", "frontend/dist/assets/app.css",
                              "backend/app/local_secrets.example.py",

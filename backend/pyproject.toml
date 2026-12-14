@@ -16,21 +16,21 @@ dependencies = [
     "jieba>=0.42",
     "chromadb>=0.5.20",
     "pymupdf>=1.24.0",
+    "Pillow>=10.0.0",
     "python-docx>=1.1.2",
     "openpyxl>=3.1.5",
     "openai>=1.55.0,<3",
+    "openai-agents>=0.20,<0.21",
     "httpx>=0.27.0",
     "latex2mathml>=3.81.1",
     "mathml2omml>=0.0.2",
     "json-repair>=0.64.9",
     "cryptography>=50.0.2",
+    "sympy>=1.14,<2",
 ]
 
 [project.optional-dependencies]
-phoenix = [
-    "opentelemetry-sdk==1.45.2",
-    "opentelemetry-exporter-otlp-proto-http==1.45.2",
-]
+eval = ["deepeval==4.3.7"]
 
 [dependency-groups]
 dev = [

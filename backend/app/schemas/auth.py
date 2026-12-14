@@ -107,6 +107,10 @@ class UserNoBody(AuthBody):
 class ModelSettingsBody(BaseModel):
     # None = 不修改；空字符串 = 清除
     deepseek_api_key: str | None = Field(default=None, max_length=128)
+    deepseek_base_url: str | None = Field(
+        default=None, max_length=512,
+        description="省略或 null 保留个人地址，空字符串或纯空白清除个人地址并恢复平台默认地址。",
+    )
     mineru_token: str | None = Field(default=None, max_length=128)
 
 
@@ -114,6 +118,10 @@ class ModelTestBody(BaseModel):
     """连接测试的可选输入值；提供时优先测试该值，不落库。"""
 
     deepseek_api_key: str | None = Field(default=None, max_length=128)
+    deepseek_base_url: str | None = Field(
+        default=None, max_length=512,
+        description="省略或 null 沿用已保存地址，空字符串或纯空白仅本次使用平台默认地址。",
+    )
     mineru_token: str | None = Field(default=None, max_length=128)
 
 

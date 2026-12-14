@@ -1,5 +1,6 @@
-"""个人资料请求与响应模型。"""
+"""个人资料及个人模型配置请求与响应模型。"""
 from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -44,3 +45,55 @@ class EmailChangeResult(BaseModel):
 
     change_id: str
     expires_in: int
+
+
+class AvatarUploadResult(BaseModel):
+    """已发布头像的访问地址。"""
+
+    avatar_url: str
+
+
+class MineruLimits(BaseModel):
+    """个人配置页展示的单次 MinerU 探测和上传限制。"""
+
+    max_file_mb: int
+    max_pages: int
+
+
+class ModelSettingsResult(BaseModel):
+    """有效模型与脱敏个人配置。"""
+
+    deepseek_model: str
+    deepseek_model_id: str
+    deepseek_key_configured: bool
+    deepseek_key_masked: str | None
+    deepseek_base_url: str
+    mineru_token_configured: bool
+    mineru_token_masked: str | None
+    mineru_using_default: bool
+    mineru_limits: MineruLimits
+    embedding_configurable: Literal[False]
+    rerank_configurable: Literal[False]
+    embedding_model: str
+    rerank_model: str
+
+
+class ModelSettingsSaved(BaseModel):
+    """个人模型配置保存结果。"""
+
+    saved: Literal[True]
+
+
+class DeepSeekTestResult(BaseModel):
+    """连接验证成功后返回已探测模型的显示名及截断回复。"""
+
+    ok: Literal[True]
+    model: str
+    reply: str
+
+
+class MineruTestResult(BaseModel):
+    """连接和鉴权成功后返回 MinerU 限制。"""
+
+    ok: Literal[True]
+    limits: MineruLimits

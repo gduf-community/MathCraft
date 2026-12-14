@@ -4,34 +4,35 @@ import pytest
 from app.models import Bank, BankMember, DeletionOperation, Document, GenerationBatch, User
 from app.models import Question as QuestionRow
 from app.models.base import new_id
-from app.schemas.api import GenerateStartBody
 from app.services import generation
 from app.services.rag import vectorstore
 from test_deletion_retry_acid import material
 from conftest import create_bank
-from test_generation_acid import fake_generation, one_question
+from test_generation_acid import one_question
+
+
+def seed_batch(db, bank_id: str, document_id: str, *, count: int = 1) -> str:
+    """Persist a conversation batch without invoking any model."""
+    owner = db.query(User).filter_by(account="teacher").one()
+    slots = {"types": [{"type": "single", "count": count}], "difficulty": "中", "scope": "导数"}
+    params = generation.build_params_from_slots(slots, bank_id, document_id)
+    questions = [one_question().model_copy(update={"stem": f"导数事务测试题 {i + 1}"})
+                 for i in range(count)]
+    return generation.persist_batch(
+        db, owner.id, bank_id, document_id, "chat", params, None, questions,
+    ).id
 
 
 @pytest.fixture
-def completed_generation(client, teacher, db, material, monkeypatch):
-    """真实完成 SQL 任务；原件、向量和模型由隔离夹具提供。"""
+def completed_generation(client, teacher, db, material):
     bank_id, document_id, _ = material
-    owner = db.query(User).filter_by(account="teacher").one()
-    body = GenerateStartBody(
-        bank_id=bank_id, document_id=document_id,
-        types=[{"type": "single", "count": 1}], difficulty="中", scope="导数",
-    )
-    fake_generation(monkeypatch)
-    task = generation.accept_task(db, owner.id, body)
-    generation.run_generation_task(task.id, owner.id, "fake-test-key", body, run_id=task.run_id)
-    result = generation.read_task(task.id, owner.id)
-    assert result["done"] and result["error"] is None
-    assert len(result["questions"]) == 1
+    batch_id = seed_batch(db, bank_id, document_id)
+    owner_id = db.query(User).filter_by(account="teacher").one().id
     before = client.get("/api/generate/batches/latest", headers=teacher)
     assert before.status_code == 200, before.text
-    assert before.json()["batch_id"] == result["batch_id"]
+    assert before.json()["batch_id"] == batch_id
     assert len(before.json()["questions"]) == 1
-    return bank_id, document_id, owner.id, result["batch_id"], task.id
+    return bank_id, document_id, owner_id, batch_id
 
 
 def _filters(bank_id: str, document_id: str, scope: str) -> dict[str, str]:
@@ -47,7 +48,7 @@ def _filters(bank_id: str, document_id: str, scope: str) -> dict[str, str]:
 def test_latest_batch_refuses_restore_after_vector_delete_failure(
     client, teacher, db, completed_generation, monkeypatch, resource, scope,
 ):
-    bank_id, document_id, _, batch_id, task_id = completed_generation
+    bank_id, document_id, _, batch_id = completed_generation
 
     def fail_vectors(*args):
         raise vectorstore.VectorStoreError("delete", "FakeVectorDeleteFailure")
@@ -67,7 +68,6 @@ def test_latest_batch_refuses_restore_after_vector_delete_failure(
                           params=_filters(bank_id, document_id, scope))
     assert response.status_code == 200, response.text
     assert response.json() == {"batch_id": None, "questions": []}
-    assert client.get(f"/api/generate/progress/{task_id}", headers=teacher).status_code == 404
     for params in ({}, {"batch_id": batch_id}):
         listing = client.get("/api/questions", headers=teacher, params=params)
         assert listing.status_code == 200, listing.text
@@ -80,7 +80,7 @@ def test_latest_batch_refuses_restore_after_vector_delete_failure(
 def test_latest_batch_does_not_disclose_owned_batch_after_membership_revoked(
     client, teacher, db, completed_generation, membership, scope,
 ):
-    bank_id, document_id, owner_id, batch_id, _ = completed_generation
+    bank_id, document_id, owner_id, batch_id = completed_generation
     member = db.query(BankMember).filter_by(bank_id=bank_id, user_id=owner_id).one()
     if membership == "removed":
         db.delete(member)
@@ -99,7 +99,7 @@ def test_latest_batch_does_not_disclose_owned_batch_after_membership_revoked(
 
 
 def test_latest_batch_refuses_orphaned_source_document(client, teacher, db, completed_generation):
-    _, document_id, _, batch_id, _ = completed_generation
+    _, document_id, _, batch_id = completed_generation
     db.delete(db.get(Document, document_id))
     db.commit()
     assert db.get(GenerationBatch, batch_id) is not None
@@ -116,7 +116,7 @@ def test_latest_batch_refuses_orphaned_source_document(client, teacher, db, comp
 def test_private_question_list_keeps_old_questions_during_reprocessing(
     client, teacher, student, db, completed_generation, status,
 ):
-    _, document_id, _, batch_id, _ = completed_generation
+    _, document_id, _, batch_id = completed_generation
     db.get(Document, document_id).status = status
     db.commit()
     response = client.get("/api/questions", headers=teacher, params={"batch_id": batch_id})
@@ -128,7 +128,7 @@ def test_private_question_list_keeps_old_questions_during_reprocessing(
 
 
 def test_question_list_hides_document_moved_to_another_bank(client, teacher, db, completed_generation):
-    _, document_id, _, batch_id, _ = completed_generation
+    _, document_id, _, batch_id = completed_generation
     other_bank = create_bank(client, teacher, "其他题库")
     db.get(Document, document_id).bank_id = other_bank["id"]
     db.commit()
@@ -141,20 +141,15 @@ def test_question_list_hides_document_moved_to_another_bank(client, teacher, db,
 def test_question_pagination_counts_only_current_available_material(
     client, teacher, db, completed_generation,
 ):
-    bank_id, document_id, owner_id, old_batch_id, _ = completed_generation
+    bank_id, document_id, owner_id, old_batch_id = completed_generation
     current = Document(
         id=new_id("doc"), bank_id=bank_id, name="可用资料.md", format="MD", size_bytes=1,
         storage_path="fake-unused.md", status="ready", uploader_id=owner_id,
     )
     db.add(current)
     db.flush()
-    body = GenerateStartBody(bank_id=bank_id, document_id=current.id,
-                             types=[{"type": "single", "count": 2}], difficulty="中")
-    batch = generation.persist_batch(
-        db, owner_id, bank_id, current.id, "parametric", generation.build_params(body), None,
-        [one_question(), one_question().model_copy(update={"stem": "第二道可用题目"})],
-    )
-    expected_ids = {q.id for q in db.query(QuestionRow).filter_by(batch_id=batch.id)}
+    batch_id = seed_batch(db, bank_id, current.id, count=2)
+    expected_ids = {q.id for q in db.query(QuestionRow).filter_by(batch_id=batch_id)}
     db.get(Document, document_id).status = "deleting"
     db.commit()
     seen = set()

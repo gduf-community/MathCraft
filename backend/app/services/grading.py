@@ -7,7 +7,7 @@ from app.models import PaperQuestion
 from app.services.rag.llm import chat_json
 
 CHOICE_TYPES = {"single", "multiple", "judge"}
-SUBJECTIVE_TYPES = {"blank", "compute", "essay"}
+SUBJECTIVE_TYPES = {"blank", "compute", "proof", "essay"}
 
 GRADE_SYSTEM = """你是一名严谨的高等数学阅卷老师。根据题目、参考答案和评分标准，为学生答案打分。
 只输出 JSON：{"score": 整数, "comment": "简短评语"}。
@@ -47,6 +47,7 @@ def grade_objective(pq: PaperQuestion, choices: list[str]) -> tuple[int, bool]:
 
 
 def grade_subjective(pq: PaperQuestion, text: str, api_key: str | None) -> tuple[int, bool, str]:
+    """Grade a written response with the reference material for its question type."""
     text = (text or "").strip()
     if not text:
         return 0, False, "空白答案"
@@ -56,26 +57,39 @@ def grade_subjective(pq: PaperQuestion, text: str, api_key: str | None) -> tuple
             "主观题批卷需要 DeepSeek API Key，请到个人中心 → API 配置中填写",
             status_code=400,
         )
+    system = GRADE_SYSTEM
+    reference = pq.answer
+    if pq.type == "proof":
+        system += "\n证明题按论证的正确性和完整性给分，接受等价证明。仅重述待证结论给 0 分。"
+        if pq.analysis:
+            reference = f"{reference}\n\n【参考证明】\n{pq.analysis}"
     try:
         data = chat_json(
             [
-                {"role": "system", "content": GRADE_SYSTEM},
+                {"role": "system", "content": system},
                 {
                     "role": "user",
                     "content": GRADE_USER.format(
-                        stem=pq.stem, answer=pq.answer, score=pq.score, response=text
+                        stem=pq.stem, answer=reference, score=pq.score, response=text
                     ),
                 },
             ],
             api_key=api_key,
         )
-        score = int(data.get("score", 0))
+        raw_score = data.get("score", None if pq.type == "proof" else 0)
+        if pq.type == "proof" and (type(raw_score) is not int or not 0 <= raw_score <= pq.score):
+            raise ValueError("证明题评分必须为满分范围内的整数")
+        score = int(raw_score)
         score = max(0, min(pq.score, score))
         comment = str(data.get("comment", ""))[:500]
         return score, score >= pq.score, comment
     except AppError:
         raise
-    except Exception:
+    except Exception as exc:
+        if pq.type == "proof":
+            raise AppError(
+                "PROOF_GRADING_UNAVAILABLE", "证明题暂时无法评分，请稍后重新交卷", 503,
+            ) from exc
         # 模型异常时按参考答案包含关系兜底，避免整份试卷提交失败
         norm = lambda s: re.sub(r"\s+", "", (s or "").lower())  # noqa: E731
         if norm(pq.answer) and norm(pq.answer) in norm(text):

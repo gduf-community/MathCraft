@@ -23,6 +23,7 @@ os.environ["AUTH_JWT_SECRET"] = "test-only-jwt-secret-not-for-production-0123456
 os.environ["AUTH_CODE_SECRET"] = "test-only-code-secret-not-for-production-0123456789"
 os.environ["CHROMA_DIR"] = str(TEST_ROOT / "chroma")
 os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
+os.environ["CHAT_ATTACHMENT_DIR"] = str(TEST_ROOT / "chat_attachments")
 os.environ["OCR_DIR"] = str(TEST_ROOT / "ocr")
 os.environ["AVATAR_DIR"] = str(TEST_ROOT / "avatars")
 os.environ["DEEPSEEK_API_KEY"] = ""
@@ -43,7 +44,8 @@ from pydantic_settings import BaseSettings
 
 _TEST_ENV_KEYS = {
     "database_url", "redis_url", "app_env", "auth_jwt_secret", "auth_code_secret",
-    "chroma_dir", "upload_dir", "ocr_dir", "avatar_dir", "deepseek_api_key", "cors_origins",
+    "chroma_dir", "upload_dir", "chat_attachment_dir", "ocr_dir", "avatar_dir",
+    "deepseek_api_key", "cors_origins",
 }
 _original_sources = BaseSettings.settings_customise_sources.__func__
 
@@ -76,9 +78,15 @@ import app.models  # noqa: F401
 from app.models import User, UserModelSetting
 from app.models.base import new_id
 from app.services.auth import hash_password
-from app.services import cache
-from app.services import question_review
-from app.services.rag import embeddings, llm, question_gen, rerank, slots
+from app.services import cache, mineru
+from app.services import question_review, question_symbolic
+from app.services.rag import embeddings, llm, question_gen, rerank, sdk_runtime, slots
+from sdk_model_support import FakeSdkModel, SdkCall
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mineru_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mineru, "getproxies", lambda: {})
 
 
 # ---------------- 外部模型打桩 ----------------
@@ -196,6 +204,35 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
     """JSON 调用桩：解题分两步，求解只给答案，讲解给解析与干扰项。"""
     system = (messages or [{}])[0].get("content", "") if messages else ""
     user = messages[-1].get("content", "") if messages else ""
+    if system.startswith("判断候选题是否由指定原题改编"):
+        payload = json.loads(user)
+        original = payload["original"]["stem"]
+        candidate = payload["candidate"]["stem"]
+        power = r"f\(x\)\s*=\s*x\^\{?(\d+)"
+        old_power = re.search(power, original)
+        new_power = re.search(power, candidate)
+        return {"is_variant": bool(
+            payload["requested_transformation"].startswith("variant_data")
+            and "导数" in original and "导数" in candidate
+            and old_power and new_power and old_power[1] != new_power[1]
+        )}
+    if system.startswith("你负责数学题终稿检查修复"):
+        return {"passed": True, "evidence": "已核对测试题终稿。"}
+    if system.startswith("你是数学审题人"):
+        return {"passed": True, "evidence": "已核对测试题的条件与所求。"}
+    if system.startswith("独立求解学生看到的最终数学题"):
+        payload = json.loads(user)
+        options = payload["options"]
+        answer = payload["toolAnswer"] or "$18$"
+        if payload["type"] in {"single", "multiple", "judge"}:
+            if not options:
+                texts = ["正确", "错误"] if payload["type"] == "judge" else [
+                    "$18$", "$-18$", "$81$", "$8.1$",
+                ]
+                options = [{"label": label, "text": text} for label, text in zip("ABCD", texts)]
+            answer = "AB" if payload["type"] == "multiple" else "A"
+        return {"status": "solved", "answer": answer, "options": options,
+                "evidence": "按测试题条件求解。", "analysis": "关键步骤：按题设列式得到结论。"}
     m = re.search(r"【题型】(\S+?题)", user)
     qtype_cn = m.group(1) if m else "单选题"
     if "数学解题专家" in system:
@@ -215,6 +252,44 @@ def fake_llm_chat_json(messages, api_key=None, retries=1, max_tokens=None,
     return {}
 
 
+@pytest.fixture
+def symbolic_result_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow worker startup on loaded CI hosts in tests of exact results."""
+    monkeypatch.setattr(question_symbolic, "_TIMEOUT_SECONDS", 45.0)
+
+
+@pytest.fixture(autouse=True)
+def sdk_model(monkeypatch) -> FakeSdkModel:
+    """替换模型工厂，保留 SDK Runner、工具校验和工具执行。"""
+    model = FakeSdkModel()
+
+    def generation_reply(call: SdkCall) -> str:
+        messages = call.messages()
+        if "高等数学教材的编写助手" in call.instructions:
+            return llm.chat_text(
+                messages, max_tokens=call.settings.max_tokens, thinking_off=True,
+            )
+        if "考研数学命题专家" in call.instructions:
+            stream = llm.chat_stream(messages, max_tokens=call.settings.max_tokens, thinking_off=True)
+            try:
+                return "".join(stream)
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+        if "duplicate_index" in call.instructions or "判断候选题是否由指定原题改编" in call.instructions or (
+            messages and "高等数学命题组长" in str(messages[0].get("content"))
+        ):
+            return json.dumps(llm.chat_json(
+                messages, max_tokens=call.settings.max_tokens, thinking_off=True,
+            ), ensure_ascii=False)
+        return "你好。"
+
+    model.reply_fallback = generation_reply
+    monkeypatch.setattr(sdk_runtime, "open_model", model.open_model)
+    return model
+
+
 @pytest.fixture(autouse=True)
 def fake_models(monkeypatch):
     monkeypatch.setattr(llm, "_platform_cache", None)
@@ -224,21 +299,30 @@ def fake_models(monkeypatch):
     monkeypatch.setattr(rerank, "rerank", fake_rerank)
     monkeypatch.setattr(llm, "chat_text", lambda *a, **k: "假设段落：导数的定义与求导法则。")
     monkeypatch.setattr(llm, "chat_json", fake_llm_chat_json)
+
+    def review_json(messages, api_key=None, **options):
+        if messages and messages[0].get("content") == question_review.BLIND_DIFFICULTY_PROMPT:
+            return {"tier": "低", "evidence": "测试题可直接按定义求解。"}
+        if (options.get("temperature") != 0.2 or messages and messages[0]["content"].startswith(
+            ("你是数学审题人", "你负责数学题终稿检查修复"),
+        )):
+            return llm.chat_json(messages, api_key=api_key, **options)
+        from app.services import latex_utils
+
+        chat_options = {
+            "temperature": 0.2, "max_tokens": options.get("max_tokens"),
+            "thinking_off": True, "response_format": {"type": "json_object"},
+        }
+        if options.get("cancel_check") is not None:
+            chat_options["cancel_check"] = options["cancel_check"]
+        text = llm.chat_text(messages, api_key=api_key, **chat_options)
+        if text.strip().startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text.strip())
+        return json.loads(latex_utils.escape_bare_commands_in_json(text))
+
+    monkeypatch.setattr(question_review, "_review_json", review_json)
     monkeypatch.setattr(llm, "chat_stream", fake_question_chat_stream)
     monkeypatch.setattr(slots, "chat_json", fake_slot_chat_json)
-    def review_with_fake_solver(
-        db, user_id, questions, params, doc_name, api_key=None,
-        hyde_text=None, progress=None, cancel_check=None,
-    ):
-        """接口用例跳过质量评审，新命题仍由既有假 solver 补齐答案。"""
-        stats = question_review.ReviewStats()
-        question_review._solve_all(
-            [question for question in questions if not question.answer],
-            api_key, stats, cancel_check=cancel_check,
-        )
-        return questions, stats
-
-    monkeypatch.setattr(question_review, "review_questions", review_with_fake_solver)
     yield
 
 

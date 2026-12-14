@@ -1,75 +1,15 @@
-"""出题任务、批次落库、题目 CRUD 测试。"""
-import pytest
-from fastapi.testclient import TestClient
-
-from app.models import Document
-from app.models.base import new_id
-from app.services import generation
-from app.services.rag import llm, question_gen
-from conftest import create_bank, upload_markdown
-
-GEN_BODY_TEMPLATE = {
-    "bank_id": "",
-    "document_id": "",
-    "types": [{"type": "single", "count": 2}],
-    "difficulty": "中",
-    "scope": "导数",
-    "source_mode": "variant_data",
-    "existing_stems": [],
-}
+"""读取已保存的批次并修改或删除其中的题目。"""
+from test_deletion_retry_acid import material
+from test_latest_batch_resource_gate import seed_batch
 
 
-def _setup(client, teacher, db=None):
-    bank = create_bank(client, teacher)
-    doc = upload_markdown(client, teacher, bank["id"])
-    client.put(
-        "/api/users/me/model-settings",
-        json={"deepseek_api_key": "sk-test-deepseek"},
-        headers=teacher,
-    )
-    return bank, doc
-
-
-def _body(bank, doc, **overrides):
-    body = dict(GEN_BODY_TEMPLATE)
-    body["bank_id"] = bank["id"]
-    body["document_id"] = doc["document_id"]
-    body.update(overrides)
-    return body
-
-
-def test_async_generation_progress_and_persistence(client, teacher):
-    bank, doc = _setup(client, teacher)
-
-    resp = client.post("/api/generate/start", json=_body(bank, doc), headers=teacher)
-    assert resp.status_code == 202, resp.text
-    task_id = resp.json()["task_id"]
-
-    progress = client.get(f"/api/generate/progress/{task_id}", headers=teacher).json()
-    assert progress["done"] is True
-    assert progress["error"] is None
-    assert len(progress["questions"]) == 2
-    assert progress["batch_id"].startswith("batch_")
-
-    batch_id = progress["batch_id"]
-    listing = client.get(f"/api/questions?batch_id={batch_id}", headers=teacher).json()
-    assert listing["total"] == 2
-    assert len(listing["items"]) == 2
-    assert listing["items"][0]["type"] == "single"
-    assert listing["items"][0]["options"]
-
-    latest = client.get(
-        f"/api/generate/batches/latest?bank_id={bank['id']}&document_id={doc['document_id']}",
-        headers=teacher,
-    ).json()
+def test_question_update_and_delete(client, teacher, db, material):
+    bank_id, document_id, _ = material
+    batch_id = seed_batch(db, bank_id, document_id, count=2)
+    response = client.get("/api/generate/batches/latest", headers=teacher)
+    assert response.status_code == 200, response.text
+    latest = response.json()
     assert latest["batch_id"] == batch_id
-    assert len(latest["questions"]) == 2
-
-
-def test_question_update_and_delete(client, teacher):
-    bank, doc = _setup(client, teacher)
-    client.post("/api/generate/start", json=_body(bank, doc), headers=teacher)
-    latest = client.get("/api/generate/batches/latest", headers=teacher).json()
     q = latest["questions"][0]
 
     resp = client.put(
@@ -86,158 +26,16 @@ def test_question_update_and_delete(client, teacher):
     assert all(item["id"] != q["id"] for item in remaining)
 
 
-def test_batch_delete_questions(client, teacher):
-    bank, doc = _setup(client, teacher)
-    client.post("/api/generate/start", json=_body(bank, doc), headers=teacher)
-    latest = client.get("/api/generate/batches/latest", headers=teacher).json()
+def test_batch_delete_questions(client, teacher, db, material):
+    bank_id, document_id, _ = material
+    batch_id = seed_batch(db, bank_id, document_id, count=2)
+    response = client.get("/api/generate/batches/latest", headers=teacher)
+    assert response.status_code == 200, response.text
+    latest = response.json()
+    assert latest["batch_id"] == batch_id
     ids = [q["id"] for q in latest["questions"]]
     assert len(ids) == 2
 
     resp = client.post("/api/questions/batch-delete", json={"question_ids": ids}, headers=teacher)
     assert resp.status_code == 204
     assert client.get("/api/questions", headers=teacher).json()["total"] == 0
-
-
-def test_generation_requires_deepseek_key(client, teacher, student):
-    bank, doc = _setup(client, teacher)
-    assert client.post(f"/api/banks/{bank['id']}/members",
-                       json={"account": "student", "role": "readonly"},
-                       headers=teacher).status_code == 201
-
-    resp = client.post("/api/generate/start", json=_body(bank, doc), headers=student)
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["code"] == "DEEPSEEK_KEY_MISSING"
-
-
-def test_generation_requires_ready_document(client, teacher, db):
-    bank = create_bank(client, teacher)
-    doc = Document(
-        id=new_id("doc"),
-        bank_id=bank["id"],
-        name="未完成.pdf",
-        format="PDF",
-        size_bytes=1,
-        storage_path="data/uploads/x.pdf",
-        status="parsing",
-        uploader_id=client.get("/api/auth/me", headers=teacher).json()["user"]["id"],
-    )
-    db.add(doc)
-    db.commit()
-
-    client.put(
-        "/api/users/me/model-settings",
-        json={"deepseek_api_key": "sk-test-deepseek"},
-        headers=teacher,
-    )
-    resp = client.post(
-        "/api/generate/start",
-        json=_body(bank, {"document_id": doc.id}),
-        headers=teacher,
-    )
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["code"] == "DOCUMENT_NOT_READY"
-
-
-def test_generation_busy(client, teacher, db, isolated_redis, monkeypatch):
-    """已提交的 queued 任务即使丢失 Redis 租约，也必须阻止同用户重复受理。"""
-    from app.models.generation_task import GenerationTask
-
-    bank = create_bank(client, teacher)
-    user_id = client.get("/api/auth/me", headers=teacher).json()["user"]["id"]
-    doc = Document(
-        id=new_id("doc"), bank_id=bank["id"], name="任务门禁.md", format="MD",
-        size_bytes=1, storage_path="fake-generation-gate.md", status="ready",
-        uploader_id=user_id,
-    )
-    db.add(doc)
-    db.commit()
-    client.put("/api/users/me/model-settings", headers=teacher,
-               json={"deepseek_api_key": "fake-generation-gate-key"})
-    monkeypatch.setattr(generation, "run_generation_task", lambda *args, **kwargs: None)
-    body = _body(bank, {"document_id": doc.id})
-    accepted = client.post("/api/generate/start", json=body, headers=teacher)
-    assert accepted.status_code == 202, accepted.text
-    task_id = accepted.json()["task_id"]
-    db.expire_all()
-    task = db.get(GenerationTask, task_id)
-    assert task is not None and task.user_id == user_id and task.status == "queued"
-
-    isolated_redis.flushall()
-    resp = client.post("/api/generate/start", json=body, headers=teacher)
-    assert resp.status_code == 409
-    assert resp.json()["detail"]["code"] == "GENERATION_BUSY"
-    db.expire_all()
-    assert db.query(GenerationTask).filter_by(user_id=user_id).count() == 1
-    assert db.get(GenerationTask, task_id).status == "queued"
-
-
-def test_sync_generation(client, teacher):
-    bank, doc = _setup(client, teacher)
-    resp = client.post("/api/generate", json=_body(bank, doc), headers=teacher)
-    assert resp.status_code == 200, resp.text
-    questions = resp.json()
-    assert len(questions) == 2
-    assert questions[0]["type"] == "single"
-
-
-def test_sync_generation_non_member(client, teacher, student):
-    bank, doc = _setup(client, teacher)
-    resp = client.post("/api/generate", json=_body(bank, doc), headers=student)
-    assert resp.status_code == 404
-    assert resp.json()["detail"]["code"] == "BANK_NOT_FOUND"
-
-
-@pytest.mark.parametrize("error_type", [RuntimeError, llm.LLMError])
-def test_generation_progress_redacts_non_sdk_errors(
-    client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, error_type: type[Exception],
-) -> None:
-    """模型生成后其他阶段的未知异常也必须经过公开错误过滤。"""
-    bank, doc = _setup(client, teacher)
-    marker = "FAKE_PRIVATE_GENERATION_REVIEW_EXCEPTION"
-
-    def fail(*args, **kwargs):
-        raise error_type(marker)
-
-    monkeypatch.setattr(generation.question_review, "review_questions", fail)
-    started = client.post("/api/generate/start", headers=teacher, json=_body(bank, doc))
-    assert started.status_code == 202
-
-    response = client.get(
-        f"/api/generate/progress/{started.json()['task_id']}", headers=teacher,
-    )
-
-    assert response.status_code == 200
-    assert response.json()["done"] is True
-    assert response.json()["error"] == {"message": "模型调用失败，请稍后重试"}
-    assert marker not in response.text + caplog.text
-
-
-def test_generation_confirmation_preserves_counts_without_exception_text(
-    client: TestClient, teacher: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """原题不足保留确认契约，但不信任异常 args 中的任意文本。"""
-    bank, doc = _setup(client, teacher)
-    marker = "FAKE_PRIVATE_CONFIRMATION_EXCEPTION"
-
-    def fail(*args, **kwargs):
-        error = question_gen.NeedConfirmError("单选题", 1, 2)
-        error.args = (marker,)
-        raise error
-
-    monkeypatch.setattr(question_gen, "generate_questions", fail)
-    started = client.post("/api/generate/start", headers=teacher, json=_body(bank, doc))
-    assert started.status_code == 202
-
-    response = client.get(
-        f"/api/generate/progress/{started.json()['task_id']}", headers=teacher,
-    )
-
-    assert response.status_code == 200
-    error = response.json()["error"]
-    assert error["kind"] == "need_confirm"
-    assert error["available"] == 1
-    assert error["requested"] == 2
-    assert error["message"]
-    assert marker not in response.text + caplog.text

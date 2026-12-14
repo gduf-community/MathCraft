@@ -9,9 +9,9 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOKS = {
-    "backend/app/api/generate.py": ("start_generation", "generate_sync"),
     "backend/app/api/chat.py": ("send_message", "cancel_generation"),
-    "backend/app/services/generation.py": ("run_generation_task", "persist_batch"),
+    "backend/app/services/generation.py": ("persist_batch", "recover_interrupted_chat"),
+    "backend/app/services/rag/sdk_runtime.py": ("run_agent",),
     "backend/app/services/question_review.py": ("review_questions", "_solve_all", "_regen"),
 }
 
@@ -84,7 +84,7 @@ def main() -> None:
         "external_handoff": "PENDING",
         "g0_business_entry_acceptance": "BLOCKED_EXTERNAL",
         "required_handoff": [
-            "SDK implementation ref/commit and both actual business entry points",
+            "SDK implementation ref/commit and the chat generation entry point",
             "authoritative execution events and cancellation acknowledgement",
             "async/thread/tool context propagation and run/trace association",
             "committed final delivery set and version/scoped review evidence",

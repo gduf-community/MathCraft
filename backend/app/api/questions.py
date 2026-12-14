@@ -2,14 +2,19 @@
 import json
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.deps import get_current_user
 from app.errors import AppError
 from app.models import Bank, Document, Favorite, Question, User
-from app.schemas.api import BatchDeleteBody, QuestionUpdateBody
+from app.models.base import as_utc
+from app.schemas.api import BatchDeleteBody, ChatSavedQuestion, QuestionUpdateBody
+from app.schemas.auth import ErrorResponse
+from app.schemas.question import difficulty_filter_values
 from app.services.generation import question_to_api
+from app.services.rag.original_source import is_source_edit
 from app.services.rag_settings import assert_mutations_allowed
 
 router = APIRouter(prefix="/api/questions", tags=["questions"])
@@ -27,6 +32,10 @@ def _get_owned_question(question_id: str, user: User, db: Session) -> Question:
 
 def _assert_question_material_available(db: Session, question: Question) -> None:
     """调用方持有资料变更门禁，避免对删除中的资源确认题目写入。"""
+    if question.bank_id is None and question.document_id is None:
+        return
+    if question.bank_id is None or question.document_id is None:
+        raise AppError("QUESTION_RESOURCE_UNAVAILABLE", "题目来源绑定不完整", 409)
     bank = db.get(Bank, question.bank_id, populate_existing=True)
     document = db.get(Document, question.document_id, populate_existing=True)
     if (bank is None or bank.status != "active" or document is None
@@ -49,12 +58,14 @@ def list_questions(
     """本人题目分页及收藏状态；过滤删除中、已删除或归属不符的源资料。"""
     q = (
         db.query(Question)
-        .join(Bank, Bank.id == Question.bank_id)
-        .join(Document, (Document.id == Question.document_id) & (Document.bank_id == Bank.id))
+        .outerjoin(Bank, Bank.id == Question.bank_id)
+        .outerjoin(Document, (Document.id == Question.document_id) & (Document.bank_id == Bank.id))
         .filter(
             Question.created_by == user.id,
-            Bank.status == "active",
-            Document.status != "deleting",
+            or_(
+                and_(Question.bank_id.is_(None), Question.document_id.is_(None)),
+                and_(Bank.status == "active", Document.status != "deleting"),
+            ),
         )
     )
     if batch_id:
@@ -66,7 +77,7 @@ def list_questions(
     if type:
         q = q.filter(Question.type == type)
     if difficulty:
-        q = q.filter(Question.difficulty == difficulty)
+        q = q.filter(Question.difficulty.in_(difficulty_filter_values(difficulty)))
     total = q.count()
     rows = q.order_by(Question.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
 
@@ -76,7 +87,7 @@ def list_questions(
             Favorite.user_id == user.id, Favorite.question_id.in_([r.id for r in rows])
         ).all()
     }
-    doc_ids = {r.document_id for r in rows}
+    doc_ids = {r.document_id for r in rows if r.document_id is not None}
     doc_names = (
         dict(db.query(Document.id, Document.name).filter(Document.id.in_(doc_ids)).all())
         if doc_ids
@@ -88,7 +99,7 @@ def list_questions(
                 r,
                 starred=r.id in favs,
                 favorite_group_id=favs[r.id].group_id if r.id in favs else None,
-                doc_name=doc_names.get(r.document_id, ""),
+                doc_name=doc_names.get(r.document_id, "") if r.document_id else "",
             )
             for r in rows
         ],
@@ -98,25 +109,53 @@ def list_questions(
     }
 
 
-@router.put("/{question_id}")
+@router.put(
+    "/{question_id}",
+    response_model=ChatSavedQuestion,
+    responses={
+        409: {"model": ErrorResponse, "description": "题目已更新或所属资料暂不可用"},
+        428: {"model": ErrorResponse, "description": "完整题卡写入需要原题的更新时间"},
+    },
+)
 def update_question(
     question_id: str,
     body: QuestionUpdateBody,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """保存手动编辑，并在同一写入门禁内检查原题时间戳。"""
     assert_mutations_allowed(db)
     q = _get_owned_question(question_id, user, db)
+    expected = body.expected_updated_at
+    replaces_content = all(
+        value is not None for value in (body.stem, body.options, body.answer, body.analysis)
+    )
+    if replaces_content and expected is None:
+        raise AppError("QUESTION_UPDATE_VERSION_REQUIRED", "请刷新题卡后再保存", 428)
+    if expected is not None and expected != as_utc(q.updated_at):
+        raise AppError("QUESTION_UPDATE_CONFLICT", "题目已更新，请刷新后重试", 409)
+    if q.classification == "original":
+        old_options = json.loads(q.options_json or "[]")
+        if is_source_edit(
+            q.type, q.stem, old_options,
+            body.type if body.type is not None else q.type,
+            body.stem if body.stem is not None else q.stem,
+            body.options if body.options is not None else old_options,
+        ):
+            q.classification = "variant"
     if body.type is not None:
         q.type = body.type
     if body.score is not None:
         q.score = body.score
     if body.difficulty is not None:
-        q.difficulty = body.difficulty
+        q.difficulty = body.difficulty.value
     if body.stem is not None:
         q.stem = body.stem
     if body.options is not None:
-        q.options_json = json.dumps(body.options, ensure_ascii=False) if body.options else None
+        q.options_json = (
+            json.dumps([item.model_dump() for item in body.options], ensure_ascii=False)
+            if body.options else None
+        )
     if body.answer is not None:
         q.answer = body.answer
     if body.analysis is not None:

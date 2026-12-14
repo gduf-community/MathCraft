@@ -16,6 +16,13 @@ def test_literal_newline():
     assert "\\n" not in out and "\n" in out
 
 
+def test_question_normalizes_literal_fullwidth_spaces_only_in_prose():
+    prefix = r"由 $\frac{1}{2}\neq 0$，保留 $\text{\u3000}$ 和字面量 \u0041。"
+    question = Question(type=QuestionType.multiple, stem=prefix + r"（\u3000\u3000）")
+    assert question.stem == prefix + "（\u3000\u3000）"
+    assert fix_delimiters(question.stem) == question.stem
+
+
 def test_bare_blank_command():
     out = fix_delimiters(r"r(A) = \underline{\hspace{2cm}}。")
     assert out == r"r(A) = $\underline{\hspace{2cm}}$。"

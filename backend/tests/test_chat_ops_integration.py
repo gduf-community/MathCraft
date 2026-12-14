@@ -1,4 +1,5 @@
 """对话 SQL 会话与运维台账的事务、取消和运行关联。"""
+import json
 from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 
@@ -12,10 +13,10 @@ from app.models import ChatMessage, ChatSession, GenerationBatch, OpsRun
 from app.models import Question as SavedQuestion
 from app.models.ops_run import RunEntrypoint, RunErrorCode, RunStatus
 from app.api import chat
-from app.services import generation, phoenix_tracing
+from app.services import generation, run_events, question_review
 from app.services.generation_lifecycle import GenerationRun
 from app.services.ops_runs import RunConflictError, RunLedger
-from app.services.rag import chat_flow, question_gen
+from app.services.rag import question_gen, slots
 from test_generation_runs import post_chat, records
 from test_generation_runs import resources as resources
 
@@ -23,15 +24,11 @@ from test_generation_runs import resources as resources
 @pytest.fixture(params=[False, True], ids=["no-tracing", "with-tracing"])
 def conversation_trace(request, monkeypatch, client):
     """请求开始后启用追踪，覆盖继承旧上下文的同会话后续请求。"""
+    run_events.shutdown()
     if request.param:
-        from app.config import settings
-        from test_phoenix_tracing import CaptureSender
-
-        monkeypatch.setattr(phoenix_tracing, "_Sender", CaptureSender)
-        assert phoenix_tracing.configure(settings.model_copy(update={"phoenix_enabled": True}))
+        run_events.configure(sink=lambda _line: None)
     yield
-    if request.param:
-        phoenix_tracing.shutdown()
+    run_events.shutdown()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -72,7 +69,7 @@ def test_chat_uncertain_commit_preserves_only_confirmed_facts(
 def test_canceled_generation_cannot_overwrite_successor_ledger(
     client, teacher, resources, monkeypatch, conversation_trace,
 ):
-    original = chat_flow.generate_questions
+    original = question_gen.generate_questions
     seen = []
 
     def generate(*args, **kwargs):
@@ -87,7 +84,7 @@ def test_canceled_generation_cannot_overwrite_successor_ledger(
             assert successor.json()["detail"]["code"] == "CHAT_BUSY"
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     previous = post_chat(client, teacher, resources)
     assert previous.status_code == 200 and previous.json()["batch_id"] is None
     assert previous.json()["questions"] == []
@@ -116,27 +113,31 @@ def test_cancel_before_handled_generation_error_is_recorded_as_canceled(
         ).status_code == 202
         raise question_gen.NeedConfirmError("单选题", 1, 2)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
-    response = post_chat(client, teacher, resources)
+    lines = []
+    run_events.configure(sink=lines.append)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
+    try:
+        response = post_chat(client, teacher, resources)
+    finally:
+        run_events.shutdown()
     assert response.status_code == 200 and "暂停" in response.json()["reply"]
     row, = records()
     assert row.status == "canceled" and row.error_code == "USER_CANCELED"
+    root, = (event for line in lines if (event := json.loads(line))["stage"] == "run")
+    assert root["run_id"] == row.run_id
+    assert root["status"] == "error" and root["error_code"] == row.error_code
     with SessionLocal() as db:
         assert db.scalar(select(func.count()).select_from(ChatMessage)) == 0
 
 
-def test_chat_session_ledger_and_phoenix_share_run_id(client, teacher, resources, monkeypatch):
-    from app.config import settings
-    from test_phoenix_tracing import CaptureSender, attrs, spans
-
-    sender = CaptureSender()
-    monkeypatch.setattr(phoenix_tracing, "_Sender", lambda *args: sender)
-    assert phoenix_tracing.configure(settings.model_copy(update={"phoenix_enabled": True}))
-    original = chat_flow.generate_questions
+def test_chat_session_ledger_and_events_share_run_id(client, teacher, resources, monkeypatch):
+    lines = []
+    run_events.configure(sink=lines.append)
+    original = question_gen.generate_questions
     seen = []
 
     def generate(*args, **kwargs):
-        run_id = phoenix_tracing.current_run_id()
+        run_id = run_events.current_run_id()
         with SessionLocal() as db:
             session = db.get(ChatSession, resources["session_id"])
             row = db.get(OpsRun, run_id)
@@ -144,35 +145,45 @@ def test_chat_session_ledger_and_phoenix_share_run_id(client, teacher, resources
             seen.append(run_id)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     try:
         response = post_chat(client, teacher, resources)
         assert response.status_code == 200
         row, = records()
         assert seen == [row.run_id] and row.status == "completed"
-        root, = spans(sender)
-        assert attrs(root)["mathcraft.run_id"] == row.run_id
+        run_events.shutdown()
+        events = [json.loads(line) for line in lines]
+        root, = (event for event in events if event["stage"] == "run")
+        summary, = (event for event in events if event["stage"] == "summary")
+        assert summary["parent_stage_id"] == root["stage_id"]
+        assert summary["delivered"] == row.delivered_count == 2
+        assert root["run_id"] == summary["run_id"] == row.run_id
     finally:
-        phoenix_tracing.shutdown()
+        run_events.shutdown()
 
 
 @pytest.mark.parametrize("outcome,expected", [
-    ("empty", "NO_PERSISTABLE_QUESTIONS"),
+    ("empty", "GENERATION_ERROR"),
     ("insufficient", "NEED_CONFIRM"),
 ])
 def test_no_batch_turn_and_failure_become_visible_in_one_commit(
     client, teacher, resources, monkeypatch, outcome, expected,
 ):
+    message = "出两道导数单选题，改数据，中等难度"
     if outcome == "empty":
-        monkeypatch.setattr(generation.question_review, "review_questions", lambda *a, **k: (
-            [], generation.question_review.ReviewStats(),
+        monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
+            [], question_review.ReviewStats(),
         ))
     else:
-        def insufficient(*args, **kwargs):
-            raise question_gen.NeedConfirmError("单选题", 1, 2)
+        message = "从教材选两道导数单选原题，中等难度"
+        monkeypatch.setattr(slots, "extract_slots", lambda *a, **k: {
+            "scope": "导数", "source_mode": "original", "difficulty": "中",
+            "types": [{"type": "single", "count": 2}],
+        })
+        monkeypatch.setattr(question_gen, "generate_questions",
+                            lambda *a, **k: question_gen.OriginalCandidates(has_source=True))
 
-        monkeypatch.setattr(chat_flow, "generate_questions", insufficient)
-
+    terminal_status = "failed" if outcome == "empty" else "done"
     original_commit = Session.commit
     observations = []
 
@@ -180,7 +191,7 @@ def test_no_batch_turn_and_failure_become_visible_in_one_commit(
         completed = [
             item for item in db.identity_map.values()
             if isinstance(item, ChatSession) and item.id == resources["session_id"]
-            and item.run_status == "done"
+            and item.run_status == terminal_status
         ]
         run_id = completed[0].run_id if completed else None
         original_commit(db)
@@ -191,8 +202,8 @@ def test_no_batch_turn_and_failure_become_visible_in_one_commit(
                 observations.append((chat_session.run_status, row.status, row.error_code))
 
     monkeypatch.setattr(Session, "commit", observe_commit)
-    assert post_chat(client, teacher, resources).status_code == 200
-    assert observations == [("done", "failed", expected)]
+    assert post_chat(client, teacher, resources, message=message).status_code == 200
+    assert observations == [(terminal_status, "failed", expected)]
 
 
 def test_deleted_active_session_preserves_uncertain_ledger_until_executor_stops(
@@ -202,7 +213,7 @@ def test_deleted_active_session_preserves_uncertain_ledger_until_executor_stops(
     previous, = records()
     previous_id = previous.run_id
     assert previous.status == "completed"
-    original_generate = chat_flow.generate_questions
+    original_generate = question_gen.generate_questions
     during_deletion = []
 
     def generate(*args, **kwargs):
@@ -215,7 +226,7 @@ def test_deleted_active_session_preserves_uncertain_ledger_until_executor_stops(
         run_id = row.run_id
 
         assert client.delete(url, headers=teacher).status_code == 204
-        generation.recover_interrupted_generation()
+        generation.recover_interrupted_chat()
         with SessionLocal() as reader:
             assert reader.get(ChatSession, resources["session_id"]) is None
             row = reader.get(OpsRun, run_id)
@@ -223,7 +234,7 @@ def test_deleted_active_session_preserves_uncertain_ledger_until_executor_stops(
             during_deletion.append((row.status, row.error_code, row.delivered_count))
         return original_generate(*args, **kwargs)
 
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     response = post_chat(client, teacher, resources)
     assert response.status_code == 200
     assert during_deletion == [("unknown", "OUTCOME_UNKNOWN", None)]
@@ -271,8 +282,8 @@ def test_delete_between_accept_and_start_cannot_restart_deleted_run(
 def test_no_batch_uncertain_commit_preserves_confirmed_facts(
     client, teacher, resources, monkeypatch, committed,
 ):
-    monkeypatch.setattr(generation.question_review, "review_questions", lambda *a, **k: (
-        [], generation.question_review.ReviewStats(),
+    monkeypatch.setattr(question_review, "review_questions", lambda *a, **k: (
+        [], question_review.ReviewStats(),
     ))
     original_commit = Session.commit
     injected = []
@@ -280,7 +291,7 @@ def test_no_batch_uncertain_commit_preserves_confirmed_facts(
     def commit(db):
         is_turn = any(
             isinstance(item, ChatSession) and item.id == resources["session_id"]
-            and item.run_status == "done" for item in db.identity_map.values()
+            and item.run_status == "failed" for item in db.identity_map.values()
         )
         if is_turn and not injected:
             injected.append(True)
@@ -294,18 +305,18 @@ def test_no_batch_uncertain_commit_preserves_confirmed_facts(
     assert injected == [True]
     row, = records()
     assert row.status == ("failed" if committed else "unknown")
-    assert row.error_code == ("NO_PERSISTABLE_QUESTIONS" if committed else "OUTCOME_UNKNOWN")
+    assert row.error_code == ("GENERATION_ERROR" if committed else "OUTCOME_UNKNOWN")
     assert row.delivered_count == (0 if committed else None)
     with SessionLocal() as reader:
         session = reader.get(ChatSession, resources["session_id"])
-        assert session.run_status == ("done" if committed else "failed")
+        assert session.run_status == "failed"
         assert reader.scalar(select(func.count()).select_from(ChatMessage)) == 2 * int(committed)
 
 
 def test_delete_failure_rolls_back_session_and_ledger_together(
     client, teacher, resources, monkeypatch,
 ):
-    original_generate = chat_flow.generate_questions
+    original_generate = question_gen.generate_questions
     original_commit = Session.commit
     observed = []
 
@@ -325,7 +336,7 @@ def test_delete_failure_rolls_back_session_and_ledger_together(
         return original_generate(*args, **kwargs)
 
     monkeypatch.setattr(Session, "commit", commit)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     assert post_chat(client, teacher, resources).status_code == 200
     assert observed == [("running", "running", None)]
     row, = records()
@@ -335,7 +346,7 @@ def test_delete_failure_rolls_back_session_and_ledger_together(
 def test_delete_racing_executor_cancel_keeps_confirmed_cancellation(
     client, teacher, resources, monkeypatch,
 ):
-    original_generate = chat_flow.generate_questions
+    original_generate = question_gen.generate_questions
     deleted = Event()
     delete_results = []
     threads = []
@@ -364,7 +375,7 @@ def test_delete_racing_executor_cancel_keeps_confirmed_cancellation(
         return original_generate(*args, **kwargs)
 
     event.listen(engine, "before_cursor_execute", before_write)
-    monkeypatch.setattr(chat_flow, "generate_questions", generate)
+    monkeypatch.setattr(question_gen, "generate_questions", generate)
     try:
         response = post_chat(client, teacher, resources)
         assert threads and deleted.wait(10)
