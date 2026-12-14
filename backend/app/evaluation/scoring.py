@@ -271,6 +271,17 @@ def _case_report(case: EvaluationCase, judge: Judge | None) -> dict[str, object]
     }
 
 
+def report_has_errors(value: object) -> bool:
+    """Detect execution errors in nested metric results, including per-question scores."""
+    if isinstance(value, dict):
+        return value.get("status") == "error" or any(
+            report_has_errors(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(report_has_errors(item) for item in value)
+    return False
+
+
 def evaluate(dataset: EvaluationDataset, judge: Judge | None, judge_model: str | None) -> dict[str, object]:
     """Produce a JSON-ready report with no raw prompts, materials or answers."""
     return {"version": 1, "judge": judge_model, "cases": [

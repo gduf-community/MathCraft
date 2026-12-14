@@ -164,3 +164,23 @@ def test_post_commit_capture_error_surfaces_only_when_building_dataset(bad_mappi
         capture_delivery(candidate_ids, [question])
     with pytest.raises(ValueError, match="delivery_capture_failed"):
         capture.case("generation-error", "generation", "出题")
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_cli_distinguishes_judge_failure_from_zero_score(tmp_path, monkeypatch, failed):
+    dataset = tmp_path / "dataset.json"
+    output = tmp_path / "report.json"
+    dataset.write_text(json.dumps({"version": 1, "cases": [{
+        "id": "public-case", "kind": "qa", "approved_data": "public", "input": "1+1?",
+        "qa": {"outcome": "answered", "answer": "3"},
+    }]}), encoding="utf-8")
+    judge = Mock()
+    judge.score.return_value = 0.0
+    if failed:
+        judge.score.side_effect = RuntimeError("synthetic failure")
+    monkeypatch.setattr(cli, "DeepEvalJudge", lambda model: judge)
+    code = cli.main(["--dataset", str(dataset), "--output", str(output), "--judge", "fake"])
+    assert judge.score.called
+    assert code == (1 if failed else 0)
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert ("judge_failed" in json.dumps(report["cases"])) == failed

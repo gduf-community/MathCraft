@@ -21,7 +21,7 @@ from app.evaluation.deepeval_judge import DeepEvalJudge
 from app.evaluation.live_manifest import LiveManifest
 from app.evaluation.run_summary import summarize_run, summarize_stages
 from app.evaluation.schema import EvaluationCase, EvaluationDataset
-from app.evaluation.scoring import evaluate
+from app.evaluation.scoring import evaluate, report_has_errors
 from app.schemas.rag_settings import ServiceFields
 
 _BACKEND = Path(__file__).resolve().parents[2]
@@ -88,16 +88,6 @@ def _write(path: Path, payload: object) -> None:
     with path.open("x", encoding="utf-8") as out:
         json.dump(payload, out, ensure_ascii=False, allow_nan=False, indent=2)
         out.write("\n")
-
-
-def _contains_errors(value: object) -> bool:
-    if isinstance(value, dict):
-        return value.get("status") == "error" or any(
-            _contains_errors(item) for item in value.values()
-        )
-    if isinstance(value, list):
-        return any(_contains_errors(item) for item in value)
-    return False
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -185,7 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = evaluate(dataset, judge, judge_model or None)
         report["dataset"] = {"version": 1, "sha256": sha256(data).hexdigest()}
         _write(output / "report.json", report)
-    failed = bool(fatal_code or len(captures) != len(manifest.cases) or _contains_errors(report))
+    failed = bool(fatal_code or len(captures) != len(manifest.cases) or report_has_errors(report))
     summary = summarize_run(report, runs)
     summary["stages"] = summarize_stages(output / "stages.jsonl")
     summary.update(

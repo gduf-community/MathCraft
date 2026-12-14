@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from app.evaluation.deepeval_judge import DeepEvalJudge
 from app.evaluation.schema import EvaluationDataset
-from app.evaluation.scoring import evaluate
+from app.evaluation.scoring import evaluate, report_has_errors
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -50,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output.write("\n")
     except OSError:
         parser.error("unable to create output report (the path must be writable and unused)")
-    return 0
+    return 1 if report_has_errors(report) else 0
 
 
 if __name__ == "__main__":
