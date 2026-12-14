@@ -16,7 +16,7 @@ from app.schemas.question import (
     normalize_latex,
 )
 from app.services.latex_utils import latex_issue
-from app.services.rag.chunking import INLINE_ANSWER, SECTION_NO
+from app.services.rag.chunking import SECTION_NO, is_inline_answer
 
 _QUESTION = re.compile(
     r"^(?:第\s*(?P<named>\d{1,3})\s*题\s*[、.．:：]?"
@@ -573,8 +573,13 @@ def extract_source_exercises(
                 display_end = _MATH_CLOSE[token[0]]
 
     inline_answer_block = None
-    for line, block, gap in _ordered_lines(blocks):
+    ordered = _ordered_lines(blocks)
+    current = next(ordered, None)
+    while current is not None:
         check()
+        line, block, gap = current
+        current = next(ordered, None)
+        next_line = current[0] if current is not None and not current[2] else ""
         if gap:
             finish(bool(used and used[-1].get("source_boundary") is True))
             in_answers = False
@@ -597,7 +602,7 @@ def extract_source_exercises(
         practice_heading = _PRACTICE_HEADING.fullmatch(body)
         heading = (exercise_section or practice_heading or SECTION_NO.match(body)
                    or _CHAPTER.match(body) or _SECTION_TITLE.fullmatch(body))
-        if lines and not marker and INLINE_ANSWER.match(body):
+        if lines and not marker and is_inline_answer(body, next_line):
             finish(True)
             in_solution = True
             # Older exam indexes grouped subsequent questions into the same answer chunk.

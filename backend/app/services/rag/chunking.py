@@ -3,7 +3,7 @@
 题号切片对「导数与微分_50题练习卷」这类文件效果最好：一道题一个 chunk，
 检索命中即为完整题目，出题时模型参考的是原题全文而不是半道题。
 行级判定：任何一行以「12.」「3、」开头即计入题号；大题标题（一、二、…）
-独立起块并作为后续题目的上下文；「参考答案」之后的内容整段聚合，
+独立起块并作为后续题目的上下文；随题答案留在当前题，集中答案区整段聚合，
 保证原题模式下答案可被检索到。
 
 二级标题切片对教材与知识点文档效果最好：一个节（##/### 级标题）一个 chunk，
@@ -25,9 +25,10 @@ SOURCE_QUESTION_NO = re.compile(r"^\s{0,4}\d{1,3}\s*(?:[.．](?!\d)|、)\s*\S")
 # 大题标题：一、单项选择题（共 15 题）
 SECTION_NO = re.compile(r"^\s{0,4}[一二三四五六七八九十]{1,3}\s*[、.．]\s*\S")
 ANSWER_START = re.compile(r"^\s*参考答案")
-INLINE_ANSWER = re.compile(
-    r"^\s*参考答案\s*[:：]\s*(?!\d{1,3}\s*(?:[、:：]|[.．](?!\d))|第\s*\d+\s*题)\S"
-)
+_ANSWER_BODY = re.compile(r"^\s*参考答案\s*[:：]\s*(\S.*)")
+_ANSWER_NUMBER = re.compile(r"\d{1,3}\s*(?:[、:：]|[.．](?!\d))|第\s*\d+\s*题")
+_NUMERIC_ANSWER = re.compile(r"\d+(?:(?:\s*、\s*\d+)+|\s*[:：]\s*\d+)?\s*[.．。]?")
+_NUMBERED_VALUE = re.compile(r"(\d{1,3})\s*[、:：]\s*\d+(?:\s*、\s*\d+)*\s*[.．。]?")
 QUESTION_NO_MIN_HITS = 5
 
 # 标题锚点：## 章与 ### 节作为切分点，#### 及正文归属当前节
@@ -122,6 +123,21 @@ def _flush(chunks: list[Chunk], buf: list[_SourceText], meta: dict) -> None:
         buf.clear()
 
 
+def is_inline_answer(line: str, next_line: str = "") -> bool:
+    """结合下一行区分随题数值和连续编号的集中答案。"""
+    match = _ANSWER_BODY.match(line)
+    if not match:
+        return False
+    body = match[1].rstrip()
+    if not _ANSWER_NUMBER.match(body):
+        return True
+    if not _NUMERIC_ANSWER.fullmatch(body):
+        return False
+    first = _NUMBERED_VALUE.fullmatch(body)
+    following = _NUMBERED_VALUE.fullmatch(next_line.strip())
+    return first is None or following is None or int(following[1]) != int(first[1]) + 1
+
+
 def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
     lines = _source_lines(blocks)
     chunks: list[Chunk] = []
@@ -132,9 +148,10 @@ def _chunk_exam(blocks: list[ParsedBlock]) -> list[Chunk]:
     # 当前块以大题标题开头时，第一道题直接并入该块，标题作为上下文
     cur_is_section = False
 
-    for part in lines:
+    for index, part in enumerate(lines):
         line = part.text
-        if ANSWER_START.match(line) and not (cur and INLINE_ANSWER.match(line)):
+        next_line = lines[index + 1].text if index + 1 < len(lines) else ""
+        if ANSWER_START.match(line) and not (cur and is_inline_answer(line, next_line)):
             _flush(chunks, cur, cur_meta)
             cur_is_section = False
             in_answer = True
