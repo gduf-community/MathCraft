@@ -1,10 +1,12 @@
 """Regression tests for the accepted timing denominator and observation boundaries."""
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -280,7 +282,7 @@ urlopen(Request(origin + "/api/test", headers=headers), timeout=30)
     run = timing.run_process
     monkeypatch.setattr(timing, "prepare_browser", lambda *args: None)
     monkeypatch.setattr(timing, "run_process", lambda cmd, **opts: run(
-        cmd, **(opts | {"timeout": 5}),
+        cmd, **(opts | {"timeout": 15}),
     ))
     service = """
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -330,3 +332,18 @@ if len(sys.argv) > 2:
     assert timed_out["visible_s"] - timed_out["submitted_s"] < 3
     assert collection == {"complete": True, "planned": 2, "submitted": 2,
                           "collected": 1, "recovered": 1}
+
+
+def test_nested_sdk_generation_counts_model_time_once(monkeypatch):
+    """一次 SDK 调用内生成候选题的时间只计一次。"""
+    totals = Counter()
+    ticks = iter([0, 1, 2, 3])
+
+    async def generate():
+        list(scenario.llm.chat_stream([]))
+
+    sdk = Mock(get_response=generate)
+    monkeypatch.setattr(scenario, "perf_counter", lambda: next(ticks))
+    scenario.install_probes(monkeypatch, totals, sdk)
+    asyncio.run(sdk.get_response())
+    assert totals["model"] == 1

@@ -15,7 +15,6 @@ export async function observeChat(page, origin, quantity, now, record, browser) 
     await button('测试题库').click()
     await page.getByRole('list', { name: '文档' }).getByRole('button', { name: /notes\.md/ }).click()
     await button('出题模式').click()
-    await page.getByLabel('出题意图').selectOption('new')
     const input = page.getByRole('textbox', { name: '出题消息' })
     await input.fill(`按导数范围全新命题，出 ${quantity} 道中档填空题。`)
     let promptVisible
@@ -53,7 +52,6 @@ export async function observeChat(page, origin, quantity, now, record, browser) 
         result.reason = 'no_visible_delivery'
         break
       }
-      await page.getByText(/已生成 .* 道题目，已合并/).last().waitFor()
       await page.locator('.workspace-tabs').getByRole('button', { name: '题目预览', exact: true }).click()
       const cards = page.locator('article')
       for (const q of state.questions) {

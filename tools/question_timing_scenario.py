@@ -4,6 +4,7 @@ import json
 import os
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from itertools import cycle
 from pathlib import Path
@@ -29,7 +30,7 @@ EXERCISES = (
 )
 
 
-def install_probes(monkeypatch, totals: Counter) -> None:
+def install_probes(monkeypatch, totals: Counter, sdk) -> None:
     """Time synthetic LLM boundaries and real retrieval, review and delivery transaction."""
     lock = Lock()
     exercises = cycle(EXERCISES[:1] if CASE == "shortfall" else EXERCISES)
@@ -38,12 +39,20 @@ def install_probes(monkeypatch, totals: Counter) -> None:
         with lock:
             totals[stage] += perf_counter() - start
 
+    in_model = ContextVar("in_model", default=False)
+
     @contextmanager
     def span(stage):
+        if stage == "model" and in_model.get():
+            yield
+            return
+        token = in_model.set(True) if stage == "model" else None
         start = perf_counter()
         try:
             yield
         finally:
+            if token is not None:
+                in_model.reset(token)
             add(stage, start)
 
     def timed(stage, func):
@@ -63,6 +72,8 @@ def install_probes(monkeypatch, totals: Counter) -> None:
         yield from chunks
 
     def model_json(messages, **kwargs):
+        if messages[0]["content"].startswith(("你是数学审题人", "你负责数学题终稿检查修复")):
+            return {"passed": True, "evidence": "已核对合成题目的条件和结论。"}
         prompt = messages[-1]["content"]
         for stem, answer, analysis in EXERCISES:
             if stem in prompt:
@@ -72,13 +83,31 @@ def install_probes(monkeypatch, totals: Counter) -> None:
 
     def model_text(messages, **kwargs):
         if kwargs.get("response_format"):
-            return json.dumps({"scores": {"knowledge": 4, "steps": 2, "abstraction": 2,
-                               "computation": 2, "trap": 2, "unique": 5}, "methods": ["求导"],
+            checks = []
+            for message in messages:
+                text = message["content"]
+                if '"analysisPassages":' in text:
+                    payload = json.loads(text[text.rfind('{"type":'):])
+                    checks = [
+                        {"passage": int(n), "basis": [int(n)], "status": "supported",
+                         "reason": "由求导法则得到。"} for n in payload["analysisPassages"]
+                    ]
+                    break
+            return json.dumps({"analysisChecks": checks,
+                               "scores": {"knowledge": 4, "steps": 3, "abstraction": 3,
+                               "computation": 3, "trap": 3, "unique": 5}, "methods": ["求导"],
                                "passed": True, "verifiable": True, "stemValid": True,
                                "optionsValid": True, "answerValid": True, "scopeValid": True,
                                "analysisValid": True, "evidence": "按求导法则核对计算结果。"})
         return "导数与切线、速度及链式法则。"
 
+    get_response = sdk.get_response
+
+    async def timed_response(*args, **kwargs):
+        with span("model"):
+            return await get_response(*args, **kwargs)
+
+    monkeypatch.setattr(sdk, "get_response", timed_response)
     persist = generation.persist_batch
 
     @wraps(persist)
@@ -134,33 +163,18 @@ def verify_delivery(client, teacher, state, sample, failed, rendered_ids=None):
         sample["outcome"] = "completed"
 
 
-def setup_chat(count: int, monkeypatch, totals: Counter):
-    """Create a synthetic chat session and inject only the SDK model boundary."""
-    from app.services.rag import sdk_runtime
-    from sdk_model_support import FakeSdkModel
-
-    sdk = FakeSdkModel()
+def setup_chat(count: int, sdk):
+    """Use the pinned SDK fixture for strategy decisions and candidate generation."""
     sdk.on_tool("request_questions", lambda _: {"requirements": {
         "types": [{"type": "blank", "count": count}], "count": count,
         "source_mode": "new", "scope": "导数", "difficulty": "中",
     }})
-    get_response = sdk.get_response
-
-    async def timed_response(*args, **kwargs):
-        start = perf_counter()
-        try:
-            return await get_response(*args, **kwargs)
-        finally:
-            totals["model"] += perf_counter() - start
-
-    monkeypatch.setattr(sdk, "get_response", timed_response)
-    monkeypatch.setattr(sdk_runtime, "open_model", sdk.open_model)
     return sdk
 
 
 @pytest.mark.parametrize("repeat", range(int(os.environ.get("MATHCRAFT_TIMING_REPEATS", "1"))))
 @pytest.mark.parametrize("count", [1, 3] if CASE == "standard" else [3])
-def test_collect(client, teacher, monkeypatch, repeat, count):
+def test_collect(client, teacher, monkeypatch, repeat, count, sdk_model):
     """Prepare an independent bank and attempt before each timed submission."""
     bank = create_bank(client, teacher)
     upload_markdown(client, teacher, bank["id"])
@@ -169,8 +183,8 @@ def test_collect(client, teacher, monkeypatch, repeat, count):
                                 "mineru_token": "fake-offline-ocr"})
     settings.raise_for_status()
     totals = Counter()
-    install_probes(monkeypatch, totals)
-    sdk = setup_chat(count, monkeypatch, totals)
+    sdk = setup_chat(count, sdk_model)
+    install_probes(monkeypatch, totals, sdk)
     sample = {"attempt": f"{count}-{repeat + 1}", "requested": count, "human_waits": []}
 
     from question_timing_workbench import observe_workbench

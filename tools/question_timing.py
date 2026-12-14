@@ -23,7 +23,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = Path(__file__).with_name("question_timing_scenario.py")
 # This fixture was checked for FakeRedis, network denial and disabled secret sources.
-FIXTURE_REF = "0551621"
+FIXTURE_REF = "05b0a59"
 STAGES = ("model", "retrieval", "review", "persistence")
 
 
