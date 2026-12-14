@@ -871,6 +871,35 @@ def test_mixed_book_cancellation_drains_running_reviews_without_more_generation(
     assert len(generated) == 3
 
 
+def test_mixed_book_parent_confirmation_keeps_success_after_failed_review():
+    third = ChapterReference(id="chapter-third", title="第三章")
+    chapters = [FIRST, SECOND, third]
+    params = _params([_allocation(chapter) for chapter in chapters],
+                     maximum_original_count=0, all_chapters=True)
+    params.question_plan.catalog = chapters
+    params.question_plan.requirements.chapters = chapters
+    missing_parent = Event()
+    error = ValueError("审核服务返回无效结果")
+
+    def generate(pending, *_):
+        chapter = pending.target_chapter
+        if chapter == third:
+            missing_parent.set()
+            raise ParentRequired(third.title, original_unavailable=False)
+        return [_question(chapter.id, chapter)]
+
+    def review(pool, *_):
+        assert missing_parent.wait(10)
+        if pool[0].target_chapter == FIRST:
+            raise error
+        return _accept(pool)
+
+    with pytest.raises(ParentRequired) as raised:
+        review_with_refill([], params, 3, [], review, generate)
+    assert raised.value.__cause__ is error
+    assert [q.target_chapter for q in raised.value.approved_questions] == [SECOND]
+
+
 def test_mixed_book_provider_block_keeps_successful_in_flight_review():
     from app.services.rag import llm
 

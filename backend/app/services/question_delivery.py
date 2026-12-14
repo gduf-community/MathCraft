@@ -1,5 +1,6 @@
 """SDK batch strategy with mandatory review, quotas and source-safe delivery."""
 import json
+import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -34,6 +35,8 @@ from app.services.rag.question_gen import (
     QuestionOutputError,
     refill_candidate_key,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_REFILL_ROUNDS = 3
 MAX_IN_FLIGHT_QUESTIONS = 3
@@ -1017,6 +1020,17 @@ def review_with_refill(
             except GenerationCanceled:
                 for future, _, _ in review_jobs:
                     future.cancel()
+                raise
+            except ParentRequired as confirmation:
+                try:
+                    finish_reviews(all_pending=True)
+                except GenerationCanceled:
+                    raise
+                except Exception as review_error:
+                    check_cancellation(cancel_check)
+                    logger.warning("等待母题确认时并行审核失败：%s", type(review_error).__name__)
+                    raise confirmation from review_error
+                check_cancellation(cancel_check)
                 raise
             except Exception:
                 finish_reviews(all_pending=True)

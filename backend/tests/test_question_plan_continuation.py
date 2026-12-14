@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from threading import Event
 
 import pytest
 from sqlalchemy import select
@@ -17,8 +18,9 @@ from app.schemas.question import (
     TemporaryChapterRange,
 )
 from app.services import generation, question_planning, question_review, question_turn
+from app.services.generation_cancellation import GenerationCanceled
 from app.services.question_review import ReviewStats
-from app.services.rag import chapter_material, chat_flow, question_gen
+from app.services.rag import chapter_material, chat_flow, llm, question_gen
 from app.services.rag.chat_attachment_context import AttachmentContext, _Read
 from app.services.rag.original_source import SourceExercise, original_candidate_id
 from app.services.rag.skills import ChatContext
@@ -88,6 +90,79 @@ def _run(ctx, params, candidates=(), **kwargs):
     return question_turn.prepare_question_turn(
         ctx, "generate", execute=execute, cancel_check=lambda: None,
         review_progress=lambda *_: None, keep_slots_on_failure=True, prior_shortage=None, **kwargs,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["success", "balance", "cancel"])
+def test_mixed_book_parent_confirmation_during_review(db, monkeypatch, outcome: str) -> None:
+    """Exercise real chapter extraction and missing-parent handling with an in-flight review."""
+    other = ChapterReference(id="chapter-2", title="第二章 积分")
+    chapters = [CHAPTER, other]
+    plan = QuestionPlan(
+        requirements=QuestionRequirements(
+            scope="全书", total_count=2, all_chapters=True, require_parent=True,
+            allowed_sources=["new", "original"],
+            chapter_sources=[ChapterSourceRequirement(target_chapter=other, allowed_sources=["new"])],
+        ),
+        catalog=chapters, catalog_complete=True, original_version="v1",
+        reason="每章一道计算题，必须依据母题",
+        allocations=[QuestionAllocation(
+            target_chapter=chapter, type="compute", difficulty="中", count=1,
+        ) for chapter in chapters],
+    )
+    slots = {"question_plan": plan.model_dump(mode="json")}
+    params, _ = question_planning.params_from_plan(slots, "bank", "doc")
+    materials = {}
+    for index, chapter in enumerate(chapters):
+        block = {
+            "chunk_id": f"{chapter.id}-source", "chunk_index": index, "source": "original",
+            "document_id": "doc", "doc_name": "教材", "source_version": "v1",
+            "page": index + 1, "source_boundary": True,
+            "text": ("# 第一章 导数\n1. 求函数 $f(x)=3x$ 的导数。" if index == 0 else
+                     "# 第二章 积分\n定积分可用于计算曲线与横轴所围区域的面积。"),
+        }
+        materials[chapter.id] = chapter_material.ChapterMaterial(
+            chapter_material.Chapter(chapter.id, chapter.title, index, True, False),
+            "doc", "v1", None, [block], [], (),
+        )
+    evidence = question_turn._ChapterEvidence(materials)
+    monkeypatch.setattr(question_turn._ChapterEvidence, "load", lambda *_: evidence)
+    missing_parent = Event()
+    generate = question_gen.generate_questions
+
+    def observe_generation(*args, **kwargs):
+        try:
+            return generate(*args, **kwargs)
+        except question_gen.ParentRequired:
+            missing_parent.set()
+            raise
+
+    def review_reply(*args, **kwargs):
+        assert missing_parent.wait(10)
+        if outcome == "cancel":
+            raise GenerationCanceled()
+        if outcome == "balance":
+            raise llm.LLMError(llm._BALANCE_ERROR)
+        return {
+            "passed": True, "status": "solved", "answer": "3", "options": [],
+            "analysis": "一次函数的导数等于一次项系数，因此结果为3。", "evidence": "导数为3",
+        }
+
+    monkeypatch.setattr(question_gen, "generate_questions", observe_generation)
+    monkeypatch.setattr(question_review, "_review_json", review_reply)
+    ctx = _context(db, slots)
+    if outcome == "cancel":
+        with pytest.raises(GenerationCanceled):
+            _run(ctx, params)
+        return
+    result = _run(ctx, params)
+    assert missing_parent.is_set()
+    assert result.delivery_reason == "parent_material_required"
+    assert result.slots["parent_confirmation_pending"] is True
+    assert other.title in result.reply and not result.questions
+    saved = result.slots.get("pending_question_batch", {}).get("candidates", [])
+    assert [item["question"]["stem"] for item in saved] == (
+        ["求函数 $f(x)=3x$ 的导数。"] if outcome == "success" else []
     )
 
 
