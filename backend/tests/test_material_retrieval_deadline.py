@@ -69,10 +69,11 @@ def _replace_http(monkeypatch, sync_handler, async_handler):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize("endpoint", ["/embeddings", "/rerank"])
 @pytest.mark.parametrize("interrupt", ["timeout", "cancel"])
 async def test_interrupted_http_requests_free_all_four_search_slots(
-    monkeypatch, real_recall, endpoint, interrupt,
+    monkeypatch, real_recall, endpoint, interrupt, synchronous,
 ):
     entered, release, reclaimed, canceled = Event(), Event(), Event(), Event()
     transitions: Counter[str] = Counter()
@@ -113,14 +114,23 @@ async def test_interrupted_http_requests_free_all_four_search_slots(
         if canceled.is_set():
             raise GenerationCanceled()
 
+    async def slow_recall() -> material_retrieval.MaterialHits:
+        timeout = 5.0 if interrupt == "cancel" else 0.8
+        operation = partial(_retrieve, "slow")
+        if synchronous:
+            return await asyncio.to_thread(
+                material_retrieval.run_bounded_sync, operation,
+                timeout=timeout, cancel_check=check_canceled,
+            )
+        return await material_retrieval.run_bounded(
+            operation, timeout=timeout, cancel_check=check_canceled,
+        )
+
     _replace_http(monkeypatch, sync_response, async_response)
     with ThreadPoolExecutor(max_workers=4) as pool:
         monkeypatch.setattr(material_retrieval, "_search_pool", pool)
         monkeypatch.setattr(material_retrieval, "_search_slots", BoundedSemaphore(4))
-        slow = [asyncio.create_task(material_retrieval.run_bounded(
-            lambda check: _retrieve("slow", check), timeout=5.0 if interrupt == "cancel" else 0.8,
-            cancel_check=check_canceled,
-        )) for _ in range(4)]
+        slow = [asyncio.create_task(slow_recall()) for _ in range(4)]
         try:
             assert await asyncio.to_thread(entered.wait, 2), transitions
             if interrupt == "cancel":

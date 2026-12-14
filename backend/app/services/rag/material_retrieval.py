@@ -156,7 +156,8 @@ def run_bounded_sync(
 
     def work() -> _T:
         check()
-        result = operation(check)
+        with material_http.use_deadline(deadline, stop.is_set):
+            result = operation(check)
         check()
         return result
 
