@@ -236,6 +236,15 @@ def focus_references(hits: list[dict]) -> None:
     _focus.set(tuple(identifiers))
 
 
+def _retain_verified_correction(item: PdfEvidence, previous: PdfEvidence) -> None:
+    original = " ".join(previous.correction_original.split())
+    if (item.pdf_sha256 == previous.pdf_sha256 and original
+            and original in " ".join(item.original_text.split())):
+        item.corrected_text = previous.corrected_text
+        item.correction_original = previous.correction_original
+        item.reason = previous.reason
+
+
 async def read_pages(
     state: PdfMaterialContext, reference_id: str, start_page: int, page_count: int,
 ) -> list[ToolOutputText | ToolOutputImage]:
@@ -275,10 +284,8 @@ async def read_pages(
             row.reference_id == reference_id and row.start_page == start_page
             and row.page_count == page_count
         )), None)
-        if previous is not None and previous.pdf_sha256 == item.pdf_sha256:
-            item.corrected_text = previous.corrected_text
-            item.correction_original = previous.correction_original
-            item.reason = previous.reason
+        if previous is not None:
+            _retain_verified_correction(item, previous)
         state.evidence = [row for row in state.evidence if row is not previous]
         state.evidence.append(item)
         if len(state.evidence) > 16:
@@ -403,6 +410,8 @@ def prepare_agent(
 
     with state.lock:
         focus = _focus.get()
+        epoch = state.epoch
+        scope = state.scope
         evidence = [item for item in state.evidence if (
             focus is None or item.reference_id in focus
             or set(item.original_chunk_ids).intersection(focus)
@@ -417,7 +426,7 @@ def prepare_agent(
         key = _image_key(item)
         def replay(check: Callable[[], None], entry: PdfEvidence = item) -> pdf_pages.PdfPagesResult:
             return pdf_pages.read_pdf_pages(
-                state.scope, entry.reference_id, entry.start_page, entry.page_count,
+                scope, entry.reference_id, entry.start_page, entry.page_count,
                 user_id=state.user_id, cancel_check=check,
             )
 
@@ -430,10 +439,27 @@ def prepare_agent(
             continue
         images = result.get("images", [])
         with state.lock:
+            if state.epoch != epoch or state.scope != scope:
+                return instructions, inputs, tools
+            index = next((i for i, row in enumerate(state.evidence)
+                          if _image_key(row) == key and row.pdf_sha256 == item.pdf_sha256), None)
+            if index is None:
+                continue
+            current = state.evidence[index]
+            refreshed = current.model_copy(update={
+                "original_text": result.get("original_text", ""),
+                "original_chunk_ids": result.get("original_chunk_ids", []),
+                "correction_original": "", "corrected_text": "", "reason": "",
+            })
+            _retain_verified_correction(refreshed, current)
+            state.evidence[index] = refreshed
+            if (focus is not None and refreshed.reference_id not in focus
+                    and not set(refreshed.original_chunk_ids).intersection(focus)):
+                continue
             state.images[key] = images
         if images:
             parts.append({"type": "input_text", "text": "【本轮原页核对依据；修正未经独立确认】"
-                          + item.model_dump_json()})
+                          + refreshed.model_dump_json()})
             parts.extend({"type": "input_image", "image_url": value, "detail": "high"}
                          for value in images)
     if parts:

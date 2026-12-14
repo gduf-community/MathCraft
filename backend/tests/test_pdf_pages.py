@@ -272,10 +272,21 @@ def test_limit_and_trusted_neighbor_range(evidence, start, count):
 
 
 def test_neighboring_pages_and_single_page_legacy_mapping(evidence):
-    assert read(evidence, start_page=1, page_count=2)["status"] == "ok"
-    assert read(evidence, start_page=3)["status"] == "ok"
+    combined = read(evidence, start_page=1, page_count=2)
+    assert combined["original_text"] == "OCR paragraph 1"
+    neighbor = read(evidence, start_page=3)
+    assert neighbor["status"] == "ok" and neighbor["images"]
+    assert neighbor["original_text"] == "" and neighbor["original_chunk_ids"] == []
     change_chunk(evidence["originals"][0], original_page_start=None, original_page_end=None)
     assert read(evidence)["status"] == "ok"
+
+
+def test_page_receipt_only_includes_completely_viewed_originals(evidence):
+    partial = read(evidence, evidence["originals"][2], 3)
+    assert partial["images"] and not partial["original_text"] and not partial["original_chunk_ids"]
+    summary = read(evidence, evidence["simplified"], 3)
+    assert summary["original_text"] == "OCR paragraph 2"
+    assert summary["original_chunk_ids"] == [evidence["originals"][1]]
 
 
 @pytest.mark.parametrize("values", [

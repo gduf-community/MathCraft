@@ -36,7 +36,7 @@ def _result(scope):
     return {"status": "ok", "document_id": scope.document_id,
             "original_version": scope.original_version, "pdf_sha256": "a" * 64,
             "start_page": 13, "page_count": 1, "images": [PNG],
-            "original_text": "求 x2 的导数"}
+            "original_text": "求 x2 的导数", "original_chunk_ids": ["chunk-test"]}
 
 
 async def _invoke(tool, **args):
@@ -213,6 +213,26 @@ async def test_page_tools_require_read_reference_and_preserve_handoff_evidence(p
     assert saved[-1][0]["correction_original"] == "x2"
     assert "data:image" not in json.dumps(saved)
     assert pdf_context.prepare_agent("question_review", "审核", "题目", []) == ("审核", "题目", [])
+
+
+@pytest.mark.asyncio
+async def test_neighbor_receipt_drops_legacy_text_and_correction(pdf_turn, monkeypatch):
+    scope, owner, _ = pdf_turn
+    saved = {**_result(scope), "reference_id": "chunk-test", "correction_original": "x2",
+             "corrected_text": "x^2", "reason": "旧修正"}
+    neighbor = {**_result(scope), "original_text": "", "original_chunk_ids": []}
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", lambda *a, **k: neighbor.copy())
+    with pdf_context.use_material(scope, owner, None, saved=[saved]) as state:
+        _, messages, _ = pdf_context.prepare_agent("question_draft", "命题", "题目", [])
+        assert PNG in str(messages) and "求 x2" not in str(messages) and "x^2" not in str(messages)
+        assert not state.evidence[0].original_chunk_ids
+        read_tool, correct = pdf_context.tools_for(state)
+        for replay in (True, False):
+            if not replay:
+                await _invoke(read_tool, reference_id="chunk-test", start_page=13)
+            denied = await _invoke(correct, reference_id="chunk-test", start_page=13,
+                                   original_text="x2", corrected_text="x^2", reason="上标")
+            assert denied["reason"] == "original_text_mismatch"
 
 
 def test_retry_revalidates_pdf_identity_before_replaying_pages(pdf_turn, monkeypatch):

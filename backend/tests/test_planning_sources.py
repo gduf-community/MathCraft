@@ -158,15 +158,18 @@ async def test_shared_chunk_scoped_search_reads_only_selected_slice(planner, mon
     assert scoped["text"] == "B slice" and scoped["chapter_id"] == "B"
     result = await invoke(read, reference_id=scoped["reference_id"])
     assert [row["text"] for row in result["paragraphs"]] == ["B slice"]
-    monkeypatch.setattr(pdf_pages, "read_pdf_pages", lambda *a, **k: {
+    monkeypatch.setattr(pdf_pages, "read_pdf_pages", lambda scope, ref, start, *a, **k: {
         "status": "ok", "document_id": scope.document_id, "original_version": "v1",
-        "pdf_sha256": "a" * 64, "original_text": "A slice B slice", "start_page": 3,
+        "pdf_sha256": "a" * 64, "original_text": "A slice B slice" if start == 3 else "",
+        "start_page": start,
         "page_count": 1, "images": [PNG],
     })
     with pdf_context.use_material(scope, ctx.user.id, None):
         parts = await invoke(read, reference_id=scoped["reference_id"], mode="pdf", start_page=3)
         receipt = json.loads(parts[0].text)
         assert receipt["original_text"] == "B slice"
+        neighbor = await invoke(read, reference_id=scoped["reference_id"], mode="pdf", start_page=4)
+        assert json.loads(neighbor[0].text)["original_text"] == ""
         again = await invoke(read, reference_id=receipt["reference_id"])
         assert [row["text"] for row in again["paragraphs"]] == ["B slice"]
         with pytest.raises(ValueError, match="original_text_mismatch"):

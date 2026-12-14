@@ -305,7 +305,10 @@ class PlanningSources:
                                                       "pdf_sha256")}
                 cropped = hit.get("chapter_indexable") is False and ref.chapter_id is not None
                 if cropped:
-                    data["original_text"] = hit["text"]
+                    excerpt = hit["text"]
+                    data["original_text"] = (
+                        excerpt if excerpt in data.get("original_text", "") else ""
+                    )
                 handle = self._issue(_Source("page", hit=hit, viewed_page=viewed,
                                              chapter_id=ref.chapter_id))
                 data["reference_id"] = handle

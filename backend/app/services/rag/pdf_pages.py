@@ -148,11 +148,18 @@ class _WorkerResponse:
 
 
 @dataclass(frozen=True)
+class _OriginalPassage:
+    start: int
+    end: int
+    chunk_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class _Reference:
     start: int
     end: int
-    text: str = ""
-    original_chunk_ids: tuple[str, ...] = ()
+    passages: tuple[_OriginalPassage, ...] = ()
 
 
 def _store_root(document_id: str) -> Path:
@@ -333,7 +340,8 @@ def _resolve_reference(scope: MaterialScope, reference_id: str, user_id: str) ->
             if chunk.original_source_version not in (None, scope.original_version):
                 raise PdfIdentityUnavailable("original_version_mismatch")
             pages = _page_range(chunk, original=True)
-            return _Reference(pages.start, pages.end, chunk.text[:12000], (chunk.id,))
+            passage = _OriginalPassage(pages.start, pages.end, chunk.id, chunk.text[:12000])
+            return _Reference(pages.start, pages.end, (passage,))
         if (not chunk.has_simplified or scope.simplified_version is None
                 or chunk.source_version != scope.simplified_version):
             raise PdfIdentityUnavailable("reference_version_mismatch")
@@ -356,9 +364,11 @@ def _resolve_reference(scope: MaterialScope, reference_id: str, user_id: str) ->
         resolved = _Reference(min(row.start for row in ranges), max(row.end for row in ranges))
         if _page_range(chunk, original=False) != resolved:
             raise PdfIdentityUnavailable("page_mapping_mismatch")
-        return _Reference(resolved.start, resolved.end,
-                          "\n\n".join(row.text for row in originals)[:12000],
-                          tuple(row.id for row in originals))
+        passages = tuple(
+            _OriginalPassage(pages.start, pages.end, row.id, row.text[:12000])
+            for pages, row in zip(ranges, originals, strict=True)
+        )
+        return _Reference(resolved.start, resolved.end, passages)
 
 
 def _valid_cached_page(page: _Page) -> bool:
@@ -458,13 +468,14 @@ def read_pdf_pages(
             if _resolve_reference(scope, reference_id, user_id) != reference:
                 raise PdfIdentityUnavailable("reference_changed")
             check()
+            covered = [p for p in reference.passages if start <= p.start and p.end <= end]
             return {
                 "status": "ok", "document_id": scope.document_id,
                 "original_version": scope.original_version, "pdf_sha256": identity.sha256,
                 "start_page": start, "page_count": page_count,
                 "images": [page.image for page in pages],
-                "original_text": reference.text,
-                "original_chunk_ids": list(reference.original_chunk_ids),
+                "original_text": "\n\n".join(p.text for p in covered)[:12000],
+                "original_chunk_ids": [p.chunk_id for p in covered],
             }
         finally:
             _render_slots.release()
