@@ -462,9 +462,13 @@ def resolve_display_reference(
                 raise _reference_error()
             rename = _PAGE_RENAME.fullmatch(text[end:])
             if rename:
+                raw_title = re.search(
+                    r"(?:改\s*名|重\s*命\s*名|更\s*名)\s*为\s*(.+?)\s*[。！!]?\s*\Z", message,
+                )
                 if (len(selectors) != 1 or selectors[0].lastgroup != "ordinal"
                         or re.search(r"删除|移除|取消收藏|清空", text[:page.start()])
-                        or (proposed_names is not None and proposed_names != [rename["title"]])):
+                        or not raw_title
+                        or (proposed_names is not None and proposed_names != [raw_title[1]])):
                     raise _reference_error()
             elif not _PAGE_SUBJECT.fullmatch(_REFERENCE_ID.sub("", text[end:])):
                 raise _reference_error()

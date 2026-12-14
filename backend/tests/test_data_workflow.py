@@ -158,17 +158,17 @@ def test_page_rename_requires_the_displayed_position_and_requested_title(
         ]}),
         ("finish_data", lambda _: {"result_ids": []}),
         ("read_result_page", next_page), ("finish_data", lambda _: {"result_ids": []}),
-        ("preview_result_change", lambda _: preview(1, "期末卷")),
-        ("preview_result_change", lambda call: retry(call, "其他卷")),
-        ("preview_result_change", lambda call: retry(call, "期末卷")),
+        ("preview_result_change", lambda _: preview(1, "期末 A 卷")),
+        ("preview_result_change", lambda call: retry(call, "期末A卷")),
+        ("preview_result_change", lambda call: retry(call, "期末 A 卷")),
     ])
     url = f"/api/chat/sessions/{resources['session_id']}/messages"
-    for message in ("查询试卷，每页两份", "展示第二页", "把第2页第1份改名为期末卷"):
+    for message in ("查询试卷，每页两份", "展示第二页", "把第2页第1份改名为期末 A 卷"):
         response = client.post(url, headers=teacher, json={"mode": "data", "message": message})
         assert response.status_code == 200, response.text
     target, = response.json()["confirm"]["targets"]
     assert (target["id"], target["expected_name"], target["new_name"]) == (
-        papers[2].id, "C卷", "期末卷",
+        papers[2].id, "C卷", "期末 A 卷",
     )
     db.expire_all()
     assert [paper.name for paper in papers] == names
