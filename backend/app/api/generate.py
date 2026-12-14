@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.deps import get_current_user
 from app.errors import AppError
-from app.models import GenerationBatch, Question, User
+from app.models import Favorite, GenerationBatch, Question, User
 from app.schemas.api import LatestGenerationBatch
 from app.services import generation
 
@@ -55,11 +55,20 @@ def _batch_payload(db: Session, batch: GenerationBatch, document_name: str) -> d
     rows = db.query(Question).filter(Question.batch_id == batch.id).order_by(
         Question.created_at, Question.id,
     ).all()
+    groups = {
+        favorite.question_id: favorite.group_id
+        for favorite in db.query(Favorite).filter(
+            Favorite.user_id == batch.user_id, Favorite.question_id.in_([row.id for row in rows]),
+        )
+    }
     return {
         "batch_id": batch.id,
         **({"chapter_delivery": json.loads(batch.chapter_delivery_json)}
            if batch.chapter_delivery_json else {}),
         "questions": [
-            generation.question_to_api(row, doc_name=document_name) for row in rows
+            generation.question_to_api(
+                row, doc_name=document_name, starred=row.id in groups,
+                favorite_group_id=groups.get(row.id),
+            ) for row in rows
         ],
     }

@@ -191,3 +191,22 @@ def test_favorites_group_count(client, teacher, db):
     groups = client.get("/api/favorite-groups", headers=teacher).json()
     target = next(g for g in groups if g["id"] == group["id"])
     assert target["count"] == 2
+
+
+def test_batch_restores_current_favorite_group(client, teacher, db):
+    bank = create_bank(client, teacher)
+    document = upload_markdown(client, teacher, bank["id"])
+    first, second = _insert_questions(
+        db, _teacher_id(client, teacher), 2, bank_id=bank["id"], document_id=document["document_id"],
+    )
+    batch_id = db.get(Question, first).batch_id
+    group = client.post("/api/favorite-groups", json={"name": "复习"}, headers=teacher).json()
+    assert client.post(
+        "/api/favorites", json={"question_id": first, "group_id": group["id"]}, headers=teacher,
+    ).status_code == 201
+    for target in ("latest", batch_id):
+        response = client.get(f"/api/generate/batches/{target}", headers=teacher)
+        assert response.status_code == 200
+        assert {
+            q["id"]: (q["starred"], q["favorite_group_id"]) for q in response.json()["questions"]
+        } == {first: (True, group["id"]), second: (False, None)}
