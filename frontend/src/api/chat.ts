@@ -16,17 +16,21 @@ import { ApiError, assertCurrentSession, getSessionGeneration, request, sessionF
 
 export interface ChatSession {
   session_id: string
-  bank_id: string
-  document_id: string
+  bank_id: string | null
+  document_id: string | null
   welcome?: string
 }
+
+export type ChatSessionCreateBody =
+  | { mode: 'data' }
+  | { bank_id: string; document_id: string; mode?: Exclude<ChatMode, 'data'> }
 
 /** 历史会话列表项：标题取首条用户消息，按账号隔离 */
 export interface ApiChatSessionSummary {
   session_id: string
   title: string
-  bank_id: string
-  document_id: string
+  bank_id: string | null
+  document_id: string | null
   mode: ChatMode
   document_name?: string | null
   last_message_at?: string | null
@@ -51,8 +55,8 @@ export interface ApiRetryableChatRequest {
 }
 
 export interface BackendChatDetail {
-  bank_id?: string
-  document_id?: string
+  bank_id?: string | null
+  document_id?: string | null
   mode: ChatMode
   messages: ApiChatMessage[]
   question_plan?: QuestionPlan | null
@@ -74,10 +78,10 @@ export async function getChatSession(sessionId: string, signal?: AbortSignal): P
   return request(`/api/chat/sessions/${sessionId}`, { signal })
 }
 
-export async function createChatSession(bankId: string, documentId: string, signal?: AbortSignal): Promise<ChatSession> {
+export async function createChatSession(body: ChatSessionCreateBody, signal?: AbortSignal): Promise<ChatSession> {
   return request<ChatSession>('/api/chat/sessions', {
     method: 'POST',
-    body: JSON.stringify({ bank_id: bankId, document_id: documentId }),
+    body: JSON.stringify(body),
     signal,
   })
 }

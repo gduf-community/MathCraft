@@ -6,6 +6,8 @@
 
 新出题采用 AI 审题、独立求解与工具验证、按错误依据修复，再由一轮终稿检查修复核对成品并执行本地校验，最多并行处理三道候选。验证范围与异常边界见[出题审核设计](../docs/design/出题审核中间件设计.md)。
 
+数据管理可通过 `POST /api/chat/sessions` 传入 `{"mode":"data"}` 新建无教材会话。升级已有数据库时在 `backend/` 运行 `uv run alembic upgrade head`，迁移 `chatmaterial20261214` 保留原有会话和消息。若存在无教材会话，迁移会拒绝降级以保护历史数据。
+
 ## 目录结构
 
 ```text
@@ -202,7 +204,7 @@ $snapshot | Select-Object trace_id, run_id, status
 
 迁移链保留正文证据版本 `j5e6f7a89012` 和出题运行版本 `k6f7a8b90123`，通过 `m8f9a0b12345` 与 ACID 分支汇合，再应用台账迁移 `n9a0b1c23456`。旧 V2 曾用与 ACID 相同的 `j5e6f7a8b901` 创建台账；已使用旧迁移或来源不明的数据库不得直接升级或仅覆盖版本标记，须先按[台账兼容性说明](../docs/design/运维后台运行台账基础.md#旧-v2-同号迁移的部署兼容性)核对结构与数据并制定修复方案。
 
-当前唯一迁移头 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
+当前唯一迁移头 `chatmaterial20261214` 接在 `modeldiag20261211` 之后，将会话的题库与文档改为成对可空。此前的 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
 
 在 `backend/` 目录执行以下命令。`heads` 列出当前检出代码的迁移头，`current` 显示配置所指数据库已应用的迁移版本。升级完成后，两者应显示同一个版本。
 

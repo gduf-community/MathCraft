@@ -1056,7 +1056,7 @@ import {
   sendChatMessage as sendChatMessageApi,
   readChatConfirmation as readChatConfirmationApi,
 } from './chat'
-import type { ApiQuestionRevision, QuestionPreview } from './chat'
+import type { ApiQuestionRevision, ChatSessionCreateBody, QuestionPreview } from './chat'
 
 export type {
   ApiChatMessage,
@@ -1080,8 +1080,8 @@ export function mapQuestionRevision(revision: ApiQuestionRevision): QuestionRevi
 
 export function listChatSessions() { return listChatSessionsApi() }
 export function getChatSession(sessionId: string, signal?: AbortSignal) { return getChatSessionApi(sessionId, signal) }
-export function createChatSession(bankId: string, documentId: string, signal?: AbortSignal) {
-  return createChatSessionApi(bankId, documentId, signal)
+export function createChatSession(body: ChatSessionCreateBody, signal?: AbortSignal) {
+  return createChatSessionApi(body, signal)
 }
 export function createQuestionRevisionSession(questionId: string, signal?: AbortSignal) {
   return createQuestionRevisionSessionApi(questionId, signal)

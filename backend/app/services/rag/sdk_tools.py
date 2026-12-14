@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.evaluation.question_trace import trace_stage
 from app.db import SessionLocal
 from app.schemas.question import QuestionRequest
-from app.services.generation import validate_resources
+from app.services.generation import require_material, validate_resources
 from app.services.rag import llm, material_retrieval, pdf_context, sdk_runtime
 from app.services.rag.chat_attachment_context import AttachmentContext, attachment_reference_section
 from app.services.rag.chat_flow import ChatCanceled
@@ -53,7 +53,8 @@ def material_tools(
             raise ChatCanceled()
 
     def load_scope() -> material_retrieval.MaterialScope:
-        bank_id, document_id, user_id = ctx.session.bank_id, ctx.session.document_id, ctx.user.id
+        bank_id, document_id = require_material(ctx.session)
+        user_id = ctx.user.id
         selected = scope_provider() if scope_provider is not None else pinned_scope
         if selected is None:
             selected = material_retrieval.pin_material(bank_id, document_id, user_id=user_id)
@@ -140,7 +141,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     retry_scope = None
     if ctx.restoring_pdf_evidence and ctx.pdf_evidence:
         retry_scope = pdf_context.restored_scope(material_retrieval.pin_material(
-            ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+            *require_material(ctx.session), user_id=ctx.user.id,
         ), ctx.pdf_evidence)
     facts = prepare_planning_context(ctx, force_catalog=True, pinned_scope=retry_scope)
 
@@ -151,7 +152,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     except ValueError as exc:
         migration_error = str(exc)
     pinned = material_retrieval.MaterialScope(
-        ctx.session.bank_id, ctx.session.document_id,
+        *require_material(ctx.session),
         facts.get("original_version"), facts.get("simplified_version"),
     )
     restoring_previous = isinstance(prepare_planning_state(ctx.slot_state).get("question_plan"), dict)
@@ -174,7 +175,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         facts.clear()
         facts.update(prepare_planning_context(ctx, force_catalog=True))
         pinned = material_retrieval.MaterialScope(
-            ctx.session.bank_id, ctx.session.document_id,
+            *require_material(ctx.session),
             facts.get("original_version"), facts.get("simplified_version"),
         )
         sources.reset(pinned, facts)
@@ -213,7 +214,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             if had_legacy:
                 payload["_legacy_requirements_migrated"] = True
             scoped, _reference = _with_document_scope(
-                state, ctx.message, ctx.session.document_id, ctx.attachment_context,
+                state, ctx.message, require_material(ctx.session)[1], ctx.attachment_context,
                 replace_scope=bool(
                     state.get("scope") and state["scope"] != ctx.slot_state.get("scope")
                 ),

@@ -25,11 +25,18 @@ from app.models.base import StrPK, TimestampMixin, utcnow
 
 class ChatSession(Base, TimestampMixin):
     __tablename__ = "chat_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "(bank_id IS NULL AND document_id IS NULL) OR "
+            "(bank_id IS NOT NULL AND document_id IS NOT NULL)",
+            name="ck_chat_session_material_pair",
+        ),
+    )
 
     id: Mapped[StrPK]
     user_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    bank_id: Mapped[str] = mapped_column(String(40), nullable=False)
-    document_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    bank_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    document_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     slot_state_json: Mapped[Optional[str]] = mapped_column(Text)     # 槽位持久化快照
     mode: Mapped[str | None] = mapped_column(String(16))
     pending_message: Mapped[str | None] = mapped_column(Text)

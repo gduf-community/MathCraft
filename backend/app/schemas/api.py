@@ -99,9 +99,24 @@ class FavoriteMoveBody(BaseModel):
     group_id: str = Field(min_length=1)
 
 
+ChatMode = Literal["generate", "creative", "qa", "data"]
+
+
 class ChatSessionCreateBody(BaseModel):
-    bank_id: str = Field(min_length=1)
-    document_id: str = Field(min_length=1)
+    """数据会话可不绑定教材，其他模式必须提供成对的题库和文档。"""
+
+    bank_id: str | None = Field(default=None, min_length=1)
+    document_id: str | None = Field(default=None, min_length=1)
+    mode: ChatMode = "generate"
+
+    @model_validator(mode="after")
+    def validate_material_binding(self) -> Self:
+        """拒绝半绑定资料，以及非数据模式的无教材会话。"""
+        if (self.bank_id is None) != (self.document_id is None):
+            raise ValueError("题库和文档必须同时提供或同时省略")
+        if self.mode != "data" and self.bank_id is None:
+            raise ValueError("当前模式必须提供题库和文档")
+        return self
 
 
 class ChatQuestionRevisionCreateBody(BaseModel):
@@ -130,8 +145,8 @@ class ChatSessionSummaryResponse(BaseModel):
 
     session_id: str
     title: str
-    bank_id: str
-    document_id: str
+    bank_id: str | None
+    document_id: str | None
     document_name: str | None
     last_message_at: datetime | None
     created_at: datetime
@@ -182,9 +197,6 @@ class ChatRetryableRequest(BaseModel):
     message: str
 
 
-ChatMode = Literal["generate", "creative", "qa", "data"]
-
-
 class ChatSourceClarification(BaseModel):
     """The current generation turn awaiting a source selection."""
 
@@ -196,8 +208,8 @@ class ChatSessionDetailResponse(BaseModel):
     """恢复会话时同时恢复服务端模式，避免发送时隐式切换。"""
 
     session_id: str
-    bank_id: str
-    document_id: str
+    bank_id: str | None
+    document_id: str | None
     mode: ChatMode
     messages: list[ChatHistoryMessageResponse]
     question_plan: QuestionPlanSummary | None = Field(default=None, exclude_if=lambda v: v is None)

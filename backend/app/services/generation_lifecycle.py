@@ -58,7 +58,8 @@ class GenerationRun:
     """一轮实际出题的结构化事实；不持有提示词、模型正文或凭据。"""
 
     def __init__(
-        self, entrypoint: RunEntrypoint, owner_user_id: str, bank_id: str, document_id: str,
+        self, entrypoint: RunEntrypoint, owner_user_id: str,
+        bank_id: str | None, document_id: str | None,
         *, session_id: str | None = None, task_id: str | None = None,
         run_id: str | None = None, ledger: RunLedger | None = None,
     ) -> None:
@@ -100,6 +101,8 @@ class GenerationRun:
 
     def accept(self, params: GenerateParams, *, db: Session | None = None) -> str:
         """受理实际出题；传入 db 时由调用方提交并登记。"""
+        if not self._bank or not self._document:
+            raise ValueError("受理出题前必须指定题库和文档")
         self.run_id = self._ledger.accept(
             entrypoint=self._entrypoint, owner_user_id=self._owner, bank_id=self._bank,
             document_id=self._document, session_id=self._session, task_id=self._task,

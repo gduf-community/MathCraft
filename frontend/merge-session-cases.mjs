@@ -287,6 +287,69 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     assert.equal(request[8]?.modeSuggestionId, 'creative-suggestion')
   }, 'history')
 
+  for (const sourceMode of ['generate', 'qa']) {
+    await providerCase(`mode suggestion from ${sourceMode} resumes the original data request in place`, async page => {
+      await page.evaluate(async ({target, sourceMode}) => {
+        const h = window.mergeHarness
+        h.backend.getChatSession = () => ({mode:sourceMode, bank_id:target.bankId,
+          document_id:target.docId, pending_mode_switch:'data', mode_suggestion_id:'data-suggestion',
+          messages:[{id:'original-user', role:'user', text:'请统计我的收藏'},
+            {id:'suggestion', role:'assistant', text:'请切换到数据管理'}]})
+        h.backend.sendChatMessage = (sessionId, text, existing, signal, files, mode, switchOnly, requestId, options) => {
+          if (!switchOnly || options?.modeSuggestionId !== 'data-suggestion') {
+            throw new Error('没有继续服务端保存的原请求')
+          }
+          return h.chatReply({mode:'data', reply:'接着处理你刚才的需求：共 2 条收藏。'})
+        }
+        await window.mergeApp.openSession(target)
+      }, {target, sourceMode})
+      await page.getByRole('group', {name:'对话模式'}).getByRole('button', {name:'数据管理'}).click()
+      await page.waitForFunction(() => !window.mergeApp.botThinking && window.mergeApp.sessionMode === 'data')
+      const state = await page.evaluate(() => ({
+        session:window.mergeApp.activeSessionId,
+        messages:window.mergeApp.messages.map(item => item.text),
+        sends:window.mergeHarness.calls.filter(call => call.name === 'sendChatMessage').map(call => call.args),
+        creates:window.mergeHarness.calls.filter(call => call.name === 'createChatSession').length,
+      }))
+      assert.equal(state.session, target.id)
+      assert.equal(state.creates, 0)
+      assert.equal(state.sends.length, 1)
+      assert.equal(state.sends[0][0], target.id)
+      assert.equal(state.sends[0][6], true)
+      assert.equal(state.sends[0][8].modeSuggestionId, 'data-suggestion')
+      assert.ok(state.messages.includes('请统计我的收藏'))
+      assert.ok(state.messages.includes('接着处理你刚才的需求：共 2 条收藏。'))
+    })
+  }
+
+  for (const suggestedMode of ['generate', 'qa']) {
+    await providerCase(`unbound data mode suggestion to ${suggestedMode} keeps the original request and explains the document requirement`, async page => {
+      await page.evaluate(async ({target, suggestedMode}) => {
+        const h = window.mergeHarness
+        h.backend.getChatSession = () => ({mode:'data', bank_id:null, document_id:null,
+          pending_mode_switch:suggestedMode, mode_suggestion_id:'document-suggestion', messages:[
+            {id:'original-user', role:'user', text:'请根据附件解释导数'},
+            {id:'suggestion', role:'assistant', text:'请切换模式继续处理原请求'},
+          ]})
+        await window.mergeApp.openSession({...target, bankId:'', docId:''})
+      }, {target, suggestedMode})
+      const label = suggestedMode === 'qa' ? '知识答疑' : '出题模式'
+      await page.getByRole('group', {name:'对话模式'}).getByRole('button', {name:label, exact:true}).click()
+      await settleRender(page)
+      const state = await page.evaluate(() => ({session:window.mergeApp.activeSessionId,
+        mode:window.mergeApp.mode, suggested:window.mergeApp.modeSuggested,
+        messages:window.mergeApp.messages.map(item => item.text),
+        requests:window.mergeHarness.calls.filter(call => ['sendChatMessage', 'createChatSession'].includes(call.name)).length,
+      }))
+      assert.equal(state.session, target.id)
+      assert.equal(state.mode, 'data')
+      assert.equal(state.suggested, suggestedMode)
+      assert.equal(state.requests, 0)
+      assert.ok(state.messages.includes('请根据附件解释导数'))
+      assert.match(await page.locator('body').textContent(), /无法自动继续.*原消息.*保留/)
+    })
+  }
+
   await providerCase('empty restored QA session switches mode in place and waits for the server response', async page => {
     await prepare(page)
     await page.evaluate(async target => {
