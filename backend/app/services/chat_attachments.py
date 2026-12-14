@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import os
 import re
 import shutil
 import warnings
@@ -477,8 +478,8 @@ def _storage_root() -> Path:
 def _safe_child(directory: Path, identifier: str) -> Path:
     if not _SAFE_ID.fullmatch(identifier):
         raise ValueError("Invalid chat attachment identifier")
-    path = directory / identifier
-    if path.resolve() != path:
+    path = directory / os.path.basename(identifier)
+    if path.is_symlink() or path.resolve() != path:
         raise ValueError("Invalid chat attachment path")
     return path
 
@@ -596,7 +597,7 @@ def load_named_message_images(
     ).order_by(ChatAttachment.position))
     return [
         (row.filename, f"data:{row.mime_type};base64,"
-         + base64.b64encode(open_path(session_id, row.id).read_bytes()).decode("ascii"))
+         + base64.b64encode(open_path(row.session_id, row.id).read_bytes()).decode("ascii"))
         for row in rows if ids is None or row.id in ids
     ]
 

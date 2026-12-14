@@ -1181,7 +1181,7 @@ def _save_attachment_message(
         request.input_json = frozen.model_dump_json()
         session.last_message_at = utcnow()
         db.flush()
-        promoted = chat_attachments.promote_attachments(prepared, session_id, message_id)
+        promoted = chat_attachments.promote_attachments(prepared, session.id, message_id)
         try:
             db.add_all(promoted)
             db.commit()
@@ -2257,15 +2257,15 @@ def download_attachment(
 ) -> FileResponse:
     """下载当前会话所属账号的附件原件。"""
     _get_session(session_id, user, db)
-    attachment = db.execute(select(ChatAttachment.filename).where(
+    attachment = db.execute(select(ChatAttachment).where(
         ChatAttachment.id == attachment_id, ChatAttachment.session_id == session_id,
     )).scalar_one_or_none()
     if attachment is None:
         raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "附件不存在", 404)
-    path = chat_attachments.open_path(session_id, attachment_id)
+    path = chat_attachments.open_path(attachment.session_id, attachment.id)
     if not path.is_file():
         raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始附件文件不存在", 404)
-    return FileResponse(path, media_type="application/octet-stream", filename=attachment,
+    return FileResponse(path, media_type="application/octet-stream", filename=attachment.filename,
                         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
@@ -2294,11 +2294,12 @@ def delete_session(
             else_=observed_at,
         ),
     ).execution_options(synchronize_session=False))
+    storage_session_id = s.id
     db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
     db.delete(s)
     db.commit()
     try:
-        chat_attachments.remove_session_files(session_id)
+        chat_attachments.remove_session_files(storage_session_id)
     except (OSError, ValueError):
         logger.warning("Could not remove chat attachment directory for %s", session_id)
     try:
