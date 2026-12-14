@@ -772,8 +772,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setSessions(rows.map((row) => ({
         id: row.session_id,
         title: row.title,
-        bankId: row.bank_id,
-        docId: row.document_id,
+        bankId: row.bank_id ?? '',
+        docId: row.document_id ?? '',
         mode: isChatMode(row.mode) ? row.mode : 'generate',
         documentName: row.document_name,
         lastMessageAt: row.last_message_at ?? null,
@@ -1167,8 +1167,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!sessionIsCurrent() || revisionRef.current || sessionLoadingRef.current || pendingChatPause.current || questionDeletionFlight.current
       || chatBusyRef.current || confirmRequestRef.current || pendingConfirmRef.current || chatStatusRequest.current
       || (session && unconfirmedChatTurnsRef.current.has(session.id))) return
+    if (session && (next === 'data') !== (sessionMode === 'data')) {
+      moveDraft(sessionDraftKey(session.id), documentDraftKey(selectedKbRef.current, selectedDocRef.current))
+      resetChat(true)
+    }
     setModeState(next)
-  }, [sessionIsCurrent])
+  }, [moveDraft, resetChat, sessionIsCurrent, sessionMode])
 
   const restoreChatMode = useCallback((detail: api.BackendChatDetail) => {
     const suggested = isChatMode(detail.pending_mode_switch) ? detail.pending_mode_switch : null
@@ -1494,14 +1498,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     }
     if (sessionAtSend && unconfirmedChatTurnsRef.current.has(sessionAtSend.id)) return
-    if (!revision && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
-    if (!revision && (!selectedDocId || !selectedKbId)) {
+    const sendMode = opts?.mode ?? mode
+    const dataMode = sendMode === 'data'
+    const changesDataMode = !opts?.switchOnly && Boolean(sessionAtSend) && dataMode !== (sessionMode === 'data')
+    if (!revision && opts?.switchOnly && !dataMode && sessionAtSend
+      && (!sessionAtSend.bankId || !sessionAtSend.docId)) {
+      showToast('当前数据会话未绑定文档，无法自动继续刚才的请求。原消息与模式建议已保留；请选择文档后，在新会话重新发送该请求。')
+      return
+    }
+    if (!revision && !opts?.switchOnly
+      && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
+    if (!revision && !opts?.switchOnly && !dataMode && (!selectedDocId || !selectedKbId)) {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
       return
     }
-    if (opts?.switchOnly && (!sessionAtSend || sessionAtSend.bankId !== selectedKbId
-      || sessionAtSend.docId !== selectedDocId || chatStatusRequest.current)) return
-    const sendMode = opts?.mode ?? mode
+    if (opts?.switchOnly && (!sessionAtSend || chatStatusRequest.current)) return
     if (originalShortageConfirmation && (!sessionAtSend
       || originalShortageConfirmation.message_id !== pendingOriginalShortageMessageId)) return
     if (modelSettings && !modelSettings.deepseek_key_configured) {
@@ -1519,7 +1530,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const version = chatVersionRef.current
     const currentPreview = previewRef.current
     const { bankId: previewBankId, documentId: previewDocId } = currentPreview.target
-    const questionContext = !revision && previewBankId === selectedKbId && previewDocId === selectedDocId
+    const questionContext = !revision && !dataMode && previewBankId === selectedKbId && previewDocId === selectedDocId
       ? currentPreview.questions : []
     const previewVersion = revision || currentPreview.loading
       ? previewVersionRef.current : ++previewVersionRef.current
@@ -1535,7 +1546,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const optimisticMessageId = !opts?.retryOf && !files.length && !originalShortageConfirmation
       ? `m-${++messageIdRef.current}` : undefined
     if (optimisticMessageId) {
-      setMessages(previous => [...previous, { id: optimisticMessageId, role: 'user', text }])
+      setMessages(previous => [...(changesDataMode ? [] : previous), { id: optimisticMessageId, role: 'user', text }])
     }
     setChatProgress(null)
     setChatStartedAt(Date.now())
@@ -1543,11 +1554,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     try {
       let session = sessionAtSend
-      if (!session || (!revision && (session.bankId !== selectedKbId || session.docId !== selectedDocId))) {
-        const created = await api.createChatSession(selectedKbId, selectedDocId, controller.signal)
+      if (!session || (!revision && (changesDataMode
+        || (!opts?.switchOnly && !dataMode && (session.bankId !== selectedKbId || session.docId !== selectedDocId))))) {
+        const created = await api.createChatSession(dataMode ? { mode: 'data' }
+          : { bank_id: selectedKbId, document_id: selectedDocId, mode: sendMode }, controller.signal)
         if (!isVisible()) return
-        session = { id: created.session_id, bankId: selectedKbId, docId: selectedDocId }
+        session = { id: created.session_id, bankId: created.bank_id ?? '', docId: created.document_id ?? '' }
         chatSessionRef.current = session
+        setSessionMode(sendMode)
+        setModeState(sendMode)
         moveDraft(sourceDraftKey, sessionDraftKey(session.id))
         setActiveSessionId(session.id)
         void loadSessions()
@@ -1707,7 +1722,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (isCurrent()) void loadSessions()
     }
   }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatOutcome, getDraftKey, loadSessions,
-    mode, modelSettings, moveDraft, pendingOriginalShortageMessageId,
+    mode, modelSettings, moveDraft, pendingOriginalShortageMessageId, sessionMode,
     recoverCompletedChatTurn, recoverRevisionTurn, restoreChatHistory, restoreChatMode, revisionTurnStorage,
     selectedDocId, selectedKbId,
     sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
@@ -1851,10 +1866,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setMessages(mapChatHistory(detail))
       } else if (restoring) {
         const signal = requestSignal()
-        const [detail, documents] = await Promise.all([
-          api.getChatSession(turn.sessionId, signal),
-          api.listDocuments(turn.bankId, signal),
-        ])
+        const detail = await api.getChatSession(turn.sessionId, signal)
+        const documents = detail.mode === 'data' ? [] : await api.listDocuments(turn.bankId, signal)
         let previous: (api.LatestGenerationBatch & { batchIds?: readonly string[] }) | undefined
         const previewIsCurrent = () => isActive() && version === chatVersionRef.current
           && previewVersion === previewVersionRef.current
@@ -1865,7 +1878,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (restored) {
             result = { ...result, questions: restored.questions, chapter_delivery: restored.chapter_delivery }
           }
-        } else if (!detail.revision && !state.batch_id) {
+        } else if (!detail.revision && detail.mode !== 'data' && !state.batch_id) {
           const { batchId, chapterDelivery } = getHistoryPreview(detail)
           if (batchId) {
             previous = await restoreHistoryBatch(taskBatchIds(detail.messages, batchId), chapterDelivery, previewIsCurrent, requestSignal)
@@ -1882,11 +1895,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             updateRevision(detail.revision)
             rememberRevision(turn.sessionId)
           } else {
-            selectedKbRef.current = turn.bankId
-            selectedDocRef.current = turn.docId
-            setSelectedKbId(turn.bankId)
-            setSelectedDocId(turn.docId)
-            applyDocumentRows(turn.bankId, documents.map(api.mapDocument))
+            if (detail.mode !== 'data') {
+              selectedKbRef.current = turn.bankId
+              selectedDocRef.current = turn.docId
+              setSelectedKbId(turn.bankId)
+              setSelectedDocId(turn.docId)
+              applyDocumentRows(turn.bankId, documents.map(api.mapDocument))
+            }
             restoreChatMode(detail)
             restoreChatTurnFailures(turn.sessionId, detail)
           }
@@ -2073,8 +2088,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!isActive()) return
         if (requireRevision && !detail.revision) throw new Error('未能加载修题会话')
         if (detail.revision && user?.role !== 'teacher') throw new Error('仅教师可以打开修题会话')
-        const bankId = detail.bank_id ?? source?.bankId ?? ''
-        const docId = detail.document_id ?? source?.docId ?? ''
+        const bankId = detail.bank_id === undefined ? source?.bankId ?? '' : detail.bank_id ?? ''
+        const docId = detail.document_id === undefined ? source?.docId ?? '' : detail.document_id ?? ''
         chatSessionRef.current = { id: sessionId, bankId, docId }
         const history = mapChatHistory(detail)
         if (detail.revision) {
@@ -2087,12 +2102,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         rememberRevision(null)
         const previewVersion = invalidatePreview(bankId, docId)
-        selectedKbRef.current = bankId
-        selectedDocRef.current = docId
-        setSelectedKbId(bankId)
-        setSelectedDocId(docId)
-        setDocs([])
-        void loadSourceDocuments(bankId)
+        if (detail.mode !== 'data') {
+          selectedKbRef.current = bankId
+          selectedDocRef.current = docId
+          setSelectedKbId(bankId)
+          setSelectedDocId(docId)
+          setDocs([])
+          void loadSourceDocuments(bankId)
+        }
         restoreChatTurnFailures(sessionId, detail)
         if (!unconfirmedChatTurnsRef.current.has(sessionId)) {
           const pending = loadChatRequest(userId, { id: sessionId, bankId, docId }, detail)
@@ -2185,7 +2202,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setRevisionBusy(false)
       setActiveTab('generate')
       rememberRevision(created.session_id)
-      await loadChatSession(created.session_id, { bankId: created.bank_id, docId: created.document_id }, created.welcome, true)
+      await loadChatSession(created.session_id, { bankId: created.bank_id ?? '', docId: created.document_id ?? '' }, created.welcome, true)
       void loadSessions()
     } catch (error: unknown) {
       if (isActive()) showToast(error instanceof Error ? error.message : '打开修题会话失败，请重试', 'error')

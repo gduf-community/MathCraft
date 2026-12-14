@@ -9,6 +9,7 @@ from app.models import ChatSession, User
 from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
+from app.services.generation import require_material
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext, declines_all_attachments
 from app.services.rag.chat_flow import ChatCanceled, confirms_knowledge_only, repeats_source_prompt
@@ -63,8 +64,7 @@ def run_generate(ctx: ChatContext) -> dict:
     from app.services.rag.chat_flow import handle_chat
 
     return handle_chat(
-        ctx.session.bank_id,
-        ctx.session.document_id,
+        *require_material(ctx.session),
         ctx.doc_name,
         ctx.message,
         ctx.history,
@@ -91,8 +91,7 @@ def run_creative(ctx: ChatContext) -> dict:
     from app.services.rag.chat_flow import handle_creative
 
     return handle_creative(
-        ctx.session.bank_id,
-        ctx.session.document_id,
+        *require_material(ctx.session),
         ctx.doc_name,
         ctx.message,
         ctx.history,
@@ -133,7 +132,7 @@ def run_qa(ctx: ChatContext) -> dict:
     try:
         check()
         scope = material_retrieval.pin_material(
-            ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+            *require_material(ctx.session), user_id=ctx.user.id,
         )
         if ctx.restoring_pdf_evidence:
             scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
@@ -144,7 +143,7 @@ def run_qa(ctx: ChatContext) -> dict:
         ):
             reply = run_checked(
                 check, answer_question,
-                ctx.session.bank_id, ctx.session.document_id, ctx.message,
+                *require_material(ctx.session), ctx.message,
                 ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
                 mode="qa", doc_name=ctx.doc_name, cancel_check=check,
                 images=ctx.images, attachment_context=attachment_context,

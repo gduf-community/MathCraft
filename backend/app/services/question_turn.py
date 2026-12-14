@@ -735,7 +735,7 @@ def _prepare_question_turn(
     candidates = [item if isinstance(item, Question) else Question.model_validate(item)
                   for item in result.get("questions", [])]
     params = generation_params or generation.build_params_from_slots(
-        prepared.slots, ctx.session.bank_id, ctx.session.document_id,
+        prepared.slots, *generation.require_material(ctx.session),
     ).model_copy(update={"existing_questions": ctx.existing_questions})
     prepared.params = params
     directive = result.get("generation_directive")
@@ -982,7 +982,7 @@ def prepare_question_turn(
         ctx = replace(ctx, slot_state=slots)
     cancel_check()
     scope = material_retrieval.pin_material(
-        ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+        *generation.require_material(ctx.session), user_id=ctx.user.id,
     )
     chapter_plan = question_planning.continuing_chapter_plan(
         ctx.slot_state, scope.bank_id, scope.document_id,

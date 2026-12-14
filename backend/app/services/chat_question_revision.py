@@ -73,7 +73,7 @@ def read_state(
             raise
         if db.get(SavedQuestion, state.preview.question.id) is not None:
             raise
-        generation.validate_resources(db, user.id, session.bank_id, session.document_id)
+        generation.validate_resources(db, user.id, *generation.require_material(session))
     return state
 
 

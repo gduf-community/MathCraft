@@ -5160,7 +5160,7 @@
           "chat"
         ],
         "summary": "List Sessions",
-        "description": "仅列出当前账号仍有资料访问权的最近会话。",
+        "description": "列出当前账号的数据会话及仍有资料访问权的普通会话。",
         "operationId": "list_sessions_api_chat_sessions_get",
         "parameters": [
           {
@@ -5208,6 +5208,7 @@
           "chat"
         ],
         "summary": "Create Session",
+        "description": "数据管理允许省略题库和文档，提供来源时校验访问权。",
         "operationId": "create_session_api_chat_sessions_post",
         "parameters": [
           {
@@ -10615,22 +10616,44 @@
       "ChatSessionCreateBody": {
         "properties": {
           "bank_id": {
-            "type": "string",
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "generate",
+              "creative",
+              "qa",
+              "data"
+            ],
+            "title": "Mode",
+            "default": "generate"
           }
         },
         "type": "object",
-        "required": [
-          "bank_id",
-          "document_id"
-        ],
-        "title": "ChatSessionCreateBody"
+        "title": "ChatSessionCreateBody",
+        "description": "数据会话可不绑定教材，其他模式必须提供成对的题库和文档。"
       },
       "ChatSessionDetailResponse": {
         "properties": {
@@ -10639,11 +10662,25 @@
             "title": "Session Id"
           },
           "bank_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
           },
           "mode": {
@@ -10800,11 +10837,25 @@
             "title": "Title"
           },
           "bank_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bank Id"
           },
           "document_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Document Id"
           },
           "document_name": {

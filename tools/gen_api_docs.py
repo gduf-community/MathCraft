@@ -80,6 +80,8 @@ def main() -> int:
         "`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，"
         "会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。"
         "已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。",
+        '`POST /api/chat/sessions` 可用 `{"mode":"data"}` 创建独立数据会话，'
+        "`bank_id` 与 `document_id` 可同时为空。出题和知识答疑仍要求有效的题库和文档。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"

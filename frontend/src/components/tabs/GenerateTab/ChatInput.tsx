@@ -106,7 +106,7 @@ export default function ChatInput() {
       return
     }
     if (!canSend) return
-    if (!revising && !selectedDocId) {
+    if (!revising && mode !== 'data' && !selectedDocId) {
       showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
       return
     }
@@ -118,7 +118,8 @@ export default function ChatInput() {
     // 统一按钮仍按服务端建议续跑被冻结的旧模式请求。
     const target = next === 'generate' && isGenerationMode(modeSuggested) ? modeSuggested
       : next === 'generate' && isGenerationMode(sessionMode) ? sessionMode : next
-    if (!activeSessionId || (target === sessionMode && target !== modeSuggested)) {
+    if (!activeSessionId || (sessionMode === 'data' && target !== 'data' && target !== modeSuggested)
+      || (target === sessionMode && target !== modeSuggested)) {
       setMode(target)
     } else {
       void sendChat(`已切换到${CHAT_MODE_LABELS[target]}`, [], { switchOnly: true, mode: target,

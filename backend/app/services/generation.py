@@ -25,6 +25,13 @@ from app.services.generation_lifecycle import GenerationRun, rollback_business
 logger = logging.getLogger("app.generation")
 
 
+def require_material(session: ChatSession) -> tuple[str, str]:
+    """Return the source pair required by generation, revision and QA."""
+    if not session.bank_id or not session.document_id:
+        raise AppError("DOCUMENT_REQUIRED", "出题和知识答疑需要先选择文档", 422)
+    return session.bank_id, session.document_id
+
+
 def validate_resources(db: Session, user_id: str, bank_id: str, document_id: str) -> Document:
     """从 SQL 重新验证账号、题库成员与 ready 文档。最终写入须先取得资料门禁。"""
     user = db.get(User, user_id, populate_existing=True)

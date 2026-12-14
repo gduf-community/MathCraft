@@ -17,6 +17,7 @@ from app.schemas.question import (
     RequirementQuota, SourceMode, TypeCount,
     TemporaryChapterRange,
 )
+from app.services.generation import require_material
 from app.services.generation_cancellation import GenerationCanceled
 
 if TYPE_CHECKING:
@@ -686,7 +687,7 @@ def prepare_planning_context(
     if ctx.check_access is not None:
         ctx.check_access()
     pinned = pinned_scope or material_retrieval.pin_material(
-        ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+        *require_material(ctx.session), user_id=ctx.user.id,
     )
     if (pinned.bank_id, pinned.document_id) != (ctx.session.bank_id, ctx.session.document_id):
         raise ValueError("固定教材不属于当前会话")

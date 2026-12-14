@@ -532,7 +532,9 @@ def test_confirmation_is_bound_to_original_session(
     assert db.get(Paper, paper_id).deleted
 
 
-def test_revoked_bank_membership_blocks_messages_and_confirmations(
+@pytest.mark.parametrize("invalidated", ["membership", "document"])
+def test_old_data_session_recovers_after_material_access_is_lost(
+    invalidated,
     client, teacher, student, chat_context, db, sdk_model,
 ):
     bank, doc, _, _ = chat_context
@@ -542,18 +544,116 @@ def test_revoked_bank_membership_blocks_messages_and_confirmations(
                json={"deepseek_api_key": "fake-student-model-key"})
     owner = db.query(User).filter_by(account="student").one()
     paper_id = new_id("p")
-    db.add(Paper(id=paper_id, owner_id=owner.id, name="学生试卷"))
+    db.add(Paper(id=paper_id, owner_id=owner.id, name="学生试卷", closed=True))
     db.commit()
     session_id = client.post("/api/chat/sessions", headers=student,
                              json={"bank_id": bank["id"], "document_id": doc.id}).json()["session_id"]
     confirm_id = _data_preview(client, student, session_id, sdk_model)
-    db.query(BankMember).filter_by(bank_id=bank["id"], user_id=owner.id).delete()
+    if invalidated == "membership":
+        db.query(BankMember).filter_by(bank_id=bank["id"], user_id=owner.id).delete()
+    else:
+        doc.status = "failed"
     db.commit()
-    assert client.get(f"/api/chat/sessions/{session_id}", headers=student).status_code == 404
-    assert client.post(f"/api/chat/sessions/{session_id}/messages", headers=student,
-                       json={"message": "继续"}).status_code == 404
-    denied = client.post(f"/api/chat/sessions/{session_id}/confirm", headers=student,
-                         json={"confirm_id": confirm_id, "accepted": True})
-    assert denied.status_code == 404
-    assert db.get(Paper, paper_id) is not None
-    assert db.get(ChatApproval, confirm_id).status == "pending"
+    base = f"/api/chat/sessions/{session_id}"
+    items = client.get("/api/chat/sessions", headers=student).json()["items"]
+    assert any(row["session_id"] == session_id and row["mode"] == "data" for row in items)
+    detail = client.get(base, headers=student).json()
+    assert detail["mode"] == "data" and detail["messages"][0]["text"] == "删除我的试卷"
+    assert detail["pending_confirmation"]["id"] == confirm_id
+    sdk_model.on_tool("query_data", lambda _: {
+        "queries": [{"entity": "papers", "aggregate": "count", "selection": {}}],
+    })
+    query = client.post(f"{base}/messages", headers=student, json={"message": "查询我的试卷数量"})
+    assert query.status_code == 200 and "共 1 条记录" in query.json()["reply"], query.text
+    approved = client.post(f"{base}/confirm", headers=student,
+                           json={"confirm_id": confirm_id, "accepted": True})
+    assert approved.status_code == 200, approved.text
+    db.expire_all()
+    assert db.get(ChatApproval, confirm_id).status == "accepted"
+    assert db.get(Paper, paper_id).deleted
+
+
+@pytest.fixture
+def data_session(client, teacher):
+    client.put("/api/users/me/model-settings", headers=teacher,
+               json={"deepseek_api_key": "fake-data-chat-key"})
+    created = client.post("/api/chat/sessions", headers=teacher, json={"mode": "data"})
+    assert created.status_code == 201, created.text
+    session = created.json()
+    assert session["bank_id"] is None and session["document_id"] is None
+    return session["session_id"]
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"mode": "qa"}, {"mode": "generate"}, {"mode": "creative"},
+    {"mode": "data", "bank_id": "bank"}, {"mode": "data", "document_id": "doc"},
+])
+def test_chat_rejects_missing_or_partial_material_binding(client, teacher, body):
+    response = client.post("/api/chat/sessions", headers=teacher, json=body)
+    assert response.status_code == 422, response.text
+
+
+def test_data_session_query_and_approval_recovery(
+    client, teacher, student, db, data_session, sdk_model,
+):
+    base = f"/api/chat/sessions/{data_session}"
+    users = {user.account: user.id for user in db.query(User).all()}
+    own = Paper(id=new_id("p"), owner_id=users["teacher"], name="教师月考卷", closed=True)
+    other = Paper(id=new_id("p"), owner_id=users["student"], name="学生周测卷", closed=True)
+    db.add_all([own, other])
+    db.commit()
+    sdk_model.on_tool("query_data", lambda _: {"queries": [{"entity": "papers", "selection": {}}]})
+    request_id = str(uuid4())
+    body = {"message": "列出我的试卷", "request_id": request_id}
+    query = client.post(f"{base}/messages", headers=teacher, json=body)
+    assert query.status_code == 200, query.text
+    reply = query.json()["reply"]
+    assert own.name in reply and other.name not in reply
+    request_url = f"{base}/requests/{request_id}"
+    recovered = client.get(request_url, headers=teacher).json()
+    assert recovered["status"] == "done" and recovered["result"]["reply"] == reply
+    assert client.post(f"{base}/messages", headers=teacher, json=body).json()["reply"] == reply
+    assert client.get(f"{base}/progress", headers=teacher).json()["active"] is False
+    summary, = client.get("/api/chat/sessions", headers=teacher).json()["items"]
+    assert summary["session_id"] == data_session and summary["document_name"] is None
+    detail = client.get(base, headers=teacher).json()
+    for row in (summary, detail):
+        assert row["mode"] == "data" and row["bank_id"] is None and row["document_id"] is None
+    assert [m["text"] for m in detail["messages"]] == [body["message"], reply]
+
+    confirm_id = _data_preview(client, teacher, data_session, sdk_model)
+    receipt_url = f"{base}/confirm/{confirm_id}"
+    decision = {"confirm_id": confirm_id, "accepted": True}
+    assert client.get("/api/chat/sessions", headers=student).json()["items"] == []
+    for url in (base, request_url, receipt_url, f"{base}/progress"):
+        assert client.get(url, headers=student).status_code == 404
+    assert client.post(f"{base}/messages", headers=student, json=body).status_code == 404
+    assert client.post(f"{base}/confirm", headers=student, json=decision).status_code == 404
+    assert client.get(base, headers=teacher).json()["pending_confirmation"]["id"] == confirm_id
+    assert client.get(receipt_url, headers=teacher).json()["status"] == "pending"
+    db.expire_all()
+    assert not own.deleted and not other.deleted
+    approved = client.post(f"{base}/confirm", headers=teacher, json=decision)
+    assert approved.status_code == 200, approved.text
+    db.expire_all()
+    assert own.deleted and not other.deleted
+    receipt = client.get(receipt_url, headers=teacher).json()
+    assert receipt["status"] == "accepted" and receipt["task_id"] == approved.json()["task_id"]
+    history = client.get(base, headers=teacher).json()
+    assert history["pending_confirmation"] is None
+    assert history["messages"][-1]["data_receipt"]["confirm_id"] == confirm_id
+
+
+@pytest.mark.parametrize("mode, message", [("qa", "解释课本中的导数"), ("generate", "出两道单选题")])
+@pytest.mark.parametrize("switch_only", [True, False])
+def test_data_session_requires_material_before_switch_or_execution(
+    client, teacher, data_session, sdk_model, mode, message, switch_only,
+):
+    base = f"/api/chat/sessions/{data_session}"
+    response = client.post(f"{base}/messages", headers=teacher, json={
+        "mode": mode, "message": message, "switch_only": switch_only,
+    })
+    assert response.status_code in (400, 409, 422), response.text
+    assert not sdk_model.calls
+    detail = client.get(base, headers=teacher).json()
+    assert detail["mode"] == "data" and not detail["messages"]

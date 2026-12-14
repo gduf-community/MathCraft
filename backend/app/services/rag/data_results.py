@@ -15,9 +15,8 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from app.deps import resolve_bank_access
 from app.errors import AppError
-from app.models import Bank, ChatSession, DataResult, DataResultPosition, User
+from app.models import ChatSession, DataResult, DataResultPosition, User
 from app.models.base import as_utc, new_id, utcnow
 from app.services.rag.data_rows import collect_rows, filter_label
 
@@ -75,14 +74,12 @@ def bind_turn(db: Session, session_id: str, user_id: str, task_id: str) -> None:
 
 
 def _actor(db: Session, session_id: str, user_id: str) -> User:
-    bank_id = db.scalar(select(ChatSession.bank_id).where(
+    owned_session = db.scalar(select(ChatSession.id).where(
         ChatSession.id == session_id, ChatSession.user_id == user_id,
     ))
     actor = db.get(User, user_id, populate_existing=True)
-    if bank_id is None or actor is None or actor.status != "active":
+    if owned_session is None or actor is None or actor.status != "active":
         raise _forbidden()
-    db.get(Bank, bank_id, populate_existing=True)
-    resolve_bank_access(db, actor, bank_id)
     return actor
 
 

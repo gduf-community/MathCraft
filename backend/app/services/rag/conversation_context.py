@@ -83,10 +83,12 @@ class ConversationContextManager:
         *,
         user_message_id: str | None,
         is_retry: bool,
+        data_only: bool = False,
         cancel_check: Callable[[], None],
         check_access: Callable[[], None],
     ) -> None:
-        self._original = session.context_summary_json
+        self._original = None if data_only else session.context_summary_json
+        self._data_only = data_only
         self._summary: _Summary | None = None
         self._dirty = False
         self._is_retry = is_retry
@@ -98,6 +100,8 @@ class ConversationContextManager:
         query = select(
             ChatMessage.id, ChatMessage.role, ChatMessage.content, ChatMessage.context_reply_to_id,
         ).where(ChatMessage.session_id == session.id, ChatMessage.context_included.is_(True))
+        if data_only:
+            query = query.where(ChatMessage.mode == "data")
         if user_message_id is not None:
             if is_retry:
                 original = db.get(ChatMessage, user_message_id)
@@ -250,7 +254,8 @@ class ConversationContextManager:
     def publish(self, session: ChatSession) -> None:
         """Stage a compare-and-set update inside the existing committed-turn transaction."""
         if (
-            not self._is_retry
+            not self._data_only
+            and not self._is_retry
             and self._dirty
             and self._summary is not None
             and session.context_summary_json == self._original

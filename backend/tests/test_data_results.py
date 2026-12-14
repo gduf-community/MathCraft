@@ -149,6 +149,9 @@ def test_original_order_refresh_expiry_and_authorization(db, scope):
         denied("DATA_RESULT_NOT_FOUND", results.read_page, reader, user, "session-b", rid, 0)
         assert results.recent_results(reader, user, "session-b") == []
     with SessionLocal() as reader:
+        db.scalar(select(BankMember).where(BankMember.user_id == user.id)).status = "removed"
+        db.commit()
+        assert results.recent_results(reader, user, sid)[0]["result_id"] == rid
         db.add(Paper(id="new-paper", owner_id=user.id, name="AAA"))
         db.commit()
         assert results.read_page(reader, user, sid, rid, 0)["items"][0]["id"] == "paper-0"
@@ -159,9 +162,7 @@ def test_original_order_refresh_expiry_and_authorization(db, scope):
         db.get(DataResult, rid).expires_at = utcnow() - timedelta(seconds=1)
         db.commit()
         denied("DATA_RESULT_EXPIRED", results.read_page, reader, user, sid, rid, 0)
-        db.scalar(select(BankMember).where(BankMember.user_id == user.id)).status = "removed"
-        db.commit()
-        denied("BANK_NOT_FOUND", results.recent_results, reader, user, sid)
+        assert results.recent_results(reader, user, sid) == []
 
 
 def test_deleted_or_reassigned_record_cannot_be_published(db, scope):

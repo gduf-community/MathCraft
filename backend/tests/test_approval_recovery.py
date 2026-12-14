@@ -162,7 +162,8 @@ def test_legacy_preview_survives_later_query_and_uses_remaining_ttl_and_permissi
         assert db.get(Paper, "synthetic-approval-paper").name == "审批原名"
         assert db.get(ChatRequest, (resources["session_id"], request_id)).status == "done"
         db.query(BankMember).filter_by(bank_id=resources["bank_id"], user_id=resources["owner"]).delete()
-    assert client.post(f"{base}/confirm", headers=teacher, json=body).status_code == 404
+    replay = client.post(f"{base}/confirm", headers=teacher, json=body)
+    assert replay.status_code == 200 and replay.json() == result.json()
 
 
 @pytest.mark.parametrize("ttl,overrides", [
