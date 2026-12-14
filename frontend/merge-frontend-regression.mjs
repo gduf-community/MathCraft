@@ -451,6 +451,124 @@ async function prepareConfirmation(page, entity, action = 'delete') {
     assert.notEqual(payloads[0].request_id, payloads[1].request_id)
   }, 'attachments')
 
+  await providerCase('draft isolation while history loads protects document and session inputs', async page => {
+    await selectBank(page)
+    await page.evaluate(() => window.mergeApp.selectDoc('doc-bank-A'))
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    const file = page.getByLabel('选择对话附件')
+    const session = {id:'history-B', bankId:'bank-A', docId:'doc-bank-A', title:'B'}
+    await textbox.fill('文档原草稿')
+    await file.setInputFiles({name:'document.md', mimeType:'text/markdown', buffer:Buffer.from('doc')})
+    await page.evaluate(target => window.mergeApp.openSession(target), session)
+    await textbox.fill('会话原草稿')
+    await file.setInputFiles({name:'session.md', mimeType:'text/markdown', buffer:Buffer.from('session')})
+    await page.getByRole('button', {name:'新建对话'}).click()
+    await page.evaluate(target => {
+      window.mergeHarness.held.getChatSession = true
+      void window.mergeApp.openSession(target)
+    }, session)
+    await page.waitForFunction(() => window.mergeHarness.pending.getChatSession?.length === 1)
+    await textbox.fill('加载中输入')
+    await page.getByRole('button', {name:'移除附件 session.md'}).click()
+    await page.evaluate(() => window.mergeHarness.finish('getChatSession', {
+      mode:'generate', messages:[], bank_id:'bank-A', document_id:'doc-bank-A',
+    }))
+    await page.waitForFunction(() => !window.mergeApp.sessionLoading)
+    assert.equal(await textbox.inputValue(), '会话原草稿')
+    assert.equal(await page.getByRole('button', {name:'移除附件 session.md'}).count(), 1)
+    await page.getByRole('button', {name:'新建对话'}).click()
+    assert.equal(await textbox.inputValue(), '文档原草稿')
+    assert.equal(await page.getByRole('button', {name:'移除附件 document.md'}).count(), 1)
+  }, 'attachments')
+
+  await providerCase('draft isolation during history edit sends only the edited text then restores the original files', async page => {
+    await page.evaluate(async () => {
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({mode:'generate', messages:[
+        {id:'prior', role:'user', text:'历史纯文本', attachments:[]},
+        {id:'reply', role:'assistant', text:'历史回答'},
+      ]})
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.sent = []
+      h.backend.request = async (path, {body}) => {
+        const form = typeof body !== 'string'
+        const {message} = JSON.parse(form ? body.get('payload') : body)
+        const files = form ? await Promise.all(body.getAll('files').map(async f => [f.name, await f.text()])) : []
+        h.sent.push({path, message, files, form})
+        return h.chatReply({user_message:{id:'sent-' + h.sent.length, role:'user', text:message}})
+      }
+      await window.mergeApp.openSession({id:'history-B', bankId:'bank-A', docId:'doc-bank-A', title:'B'})
+    })
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    const send = page.getByRole('button', {name:'发送', exact:true})
+    const attachment = page.getByRole('button', {name:'移除附件 unrelated.md'})
+    await textbox.fill('尚未发送的正文')
+    await page.getByLabel('选择对话附件').setInputFiles({
+      name:'unrelated.md', mimeType:'text/markdown', buffer:Buffer.from('draft-only'),
+    })
+    await attachment.waitFor()
+    await page.getByRole('button', {name:'编辑后重发'}).click()
+    assert.equal(await textbox.inputValue(), '历史纯文本')
+    assert.equal(await attachment.count(), 0)
+    await textbox.fill('')
+    await textbox.fill('编辑后的纯文本')
+    await send.click()
+    await page.waitForFunction(() => window.mergeHarness.sent.length === 1 && !window.mergeApp.botThinking)
+    const path = '/api/chat/sessions/history-B/messages'
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.sent), [
+      {path, message:'编辑后的纯文本', files:[], form:false},
+    ])
+    assert.equal(await textbox.inputValue(), '尚未发送的正文')
+    await attachment.waitFor()
+    await send.click()
+    await page.waitForFunction(() => window.mergeHarness.sent.length === 2 && !window.mergeApp.botThinking)
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.sent[1]), {
+      path, message:'尚未发送的正文', files:[['unrelated.md','draft-only']], form:true,
+    })
+    assert.equal(await textbox.inputValue(), '')
+    assert.equal(await attachment.count(), 0)
+  }, 'attachments')
+
+  await providerCase('draft isolation restores an empty draft after consecutive edits of A and B', async page => {
+    const session = {id:'history-AB', bankId:'bank-A', docId:'doc-bank-A', title:'AB'}
+    await page.evaluate(async target => {
+      const h = window.mergeHarness
+      h.history = [{id:'A', role:'user', text:'历史 A', attachments:[{
+        id:'file-A', filename:'A.md', mime_type:'text/markdown', kind:'document', size_bytes:1,
+      }]}]
+      h.backend.getChatSession = () => ({mode:'generate', messages:h.history})
+      h.backend.readChatAttachment = () => new File(['A'], 'A.md', {type:'text/markdown'})
+      h.backend.sendChatMessage = window.mergeChatTransport.sendChatMessage
+      h.backend.request = (path, {body}) => {
+        h.sent = {path, body}
+        return h.chatReply({user_message:{id:'saved', role:'user', text:'编辑后的 B'}})
+      }
+      await window.mergeApp.openSession(target)
+    }, session)
+    const textbox = page.getByRole('textbox', {name:'出题消息'})
+    const edit = page.getByRole('button', {name:'编辑后重发'})
+    const drafts = page.getByRole('list', {name:'待发送附件'})
+    assert.equal(await textbox.inputValue(), '')
+    await edit.click()
+    await drafts.getByRole('button', {name:'移除附件 A.md'}).waitFor()
+    await page.evaluate(async target => {
+      window.mergeHarness.history.push({id:'B', role:'user', text:'历史 B', attachments:[]})
+      await window.mergeApp.openSession(target)
+    }, session)
+    assert.equal(await textbox.inputValue(), '历史 A')
+    await edit.click()
+    assert.equal(await textbox.inputValue(), '历史 B')
+    assert.equal(await drafts.count(), 0)
+    await textbox.fill('编辑后的 B')
+    await page.getByRole('button', {name:'发送', exact:true}).click()
+    await page.waitForFunction(() => window.mergeHarness.sent && !window.mergeApp.botThinking)
+    const sent = await page.evaluate(() => window.mergeHarness.sent)
+    assert.equal(sent.path, '/api/chat/sessions/history-AB/messages')
+    assert.equal(JSON.parse(sent.body).message, '编辑后的 B')
+    assert.equal(await textbox.inputValue(), '')
+    assert.equal(await drafts.count(), 0)
+  }, 'attachments')
+
   await providerCase('late send only clears the committed snapshot in its bound session', async page => {
     await selectBank(page)
     await page.evaluate(() => {

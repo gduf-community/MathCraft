@@ -133,14 +133,18 @@ async function waitForChatTurn(
   return state
 }
 
-interface ChatDraft {
+interface DraftContent {
   text: string
   textVersion: number
   attachments: DraftAttachment[]
 }
 
+interface ChatDraft extends DraftContent {
+  beforeEdit?: DraftContent
+}
+
 interface ActiveChatTurn extends ChatTurn {
-  snapshot?: ChatDraft
+  snapshot?: DraftContent
   optimisticMessageId?: string
   retryOf?: string
   retryMessageId?: string
@@ -533,7 +537,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const next = update(previous)
     if (next === previous) return
     const drafts = new Map(current)
-    if (next.text || next.attachments.length) drafts.set(key, next)
+    if (next.text || next.attachments.length || next.beforeEdit) drafts.set(key, next)
     else drafts.delete(key)
     draftStore.current = drafts
     setChatDrafts(drafts)
@@ -658,7 +662,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [sessionIsCurrent, showSharedToast])
 
   const setInputDraft = useCallback((text: string) => {
-    if (!sessionIsCurrent()) return
+    if (!sessionIsCurrent() || sessionLoadingRef.current) return
     const textVersion = ++draftTextVersion.current
     updateDraft(getDraftKey(), draft => ({ ...draft, text, textVersion }))
   }, [getDraftKey, sessionIsCurrent, updateDraft])
@@ -675,7 +679,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [getDraftKey, sessionIsCurrent, showToast, updateDraft])
 
   const removeChatAttachment = useCallback((id: string) => {
-    if (!sessionIsCurrent()) return
+    if (!sessionIsCurrent() || sessionLoadingRef.current) return
     updateDraft(getDraftKey(), draft => ({
       ...draft, attachments: draft.attachments.filter(attachment => attachment.id !== id),
     }))
@@ -1280,11 +1284,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const snapshot = turn.snapshot
       if (snapshot) {
         const sentIds = new Set(snapshot.attachments.map(attachment => attachment.id))
-        updateDraft(sessionDraftKey(turn.sessionId), draft => ({
-          ...draft,
-          text: draft.textVersion === snapshot.textVersion ? '' : draft.text,
-          attachments: draft.attachments.filter(attachment => !sentIds.has(attachment.id)),
-        }))
+        updateDraft(sessionDraftKey(turn.sessionId), draft => {
+          const text = draft.textVersion === snapshot.textVersion ? '' : draft.text
+          const attachments = draft.attachments.filter(attachment => !sentIds.has(attachment.id))
+          if (!text && !attachments.length && draft.beforeEdit) return draft.beforeEdit
+          return { ...draft, text, attachments }
+        })
       }
     }
     if (!saved || !visible) return
@@ -2026,19 +2031,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const sessionId = chatSessionRef.current?.id
     const message = messages.find(item => item.id === messageId && item.role === 'user')
     if (!sessionId || !message) return
-    if (!message.attachments?.length) {
-      setInputDraft(message.text)
-      return
-    }
     const key = sessionDraftKey(sessionId)
     const draftBeforeRead = draftStore.current.get(key)
+    const beginEdit = (attachments: DraftAttachment[]) => {
+      const textVersion = ++draftTextVersion.current
+      updateDraft(key, () => ({
+        text: message.text, textVersion, attachments,
+        beforeEdit: draftBeforeRead?.beforeEdit ?? draftBeforeRead ?? EMPTY_CHAT_DRAFT,
+      }))
+    }
+    if (!message.attachments?.length) {
+      beginEdit([])
+      return
+    }
     void (async () => {
       const attachments = await readMessageFiles(sessionId, message)
       if (!attachments || draftStore.current.get(key) !== draftBeforeRead || chatBusyRef.current) return
-      const textVersion = ++draftTextVersion.current
-      updateDraft(key, draft => ({ ...draft, text: message.text, textVersion, attachments }))
+      beginEdit(attachments)
     })()
-  }, [messages, readMessageFiles, sessionIsCurrent, setInputDraft, updateDraft])
+  }, [messages, readMessageFiles, sessionIsCurrent, updateDraft])
 
   const loadChatSession = useCallback(
     async (sessionId: string, source?: { bankId: string; docId: string }, welcome?: string, requireRevision = false) => {
