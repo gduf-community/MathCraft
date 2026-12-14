@@ -46,7 +46,6 @@ export default function BankEditModal({
     documentVersion.current += 1
     setDocs(next)
   }, [])
-  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, onChanged)
   const [members, setMembers] = useState(bank.members)
   const [preview, setPreview] = useState<BankDoc | null>(null)
   const [saving, setSaving] = useState(false)
@@ -62,8 +61,13 @@ export default function BankEditModal({
       showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
     }
   }, [bank.id, setDocsWithVersion, showToast])
+  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, (id) => {
+    onChanged(id)
+    void refreshDocs()
+  })
   const { reprocess, reprocessingIds } = useDocReprocess(bank.id, setDocsWithVersion, onChanged, refreshDocs)
   const { start, busy: uploading } = useDocUpload(bank.id, () => {
+    documentVersion.current += 1
     onChanged()
     void refreshDocs()
   }, showToast)

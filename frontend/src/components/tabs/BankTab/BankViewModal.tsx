@@ -55,9 +55,13 @@ export default function BankViewModal({
       showToast(err instanceof Error ? err.message : '刷新文档失败', 'error')
     }
   }, [bank.id, setDocsWithVersion, showToast])
-  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, onChanged)
+  const { remove: removeDoc, pendingIds } = useDocDeletion(bank.id, setDocsWithVersion, (id) => {
+    onChanged(id)
+    void refreshDocs()
+  })
   const { reprocess, reprocessingIds } = useDocReprocess(bank.id, setDocsWithVersion, onChanged, refreshDocs)
   const { start, busy: uploading } = useDocUpload(bank.id, () => {
+    documentVersion.current += 1
     onChanged()
     void refreshDocs()
   }, showToast)

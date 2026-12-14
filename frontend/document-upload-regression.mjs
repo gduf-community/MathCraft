@@ -475,6 +475,40 @@ function fixture(id, format = 'TXT', status = 'ready') {
     await page.close()
   }
 
+  for (const mode of ['edit', 'view']) {
+    const page = await mount(mode, mode === 'edit' ? 'creator' : 'editor', [fixture('A')])
+    const dialog = page.getByRole('dialog')
+    await page.evaluate(doc => {
+      const h = window.uploadHarness
+      h.held.listDocuments = true
+      h.defaults.uploadDocument = () => {
+        h.apiDocs.push(doc)
+        return {document_id:doc.id, name:doc.name, status:doc.status}
+      }
+    }, fixture('B', 'TXT', 'uploaded'))
+    await choose(page, [{name:'B.txt'}])
+    await page.waitForFunction(() => window.uploadHarness.pending.listDocuments?.length === 1)
+    const snapshot = await page.evaluate(() => {
+      const h = window.uploadHarness
+      h.held.listDocuments = false
+      return h.apiDocs
+    })
+    await dialog.getByLabel('删除文档 A.txt').click()
+    const oldDoc = dialog.getByText('A.txt', {exact:true})
+    await oldDoc.waitFor({state:'hidden'})
+    await page.evaluate(docs => window.uploadHarness.pending.listDocuments.shift().resolve(docs), snapshot)
+    const added = dialog.getByText('B.txt', {exact:true})
+    await added.waitFor({timeout:5000})
+    assert.equal(await oldDoc.count(), 0)
+    await dialog.getByText('合成处理阶段 15%').waitFor({timeout:3000})
+    await page.evaluate(doc => { window.uploadHarness.apiDocs = [doc] }, fixture('B'))
+    await dialog.getByText('可用', {exact:true}).waitFor({timeout:6500})
+    assert.equal(await added.isVisible(), true)
+    assert.equal(await oldDoc.count(), 0)
+    passed.push(mode + ' 上传刷新晚于删除返回时仅显示新增文档并继续轮询')
+    await page.close()
+  }
+
   const readonly = await mount('view', 'readonly', [fixture('readonly-failed', 'TXT', 'failed'),
     {...fixture('readonly-ready', 'MD'), is_scanned:true, original_status:'ready', simplified_status:'unavailable'}])
   assert.equal(await readonly.locator('input[type=file]').count(), 0)
