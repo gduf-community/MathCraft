@@ -101,11 +101,14 @@ class GenerationRun:
 
     def accept(self, params: GenerateParams, *, db: Session | None = None) -> str:
         """受理实际出题；传入 db 时由调用方提交并登记。"""
-        if not self._bank or not self._document:
-            raise ValueError("受理出题前必须指定题库和文档")
+        bank_id, document_id = self._bank, self._document
+        if params.kb_id == "" and params.doc_id == "":
+            bank_id, document_id = None, None
+        if (bank_id is None) != (document_id is None):
+            raise ValueError("题库和文档必须同时提供或同时为空")
         self.run_id = self._ledger.accept(
-            entrypoint=self._entrypoint, owner_user_id=self._owner, bank_id=self._bank,
-            document_id=self._document, session_id=self._session, task_id=self._task,
+            entrypoint=self._entrypoint, owner_user_id=self._owner, bank_id=bank_id,
+            document_id=document_id, session_id=self._session, task_id=self._task,
             run_id=self.run_id, requested_count=sum(item.count for item in params.types),
             db=db,
         )

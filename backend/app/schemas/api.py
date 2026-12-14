@@ -104,18 +104,21 @@ ChatMode = Literal["generate", "creative", "qa", "data"]
 
 
 class ChatSessionCreateBody(BaseModel):
-    """数据会话可不绑定教材，其他模式必须提供成对的题库和文档。"""
+    """数据会话和明确使用附件的会话可不绑定教材。"""
 
     bank_id: str | None = Field(default=None, min_length=1)
     document_id: str | None = Field(default=None, min_length=1)
     mode: ChatMode = "generate"
+    source: Literal["attachment"] | None = None
 
     @model_validator(mode="after")
     def validate_material_binding(self) -> Self:
-        """拒绝半绑定资料，以及非数据模式的无教材会话。"""
+        """校验教材与附件入口互斥。"""
         if (self.bank_id is None) != (self.document_id is None):
             raise ValueError("题库和文档必须同时提供或同时省略")
-        if self.mode != "data" and self.bank_id is None:
+        if self.source and (self.bank_id is not None or self.mode == "data"):
+            raise ValueError("附件入口仅用于不绑定教材的出题或答疑会话")
+        if self.mode != "data" and self.bank_id is None and not self.source:
             raise ValueError("当前模式必须提供题库和文档")
         return self
 
@@ -136,8 +139,8 @@ class ChatQuestionRevisionSessionResponse(BaseModel):
     """新建修订会话及其原题来源。"""
 
     session_id: str
-    bank_id: str
-    document_id: str
+    bank_id: str | None
+    document_id: str | None
     welcome: str
 
 
@@ -402,8 +405,8 @@ class ChatSavedQuestion(BaseModel):
     starred: bool
     favorite_group_id: str | None
     doc_name: str
-    bank_id: str
-    document_id: str
+    bank_id: str | None
+    document_id: str | None
     batch_id: str
     created_at: datetime
     updated_at: AwareDatetime | None = None

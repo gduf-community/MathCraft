@@ -54,6 +54,12 @@ interface ChatTurn {
   revision?: boolean
 }
 
+function chatBinding(detail: api.BackendChatDetail, fallback?: { bankId: string; docId: string }) {
+  const bankId = detail.bank_id === undefined ? fallback?.bankId : detail.bank_id
+  const docId = detail.document_id === undefined ? fallback?.docId : detail.document_id
+  return bankId && docId ? { bankId, docId } : { bankId: '', docId: '' }
+}
+
 function mapChatHistory(detail: api.BackendChatDetail): ChatMessage[] {
   return detail.messages.map((message, index) => ({
     id: message.id || `m-his-${index}`,
@@ -1209,8 +1215,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const current = previewRef.current
     if (res.questions.length || (res.batch_id && res.chapter_delivery)) {
       const incoming = res.questions.map(api.mapQuestion)
-      const bankId = selectedKbRef.current
-      const documentId = selectedDocRef.current
+      const bankId = chatSessionRef.current?.bankId ?? selectedKbRef.current
+      const documentId = chatSessionRef.current?.docId ?? selectedDocRef.current
       const version = ++previewVersionRef.current
       const showIncoming = () => replacePreview(bankId, documentId, res.batch_id, incoming, {
         chapterDelivery: res.chapter_delivery,
@@ -1376,6 +1382,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [acknowledgeChatMessage, applyChatResult, setChatTurnFailure, setSessionConfirm, showToast])
 
+  const clearChatBinding = useCallback((sessionId: string) => {
+    chatSessionRef.current = { id: sessionId, bankId: '', docId: '' }
+    documentRequestVersion.current += 1
+    pendingDocumentSelection.current = null
+    selectedKbRef.current = ''
+    selectedDocRef.current = ''
+    setSelectedKbId('')
+    setSelectedDocId('')
+    setSourceDocumentsLoad(null)
+    setDocs([])
+    replacePreview('', '', null, [])
+  }, [replacePreview])
+
   const recoverCompletedChatTurn = useCallback(async (
     turn: ActiveChatTurn,
     saved: api.ApiChatMessage | null | undefined,
@@ -1390,6 +1409,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     const { batchId, chapterDelivery } = getHistoryPreview(detail)
     const previewIsCurrent = () => isVisible() && previewVersion === previewVersionRef.current
+    const { bankId, docId } = chatBinding(detail, turn)
+    const detached = !bankId && Boolean(turn.bankId) && detail.mode !== 'data'
+    if (detached) clearChatBinding(sessionId)
     const batchDelivery = chapterDelivery ?? (batchId === result.batch_id ? result.chapter_delivery : undefined)
     const restored = batchId && (batchDelivery
       || (batchId !== result.batch_id && batchId !== previewRef.current.target.batchId))
@@ -1400,7 +1422,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     acknowledgeChatMessage(turn, saved, false, true)
     restoreChatHistory(detail)
     restoreChatMode(detail)
-    setSessions(current => current.map(item => item.id === sessionId ? { ...item, mode: detail.mode } : item))
+    setSessions(current => current.map(item => item.id === sessionId ? { ...item, bankId, docId, documentName: bankId ? item.documentName : null, mode: detail.mode } : item))
     setSessionConfirm(sessionId, detail.pending_confirmation === undefined
       ? sessionConfirms.current.get(sessionId) ?? null : detail.pending_confirmation)
     if (detail.retryable_requests !== undefined) {
@@ -1410,7 +1432,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     if (previewVersion !== previewVersionRef.current) return
     if (restored) {
-      replacePreview(turn.bankId, turn.docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
+      replacePreview(bankId, docId, restored.batch_id, restored.questions.map(api.mapQuestion), {
         chapterDelivery: restored.chapter_delivery, batchIds: restored.batchIds,
       })
     } else if (batchId && result.batch_id === batchId) {
@@ -1418,7 +1440,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } else if (batchId || chapterDelivery) {
       publishPreview({ ...previewRef.current, chapterDelivery })
     }
-  }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatQuestions, publishPreview, replacePreview, restoreChatHistory, restoreChatMode, restoreChatTurnFailures,
+  }, [previewRef, previewVersionRef, clearChatBinding, acknowledgeChatMessage, applyChatQuestions, publishPreview, replacePreview, restoreChatHistory, restoreChatMode, restoreChatTurnFailures,
     setChatTurnFailure, setSessionConfirm])
 
   const recoverRevisionTurn = useCallback(async (turn: ActiveChatTurn) => {
@@ -1501,15 +1523,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const sendMode = opts?.mode ?? mode
     const dataMode = sendMode === 'data'
     const changesDataMode = !opts?.switchOnly && Boolean(sessionAtSend) && dataMode !== (sessionMode === 'data')
-    if (!revision && opts?.switchOnly && !dataMode && sessionAtSend
+    const hasDocument = Boolean(selectedDocId && selectedKbId)
+    const sourceBank = hasDocument ? selectedKbId : ''
+    const reuseSession = sessionAtSend && !changesDataMode
+      && sessionAtSend.bankId === sourceBank && sessionAtSend.docId === selectedDocId
+    const hasHistory = sessionAtSend && messages.some(message => message.role === 'user' && message.attachments?.length)
+    if (!revision && opts?.switchOnly && !dataMode && sessionAtSend && !hasHistory
       && (!sessionAtSend.bankId || !sessionAtSend.docId)) {
       showToast('当前数据会话未绑定文档，无法自动继续刚才的请求。原消息与模式建议已保留；请选择文档后，在新会话重新发送该请求。')
       return
     }
     if (!revision && !opts?.switchOnly
       && (selectedKbRef.current !== selectedKbId || selectedDocRef.current !== selectedDocId)) return
-    if (!revision && !opts?.switchOnly && !dataMode && (!selectedDocId || !selectedKbId)) {
-      showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
+    if (!revision && !opts?.switchOnly && !dataMode && !hasDocument
+      && !attachments.length && !(reuseSession && hasHistory)) {
+      showToast('请先选择文档或添加附件，再出题或答疑')
       return
     }
     if (opts?.switchOnly && (!sessionAtSend || chatStatusRequest.current)) return
@@ -1530,7 +1558,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const version = chatVersionRef.current
     const currentPreview = previewRef.current
     const { bankId: previewBankId, documentId: previewDocId } = currentPreview.target
-    const questionContext = !revision && !dataMode && previewBankId === selectedKbId && previewDocId === selectedDocId
+    const questionContext = !revision && !dataMode && (hasDocument || reuseSession)
+      && previewBankId === sourceBank && previewDocId === selectedDocId
       ? currentPreview.questions : []
     const previewVersion = revision || currentPreview.loading
       ? previewVersionRef.current : ++previewVersionRef.current
@@ -1555,12 +1584,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       let session = sessionAtSend
       if (!session || (!revision && (changesDataMode
-        || (!opts?.switchOnly && !dataMode && (session.bankId !== selectedKbId || session.docId !== selectedDocId))))) {
+        || (!opts?.switchOnly && !dataMode && !reuseSession)))) {
         const created = await api.createChatSession(dataMode ? { mode: 'data' }
+          : !hasDocument ? { mode: sendMode, source: 'attachment' }
           : { bank_id: selectedKbId, document_id: selectedDocId, mode: sendMode }, controller.signal)
         if (!isVisible()) return
         session = { id: created.session_id, bankId: created.bank_id ?? '', docId: created.document_id ?? '' }
         chatSessionRef.current = session
+        if (!dataMode && !hasDocument) clearChatBinding(session.id)
         setSessionMode(sendMode)
         setModeState(sendMode)
         moveDraft(sourceDraftKey, sessionDraftKey(session.id))
@@ -1721,8 +1752,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       if (isCurrent()) void loadSessions()
     }
-  }, [previewRef, previewVersionRef, acknowledgeChatMessage, applyChatOutcome, getDraftKey, loadSessions,
-    mode, modelSettings, moveDraft, pendingOriginalShortageMessageId, sessionMode,
+  }, [previewRef, previewVersionRef, clearChatBinding, acknowledgeChatMessage, applyChatOutcome, getDraftKey, loadSessions,
+    messages, mode, modelSettings, moveDraft, pendingOriginalShortageMessageId, sessionMode,
     recoverCompletedChatTurn, recoverRevisionTurn, restoreChatHistory, restoreChatMode, revisionTurnStorage,
     selectedDocId, selectedKbId,
     sessionIsCurrent, setUnconfirmedChatTurn, showToast, updateRevision, userId])
@@ -1858,7 +1889,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           || (!restoring && chatSessionRef.current?.id !== turn.sessionId)) return
         if (!detail.revision) throw new Error('未能恢复修题会话')
         if (restoring) {
-          chatSessionRef.current = { id: turn.sessionId, bankId: turn.bankId, docId: turn.docId }
+          chatSessionRef.current = { id: turn.sessionId, ...chatBinding(detail, turn) }
           setActiveSessionId(turn.sessionId)
           rememberRevision(turn.sessionId)
         }
@@ -1867,7 +1898,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } else if (restoring) {
         const signal = requestSignal()
         const detail = await api.getChatSession(turn.sessionId, signal)
-        const documents = detail.mode === 'data' ? [] : await api.listDocuments(turn.bankId, signal)
+        const { bankId, docId } = chatBinding(detail, turn)
+        const documents = detail.mode === 'data' || !bankId ? [] : await api.listDocuments(bankId, signal)
         let previous: (api.LatestGenerationBatch & { batchIds?: readonly string[] }) | undefined
         const previewIsCurrent = () => isActive() && version === chatVersionRef.current
           && previewVersion === previewVersionRef.current
@@ -1882,31 +1914,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const { batchId, chapterDelivery } = getHistoryPreview(detail)
           if (batchId) {
             previous = await restoreHistoryBatch(taskBatchIds(detail.messages, batchId), chapterDelivery, previewIsCurrent, requestSignal)
-          } else {
-            const latest = await api.latestBatch(turn.bankId || undefined, turn.docId || undefined, requestSignal())
+          } else if (bankId && docId) {
+            const latest = await api.latestBatch(bankId, docId, requestSignal())
             previous = { ...latest, chapter_delivery: chapterDelivery ?? latest.chapter_delivery }
           }
         }
         if (!isActive()) return
         if (version === chatVersionRef.current) {
-          chatSessionRef.current = { id: turn.sessionId, bankId: turn.bankId, docId: turn.docId }
+          chatSessionRef.current = { id: turn.sessionId, bankId, docId }
           setActiveSessionId(turn.sessionId)
           if (detail.revision) {
             updateRevision(detail.revision)
             rememberRevision(turn.sessionId)
           } else {
             if (detail.mode !== 'data') {
-              selectedKbRef.current = turn.bankId
-              selectedDocRef.current = turn.docId
-              setSelectedKbId(turn.bankId)
-              setSelectedDocId(turn.docId)
-              applyDocumentRows(turn.bankId, documents.map(api.mapDocument))
+              selectedKbRef.current = bankId
+              selectedDocRef.current = docId
+              setSelectedKbId(bankId)
+              setSelectedDocId(docId)
+              applyDocumentRows(bankId, documents.map(api.mapDocument))
             }
             restoreChatMode(detail)
             restoreChatTurnFailures(turn.sessionId, detail)
           }
           if (!detail.revision && previewVersion === previewVersionRef.current) {
-            replacePreview(turn.bankId, turn.docId, previous?.batch_id ?? null,
+            replacePreview(bankId, docId, previous?.batch_id ?? null,
               previous?.questions.map(api.mapQuestion) ?? [], { chapterDelivery: previous?.chapter_delivery, batchIds: previous?.batchIds })
           }
           restoreChatHistory(detail)
@@ -2088,8 +2120,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!isActive()) return
         if (requireRevision && !detail.revision) throw new Error('未能加载修题会话')
         if (detail.revision && user?.role !== 'teacher') throw new Error('仅教师可以打开修题会话')
-        const bankId = detail.bank_id === undefined ? source?.bankId ?? '' : detail.bank_id ?? ''
-        const docId = detail.document_id === undefined ? source?.docId ?? '' : detail.document_id ?? ''
+        const { bankId, docId } = chatBinding(detail, source)
         chatSessionRef.current = { id: sessionId, bankId, docId }
         const history = mapChatHistory(detail)
         if (detail.revision) {
@@ -2117,7 +2148,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         restoreChatMode(detail)
         setSessions((current) => current.map((session) => session.id === sessionId
-          ? { ...session, mode: detail.mode } : session))
+          ? { ...session, bankId, docId, documentName: bankId ? session.documentName : null, mode: detail.mode } : session))
         if (detail.pending_confirmation === undefined) {
           setPendingConfirm(sessionConfirms.current.get(sessionId) ?? null)
         } else {

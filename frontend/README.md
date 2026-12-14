@@ -2,7 +2,9 @@
 
 React 19 + TypeScript strict + Vite + Tailwind CSS，提供教师与学生共用工作台，以及独立的管理员面板。账号由管理员开通，通过后端 HTTP API 认证。
 
-数据管理无需选择文档：新会话仅发送 `{ "mode": "data" }`，接收为空的题库与文档字段；已有文档选择不会绑定到新建数据会话。已有普通会话可通过 `switch_only` 原地切到数据管理；接受后端模式建议时携带原建议 ID，由后端自动继续原请求。无绑定数据会话接受出题或答疑建议时，保留原消息与建议，并明确提示无法自动继续，需选定文档后在新会话重新发送；手动切回出题或答疑同样需要文档创建普通会话。历史数据会话保留原绑定并可继续使用。
+出题和知识答疑支持只发送附件。未选文档时，新会话发送 `{ mode, source: 'attachment' }`，模式可为 `generate`、`creative` 或 `qa`。已选文档时仍传题库和文档 ID，由后端按意图选用附件。未选文档的纯文字请求仅在当前会话有历史附件时允许。历史和暂停恢复以详情中的绑定为准，撤权后返回的空绑定会清除旧选择。无绑定会话只恢复自身批次，修题沿用原题 ID。
+
+数据管理无需选择文档：新会话仅发送 `{ "mode": "data" }`，接收为空的题库与文档字段；已有文档选择不会绑定到新建数据会话。已有普通会话可通过 `switch_only` 原地切到数据管理；接受后端模式建议时携带原建议 ID，由后端自动继续原请求。没有历史附件的无绑定数据会话接受出题或答疑建议时，保留原消息与建议，并明确提示无法自动继续，需选定文档后在新会话重新发送；手动切回出题或答疑可选择文档或添加附件创建普通会话。历史数据会话保留原绑定并可继续使用。
 
 出题方案通过既有对话展示说明；消息回执与会话详情的可选 `question_plan` 提供只读数量、分组和理由。前端不编辑内部要求或候选证据，类型与服务端摘要保持一致，见[出题需求规划与配额设计](../docs/design/出题需求规划与配额设计.md)。
 
@@ -42,7 +44,7 @@ React 19 + TypeScript strict + Vite + Tailwind CSS，提供教师与学生共用
 | `src/components/layout/`、`src/components/tabs/` | 工作台布局与出题、预览、题库、收藏等页面 |
 | `src/components/layout/HistorySidebar.tsx` | 可折叠历史侧栏，打开与删除会话，显示最近保存的模式 |
 | `src/components/tabs/GenerateTab/ChatSourcePicker.tsx` | 对话输入区内向上展开的题库与文档选择 |
-| `src/components/tabs/GenerateTab/` | agent 对话布局、模式选择、图片附件、输入框审批、消息操作和生成进度 |
+| `src/components/tabs/GenerateTab/` | Agent 对话布局、模式选择、文档与图片附件、输入框审批、消息操作和生成进度 |
 | `src/components/tabs/GenerateTab/DataOperationDetails.tsx` | 冻结目标的逐项名称差异、版本及绑定原任务的审批回执 |
 | `src/components/tabs/PreviewTab/ExportModal.tsx` | 已选题目的 Word 导出设置、题型顺序与请求反馈 |
 | `src/components/settings/`、`src/components/admin/` | 个人模型设置与管理员面板 |

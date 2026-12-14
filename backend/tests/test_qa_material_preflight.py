@@ -311,6 +311,63 @@ def test_failed_recall_neither_falls_back_nor_rewrites(client, monkeypatch, sdk_
     assert not sdk_model.calls
 
 
+def test_unbound_qa_uses_only_authorized_attachment_tools(sdk_model, scope):
+    excerpt = "导数讲义.pdf 第 3 页：导数表示切线斜率。"
+    cited = "导数表示该点的切线斜率（导数讲义.pdf，第 3 页）。"
+
+    @function_tool
+    def document_sources() -> dict:
+        """读取教材版本。"""
+        pytest.fail("仅附件答疑不应读取教材版本")
+
+    @function_tool
+    def read_chat_attachment() -> str:
+        """读取已授权的附件。"""
+        return excerpt
+
+    def read_excerpt(call):
+        assert set(call.tools) == {"read_chat_attachment", "answer_from_material"}
+        assert excerpt in call.input[-1]["content"]
+        assert _QUESTION in call.input[-1]["content"]
+        sdk_model.on_tool("answer_from_material", lambda _: {
+            "related": True, "answer": cited, "coverage": "",
+        })
+        return {}
+
+    sdk_model.on_tool("read_chat_attachment", read_excerpt)
+    answer = qa.answer_question(
+        "", "", _QUESTION, [], attachment_context=excerpt,
+        make_tools=lambda *_: [document_sources, search_material, read_chat_attachment],
+    )
+    assert answer == cited
+    assert tool_outputs(sdk_model) == [excerpt]
+    scope.assert_not_called()
+
+
+def test_unbound_image_qa_reports_actual_coverage(sdk_model, scope):
+    sdk_model.on_tool("answer_from_material", lambda _: {
+        "related": False, "answer": "不应返回的推测", "coverage": "三角函数图像",
+    })
+    image = "data:image/png;base64,AQID"
+    answer = qa.answer_question(
+        "", "", _QUESTION, [], images=[image], image_filenames=("函数图.png",),
+    )
+    scope.assert_not_called()
+    call, = sdk_model.calls
+    parts = call.input[-1]["content"]
+    assert any("函数图.png" in part.get("text", "") for part in parts)
+    assert any(part.get("image_url") == image for part in parts)
+    assert "当前附件" in answer and "三角函数图像" in answer
+    assert "不应返回的推测" not in answer
+
+
+def test_unbound_qa_without_readable_content_requests_attachment(sdk_model, scope):
+    answer = qa.answer_question("", "", _QUESTION, [], attachment_context="  ")
+    assert "上传" in answer and "附件" in answer and "知识库" not in answer
+    scope.assert_not_called()
+    assert not sdk_model.calls
+
+
 def test_attachment_only_skips_prefetch_and_rewrite(monkeypatch, sdk_model, scope):
     rewrite = Mock(side_effect=AssertionError("unexpected rewrite"))
     monkeypatch.setattr(sdk_runtime, "run_json_agent", rewrite)

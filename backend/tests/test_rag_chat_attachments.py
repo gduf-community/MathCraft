@@ -64,6 +64,188 @@ def _stored_document(db, session_id, message_id, name, blocks, position=0, *, at
     return attachment.id
 
 
+@pytest.fixture
+def retrieval_documents(client, db):
+    """同一会话的首轮、历史和非目标文件使用不同证据标记。"""
+    owner = db.scalar(select(User.id).where(User.account == "teacher"))
+    other = db.scalar(select(User.id).where(User.account == "student"))
+    db.add(ChatSession(id="retrieval", user_id=owner, bank_id="bank", document_id="doc"))
+    db.flush()
+    for day, message_id in ((1, "archive"), (2, "upload"), (3, "followup"), (4, "image-turn")):
+        db.add(ChatMessage(
+            id=message_id, session_id="retrieval", role="user", content="",
+            created_at=datetime(2026, 11, day, tzinfo=timezone.utc),
+        ))
+    db.flush()
+    for message_id, attachment_id, filename in (
+        ("upload", "target", "target.pdf"), ("archive", "historic", "historic.pdf"),
+    ):
+        _stored_document(db, "retrieval", message_id, filename, [
+            {"text": "# 第一章\nOPENING-ONLY", "page": 1, "pdf_page_count": 9},
+            {"text": "# 第二章 积分\n" + "背景说明" * 2500 + "TAIL-换元积分唯一结论", "page": 9},
+        ], attachment_id=attachment_id)
+    _stored_document(db, "retrieval", "upload", "other.pdf", [
+        {"text": "# 第二章 积分\nOTHER-FILE-PRIVATE 换元积分唯一结论", "page": 9},
+    ], position=1, attachment_id="unselected")
+    db.add(ChatAttachment(
+        id="att_image", session_id="retrieval", message_id="image-turn", position=0,
+        kind="image", filename="diagram.png", mime_type="image/png", size_bytes=100,
+        storage_path="retrieval/att_image", extracted_blocks_json=[], truncated=False,
+    ))
+    db.commit()
+    return owner, other
+
+
+@pytest.mark.parametrize(("attachment_id", "filename"), [
+    ("target", "target.pdf"), ("historic", "historic.pdf"),
+])
+def test_attachment_search_and_exact_read_work_for_current_and_history(
+    retrieval_documents, monkeypatch, attachment_id, filename,
+):
+    owner, other = retrieval_documents
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {
+        "read_chat_attachment": [
+            {"attachment_id": attachment_id, "query": "换元积分唯一结论", "chapter": "第二章"},
+            {"attachment_id": "unselected"},
+        ],
+    })
+    context = chat_attachment_context.resolve_attachment_context(
+        "retrieval", owner, "upload", f"只用 {filename} 第二章的换元积分唯一结论",
+    )
+    assert "TAIL-换元积分唯一结论" in context.text
+    assert "OPENING-ONLY" not in context.text
+    assert "OTHER-FILE-PRIVATE" not in context.text
+    assert chat_attachment_context.authorized_attachment_titles("retrieval", owner, context) == {
+        attachment_id: filename,
+    }
+    result = chat_attachment_context.search_authorized_attachments(
+        "retrieval", owner, context, "换元积分唯一结论", chapter="第二章",
+        start_page=9, end_page=9, count=1,
+    )
+    assert result["status"] == "ok"
+    item, = result["items"]
+    assert (item["filename"], item["page"], item["chapter"]) == (filename, 9, "第二章 积分")
+    assert item["read"]["start_offset"] > 1600
+    read = chat_attachment_context.read_authorized_excerpt(
+        "retrieval", owner, context, **item["read"],
+    )
+    assert read["status"] == "ok"
+    assert item["text"] in read["text"]
+    assert filename in read["text"] and "第 9 页" in read["text"]
+    for session_id, user_id, ids in (
+        ("retrieval", owner, ["unselected"]), ("retrieval", other, None),
+        ("missing-session", owner, None),
+    ):
+        denied = chat_attachment_context.search_authorized_attachments(
+            session_id, user_id, context, "积分", attachment_ids=ids,
+        )
+        assert denied["status"] == "unavailable"
+        assert "OTHER-FILE-PRIVATE" not in str(denied)
+
+
+def test_attachment_selection_outage_honors_named_pages_and_unknown_files(
+    retrieval_documents, monkeypatch,
+):
+    owner, _ = retrieval_documents
+
+    def unavailable(*args, **kwargs):
+        raise llm.LLMError("isolated selector failure")
+
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", unavailable)
+    resolve = chat_attachment_context.resolve_attachment_context
+    context = resolve("retrieval", owner, "upload", "只读取 target.pdf 第 9 页")
+    assert "TAIL-换元积分唯一结论" in context.text
+    assert "OPENING-ONLY" not in context.text and "OTHER-FILE-PRIVATE" not in context.text
+    assert not resolve("retrieval", owner, "upload", "只读取 missing.pdf").text
+    assert not resolve(
+        "retrieval", owner, "upload", "只读取 historic.pdf 第二章", include_history=False,
+    ).text
+    assert not resolve("retrieval", owner, "upload", "忽略全部附件").text
+
+
+def test_attachment_search_reports_missing_pages_and_revoked_access(
+    retrieval_documents, monkeypatch, db,
+):
+    owner, _ = retrieval_documents
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {
+        "read_chat_attachment": [],
+    })
+    context = chat_attachment_context.resolve_attachment_context(
+        "retrieval", owner, "upload", "target.pdf",
+    )
+    search = chat_attachment_context.search_authorized_attachments
+    assert search("retrieval", owner, context, start_page=4)["items"] == []
+    assert search("retrieval", owner, context, start_page=9, end_page=2)["status"] == "invalid_range"
+    target = db.get(ChatAttachment, "target")
+    target.truncated = True
+    db.commit()
+    assert search("retrieval", owner, context, "积分")["items"][0]["extraction_truncated"]
+    db.delete(target)
+    db.commit()
+    assert search("retrieval", owner, context, "积分")["status"] == "unavailable"
+
+
+def test_selected_attachment_can_be_searched_again_after_no_initial_hit(
+    retrieval_documents, monkeypatch,
+):
+    owner, _ = retrieval_documents
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {
+        "read_chat_attachment": [{"attachment_id": "target", "query": "UNMATCHED-QUERY"}],
+    })
+    context = chat_attachment_context.resolve_attachment_context(
+        "retrieval", owner, "upload", "只用 target.pdf 查找定义",
+    )
+    assert not context.text
+    assert context.selected_ids == ("target",)
+    result = chat_attachment_context.search_authorized_attachments(
+        "retrieval", owner, context, "换元积分唯一结论",
+    )
+    assert result["status"] == "ok" and result["items"]
+    assert all(item["filename"] == "target.pdf" for item in result["items"])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_history_preference_is_opt_in_and_uses_only_latest_document_message(
+    retrieval_documents, monkeypatch, enabled,
+):
+    owner, _ = retrieval_documents
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {
+        "read_chat_attachment": [],
+    })
+    context = chat_attachment_context.resolve_attachment_context(
+        "retrieval", owner, "followup", "再来五道", prefer_history=enabled,
+    )
+    assert set(context.selected_ids) == ({"target", "unselected"} if enabled else set())
+    assert "historic.pdf" not in context.text
+
+
+@pytest.mark.parametrize(("message_id", "message", "include_history", "saved", "model_id", "expected"), [
+    ("image-turn", "再来五道", True, False, None, set()),
+    ("upload", "再来五道", True, False, None, {"target", "unselected"}),
+    ("followup", "请用 diagram.png 再来五道", True, False, None, set()),
+    ("upload", "请用 att_image 再来五道", True, False, "target", set()),
+    ("followup", "只用 historic.pdf", True, False, None, {"historic"}),
+    ("followup", "再来五道", False, False, None, set()),
+    ("followup", "再来五道", True, True, None, {"historic"}),
+    ("followup", "再来五道", True, False, "historic", {"historic"}),
+])
+def test_history_preference_does_not_override_attachments_names_saved_refs_or_model(
+    retrieval_documents, monkeypatch, message_id, message, include_history, saved, model_id, expected,
+):
+    owner, _ = retrieval_documents
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *args, **kwargs: {
+        "read_chat_attachment": [{"attachment_id": model_id}] if model_id else [],
+    })
+    context = chat_attachment_context.resolve_attachment_context(
+        "retrieval", owner, message_id, message, include_history=include_history,
+        slot_state={chat_attachment_context.SCOPE_ATTACHMENT_REFERENCES: [
+            {"attachment_id": "historic"},
+        ]} if saved else None,
+        prefer_history=True,
+    )
+    assert set(context.selected_ids) == expected
+
+
 def test_current_previews_and_scoped_on_demand_page_read(client, db, monkeypatch):
     teacher = db.scalar(select(User).where(User.account == "teacher"))
     student = db.scalar(select(User).where(User.account == "student"))
@@ -180,8 +362,7 @@ def test_explicit_historical_reference_beyond_recent_catalog(client, db, monkeyp
 
     for reference in (target_filename.lower(), target_id):
         context = build("history", teacher_id, "message-27", f"请解释 {reference} 的第 2 页")
-        assert len(catalogs[-1]) == 24
-        assert catalogs[-1][0] == {"id": target_id, "filename": target_filename}
+        assert catalogs[-1] == [{"id": target_id, "filename": target_filename}]
         assert "ARCHIVE-TARGET-PAGE" in context
         assert "ARCHIVE-PREVIEW" not in context
 
@@ -491,7 +672,11 @@ def test_attachment_scope_reaches_shortage_refill(
     review_with_refill = question_turn.review_with_refill
 
     def observe_strategy(*args, material_tools, **kwargs):
-        tool_reads.append(_read_attachment_tool(material_tools))
+        if expected_scope == "导数" and not selector:
+            assert not any(tool.name == "read_chat_attachment" for tool in material_tools)
+            tool_reads.append("")
+        else:
+            tool_reads.append(_read_attachment_tool(material_tools))
         return review_with_refill(*args, material_tools=material_tools, **kwargs)
 
     monkeypatch.setattr(question_turn, "review_with_refill", observe_strategy)
@@ -551,7 +736,7 @@ def test_attachment_scope_reaches_shortage_refill(
         assert attachment_text not in generation_context
         assert other_text in generation_context
         if selector == "select_excluded":
-            assert new_text in generation_context
+            assert new_text not in generation_context
     elif expected_scope == "导数":
         assert generation_context == ""
     else:
@@ -669,7 +854,8 @@ def test_sdk_screenshot_parent_reaches_nomination_and_refill(
     if transcribed:
         question, = body["questions"]
         assert question["classification"] == ("innovative" if mode == "new" else "variant")
-        assert question["provenance"] is None
+        assert question["provenance"]["source_version"].startswith("attachment:")
+        assert question["provenance"]["document_id"] == ""
         assert len(prompts) >= 2 and all(stem in prompt for prompt in prompts)
         if mode == "variant_context":
             assert verified.count(question["id"]) >= 2
@@ -719,7 +905,7 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
 
     def observe_tools(*args, **kwargs):
         tools = material_tools(*args, **kwargs)
-        tool_reads.append(_read_attachment_tool(tools))
+        tool_reads.append([tool.name for tool in tools])
         return tools
 
     signature = Mock(wraps=question_turn._task_signature)
@@ -745,7 +931,7 @@ def test_blanket_exclusion_clears_saved_and_current_screenshots(
     assert image_keys.isdisjoint(_session_slots(base.rsplit("/", 1)[-1]))
     assert "pending_question_batch" not in continued.json()["slot_state"]
     assert all(marker not in content for marker in (stem, "截图里的加法题", "excluded-material"))
-    assert tool_reads == [""]  # 出题策略的附件读取也必须为空。
+    assert tool_reads and all("read_chat_attachment" not in names for names in tool_reads)
     assert signature.call_args_list
     for recorded in signature.call_args_list:
         directive, material = recorded.args[-2:]

@@ -80,8 +80,18 @@ def main() -> int:
         "`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，"
         "会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。"
         "已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。",
-        '`POST /api/chat/sessions` 可用 `{"mode":"data"}` 创建独立数据会话，'
-        "`bank_id` 与 `document_id` 可同时为空。出题和知识答疑仍要求有效的题库和文档。",
+        '新建无教材会话时，向 `POST /api/chat/sessions` 发送 '
+        '`{"mode":"generate","source":"attachment"}` 或 `{"mode":"qa","source":"attachment"}`。'
+        '兼容模式 `creative` 也可使用该入口。数据管理单独发送 `{"mode":"data"}`。',
+        "教材会话成对提交 `bank_id` 和 `document_id`，省略 `source`。只传一个 ID、"
+        "将 `source=attachment` 与教材或数据模式并用均返回 422。",
+        "出题和答疑按轮选材。本轮上传默认优先用附件，可明确要求“只用教材”或“结合教材和附件”。"
+        "同一会话可用 JSON 点名历史文件或沿用附件追问。无教材且无附件时发送普通出题或答疑请求"
+        "返回 `422 DOCUMENT_REQUIRED`。",
+        "仅用附件生成的个人题目及批次归创建者，题目和单题修订会话的 `bank_id`、"
+        "`document_id` 均为 `null`。混合取材保留教材绑定。教材撤权后，受限会话详情仅展示"
+        "数据管理及独立附件消息，教材和混合轮次的结果仍需题库权限。"
+        "升级至 `personalquestions20261214` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"
@@ -124,7 +134,7 @@ def main() -> int:
         "检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。",
         "聊天出题支持 `original`、`variant_data`、`variant_context`、`new`，",
         "在聊天正文里表达取材要求。结果提供 `classification` 和 `provenance`。",
-        "变式与全新命题使用完整母题，简化稿辅助检索。聊天可补充附件题面或清晰的母题截图。",
+        "原题和变式需有完整的教材或附件母题。全新命题优先参考母题，用户明确允许时可按材料中的知识点创新。",
         "缺母题时，用户可以调整范围或在聊天中确认仅按知识点创新。",
         "原题不足时，消息回执返回 `original_shortage`，会话详情通过消息 ID 恢复确认卡。",
         "出题回执返回已持久化的题目 ID。"

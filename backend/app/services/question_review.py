@@ -31,6 +31,10 @@ from app.services.generation_cancellation import (
     run_checked,
 )
 from app.services.rag import embeddings, llm, retrieval, sdk_runtime
+from app.services.rag.attachment_generation import (
+    attachment_only,
+    generation_attachment_exercises,
+)
 from app.services.rag.original_source import (
     complete_choice_options,
     extract_source_exercises,
@@ -1920,9 +1924,20 @@ def _review_source_classification(
     cancel_check: Callable[[], None] | None,
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
+    attachment_context: str = "",
 ) -> str | None:
     provenance = question.provenance
     parent = question.parent if isinstance(question, QuestionWithParent) else None
+    independent = attachment_only(params)
+    if independent:
+        if parent is None and provenance is not None:
+            parent = next((item for item in generation_attachment_exercises(params, attachment_context)
+                           if item.item.provenance == provenance), None)
+        if not chapter_evidence_matches(
+            question, params, None, parent=parent, attachment_context=attachment_context,
+            cancel_check=cancel_check,
+        ):
+            return "无法核对附件出处"
     pinned_original = is_pinned_original(provenance, params)
     pinned_summary = (parent is not None and parent.item.provenance == provenance
                       and is_pinned_summary(provenance, params))
@@ -1955,7 +1970,9 @@ def _review_source_classification(
         exercise = parent
     else:
         assert provenance is not None
-        if params.target_chapter is not None:
+        if independent:
+            exercises = generation_attachment_exercises(params, attachment_context)
+        elif params.target_chapter is not None:
             _, exercises = _read_exercises(
                 params, params.scope, None, cancel_check,
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
@@ -2410,19 +2427,27 @@ def _review_candidate(
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
     difficulty_shadow: bool = False,
+    attachment_context: str = "",
 ) -> _CandidateResult:
     """审题、求解和一次定向修复后，以本地校验交付候选。"""
     from app.services.rag import pdf_context
 
-    pdf_context.focus_question(question.provenance)
+    independent = attachment_only(params)
+    if independent and not isinstance(question, QuestionWithParent) and question.provenance:
+        parent = next((item for item in generation_attachment_exercises(params, attachment_context)
+                       if item.item.provenance == question.provenance), None)
+        if parent is not None:
+            question = QuestionWithParent.from_parent(question, parent)
+    pdf_context.focus_question(None if independent else question.provenance)
     candidate = question.model_copy(deep=True)
     scope = params.scope
     if not chapter_evidence_matches(
         question, params, chapter_original_blocks_fn,
         parent=question.parent if isinstance(question, QuestionWithParent) else None,
         cancel_check=cancel_check,
+        attachment_context=attachment_context,
     ):
-        return _CandidateResult(reason="无法核对章节出处")
+        return _CandidateResult(reason="无法核对附件出处" if independent else "无法核对章节出处")
     original = question.classification == "original" or (
         question.classification is None and params.source_mode == "original"
     )
@@ -2449,6 +2474,7 @@ def _review_candidate(
             reason = _review_source_classification(
                 question, result, params, api_key, cancel_check,
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
+                attachment_context=attachment_context,
             )
             if reason:
                 return _CandidateResult(reason=reason, repaired=repaired)
@@ -2496,6 +2522,7 @@ def review_questions(
     deduplicate: bool = True,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
     difficulty_shadow: bool = False,
+    attachment_context: str = "",
 ) -> tuple[list[Question], ReviewStats]:
     """审核本批候选题，由调用方根据实际通过结果安排补题。
 
@@ -2563,6 +2590,7 @@ def review_questions(
                 question, params, api_key, cancel_check,
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
                 difficulty_shadow=difficulty_shadow,
+                attachment_context=attachment_context,
             )
             details.update(accepted=result.question is not None, repaired=result.repaired)
             if result.question is None:

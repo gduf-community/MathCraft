@@ -6,7 +6,7 @@
 
 新出题采用 AI 审题、独立求解与工具验证、按错误依据修复，再由一轮终稿检查修复核对成品并执行本地校验，最多并行处理三道候选。验证范围与异常边界见[出题审核设计](../docs/design/出题审核中间件设计.md)。
 
-数据管理可通过 `POST /api/chat/sessions` 传入 `{"mode":"data"}` 新建无教材会话。升级已有数据库时在 `backend/` 运行 `uv run alembic upgrade head`，迁移 `chatmaterial20261214` 保留原有会话和消息。若存在无教材会话，迁移会拒绝降级以保护历史数据。
+出题和答疑共用教材、会话附件和混合取材。仅用附件时无需题库，生成的个人题目由创建者管理。已有部署启动前请按[迁移与验证](#迁移与验证)升级数据库。
 
 ## 目录结构
 
@@ -37,6 +37,8 @@ backend/
 │       └── rag/         # 教材检索与对话
 │           ├── skills.py # 模式分发与领域执行上下文
 │           ├── sdk_runtime.py # Agents SDK 运行器和模型快照
+│           ├── chat_attachment_context.py # 会话附件选取、检索与精读
+│           ├── attachment_generation.py # 附件取材与母题证据
 │           ├── sdk_tools.py   # 教材、附件、出题条件工具
 │           ├── data_workflow.py  # 数据管理：多轮查询、附件、写预览与回执
 │           ├── data_results.py   # 限时查询快照与稳定序号
@@ -178,7 +180,11 @@ $snapshot | Select-Object trace_id, run_id, status
 
 ## 对话、生成与 Word 导出
 
-`POST /api/chat/sessions/{session_id}/messages` 接收三种产品模式 `generate`、`qa`、`data` 和历史创新会话的 `creative`。普通闲聊可在当前会话直接回答。SDK 按模式向模型提供教材与附件读取、出题条件、答疑或数据工具。`chat.py` 绑定当前用户、会话、题库和文档，领域服务检查权限、来源版本、难度配额和查重结果，再提交题目与批次。
+`POST /api/chat/sessions/{session_id}/messages` 接收三种产品模式 `generate`、`qa`、`data` 和历史创新会话的 `creative`。普通闲聊可在当前会话直接回答。SDK 按模式向模型提供教材与附件读取、出题条件、答疑或数据工具。`chat.py` 按当前用户、会话及本轮来源确定可用材料，领域服务检查权限、来源版本、难度配额和查重结果，再提交题目与批次。
+
+通过 `POST /api/chat/sessions` 发送 `{"mode":"generate","source":"attachment"}` 或 `{"mode":"qa","source":"attachment"}` 可独立使用附件。教材会话成对传入 `bank_id` 和 `document_id`，省略 `source`。本轮上传默认优先用附件，要求“结合教材和附件”时保留教材绑定。后续可在同一会话点名历史文件。数据管理可单独传 `{"mode":"data"}`。
+
+仅用附件时，题目、批次和运行的两个教材字段均为 `null`，即使会话原先绑定了教材。教材撤权后，受限历史只展示数据管理和独立附件消息，教材与混合轮次的结果仍受权限校验。详见[对话附件设计](../docs/design/Agent%20对话附件设计.md)。
 
 出题、原题缺额确认和请求恢复均通过聊天。原题不足时，用户在原会话选择只交付可用原题或用变式补齐。`GET /api/chat/sessions/{session_id}/requests/{request_id}` 查询本轮状态和已提交结果，暂停时将同一 `request_id` 发送到 `POST /api/chat/sessions/{session_id}/cancel`。
 
@@ -204,7 +210,9 @@ $snapshot | Select-Object trace_id, run_id, status
 
 迁移链保留正文证据版本 `j5e6f7a89012` 和出题运行版本 `k6f7a8b90123`，通过 `m8f9a0b12345` 与 ACID 分支汇合，再应用台账迁移 `n9a0b1c23456`。旧 V2 曾用与 ACID 相同的 `j5e6f7a8b901` 创建台账；已使用旧迁移或来源不明的数据库不得直接升级或仅覆盖版本标记，须先按[台账兼容性说明](../docs/design/运维后台运行台账基础.md#旧-v2-同号迁移的部署兼容性)核对结构与数据并制定修复方案。
 
-当前唯一迁移头 `chatmaterial20261214` 接在 `modeldiag20261211` 之后，将会话的题库与文档改为成对可空。此前的 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
+当前唯一迁移头 `personalquestions20261214` 接续 `chatmaterial20261214`。题目、批次和运行允许成对空来源，旧记录保留原绑定，历史消息的 `attachment_only` 默认为 false。题目、批次或运行中只要有一条未绑定教材，就拒绝回退本次迁移。存在无教材会话时，前一版本也拒绝降级。
+
+`chatmaterial20261214` 接在 `modeldiag20261211` 之后，将会话的题库与文档改为成对可空。此前的 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
 
 在 `backend/` 目录执行以下命令。`heads` 列出当前检出代码的迁移头，`current` 显示配置所指数据库已应用的迁移版本。升级完成后，两者应显示同一个版本。
 

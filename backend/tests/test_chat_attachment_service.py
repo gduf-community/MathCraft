@@ -99,6 +99,62 @@ def test_failed_promotion_removes_files_already_moved():
         assert not attachments.open_path("session_a", prepared[0].id).exists()
 
 
+def test_attachment_chunks_keep_chapters_pages_and_original_offsets():
+    blocks = [
+        {"text": "# 第一章\n" + "前言" * 2500, "page": 2},
+        {"text": "# 第二章 积分\n" + "正文" * 2500 + "换元积分唯一结论", "page": 7},
+    ]
+    chunks = list(attachments.iter_attachment_chunks(blocks))
+    assert len(chunks) > 6
+    assert all(len(chunk.text) <= 1600 for chunk in chunks)
+    for chunk in chunks:
+        source = blocks[chunk.block - 1]
+        assert chunk.text == source["text"][chunk.start_offset:chunk.end_offset]
+        assert chunk.page == source["page"]
+    found = attachments.search_attachment_chunks(
+        blocks, "换元积分唯一结论", chapter="第二章", start_page=7, end_page=7, count=1,
+    )
+    assert len(found) == 1
+    assert "换元积分唯一结论" in found[0].text
+    assert found[0].chapter == "第二章 积分"
+    assert found[0].start_offset > 1600
+    assert not attachments.search_attachment_chunks(blocks, "积分", start_page=3, end_page=6)
+
+
+def test_attachment_chunk_search_supports_legacy_markdown_and_block_ranges():
+    blocks = [{"text": "# 第一章\n代数\n# 第二章\n积分"}, {"text": "积分续文"}]
+    found = attachments.search_attachment_chunks(blocks, chapter="第二章", start_block=2)
+    assert [(chunk.block, chunk.chapter, chunk.page) for chunk in found] == [(2, "第二章", None)]
+    assert not attachments.search_attachment_chunks(blocks, "不存在的术语")
+    with pytest.raises(ValueError):
+        attachments.search_attachment_chunks(blocks, start_page=3, end_page=2)
+
+
+def test_docx_heading_styles_are_available_to_attachment_search():
+    stream = BytesIO()
+    document = Document()
+    document.add_heading("Integration", level=1)
+    document.add_paragraph("Substitution target")
+    document.save(stream)
+    upload = UploadFile(BytesIO(stream.getvalue()), filename="lecture.docx")
+    with attachments.prepare_attachments([upload]) as prepared:
+        hits = attachments.search_attachment_chunks(
+            prepared[0].extracted_blocks_json, "Substitution", chapter="Integration",
+        )
+    assert len(hits) == 1
+    assert hits[0].text == "Substitution target"
+    assert hits[0].chapter == "Integration"
+    assert hits[0].page is None
+
+
+def test_chapter_filter_includes_subsections_in_windows_markdown():
+    blocks = [{"text": "# 第一章\r\n## 1.1\r\n代数\r\n# 第二章\r\n## 2.1\r\n换元积分"}]
+    hits = attachments.search_attachment_chunks(blocks, "换元积分", chapter="第二章")
+    assert any("换元积分" in chunk.text for chunk in hits)
+    assert all("第一章" not in (chunk.chapter or "") for chunk in hits)
+    assert hits[0].chapter == "第二章 / 2.1"
+
+
 def _png_bytes(size: int) -> bytes:
     def encode(padding: str) -> bytes:
         data = BytesIO()

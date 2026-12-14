@@ -14,6 +14,20 @@ import ChatInput from './ChatInput'
 import { QuestionRevisionPanel, RevisionQuestion } from './QuestionRevisionPanel'
 import { DataOperationReceipt } from './DataOperationDetails'
 
+const GENERATION_EXAMPLES = [
+  { title: '知识点练习', prompt: '请围绕导数的应用出 5 道中等难度的选择题，覆盖单调性与极值，并附答案和解析。' },
+  { title: '章节组卷', prompt: '请根据所选文档的第一章组一份练习卷，包含 4 道选择题、3 道填空题和 2 道解答题，附答案与解析。' },
+  { title: '分层训练', prompt: '请围绕定积分出 6 道解答题，基础、提高、挑战各 2 道，并给出详细解题步骤。' },
+  { title: '考研专项', prompt: '请按考研数学一的风格，围绕数列极限出 3 道中等难度的解答题，附考点说明与完整解析。' },
+]
+
+const DATA_EXAMPLES = [
+  { title: '查看收藏', prompt: '请列出我最近收藏的题目。' },
+  { title: '组卷记录', prompt: '请列出我最近创建的试卷。' },
+  { title: '学习空间', prompt: '请查看我可以访问的学习空间。' },
+  { title: '收藏统计', prompt: '请按题型统计我收藏的题目数量。' },
+]
+
 function MessageAttachment({ sessionId, attachment }: { sessionId: string; attachment: ChatAttachment }) {
   const { showToast } = useApp()
   const [downloading, setDownloading] = useState(false)
@@ -65,9 +79,13 @@ export default function GenerateTab() {
     showToast, chatProgress, chatStartedAt, addChatAttachments, pendingConfirm, confirmBusy,
     sessionLoading, questionsClearing, chatStatusUnconfirmed,
     chatPauseStatus, confirmChatShortage, pendingOriginalShortageMessageId, sessionMode,
+    mode, inputDraft, setInputDraft, checkingChatStatus,
   } = useApp()
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const showWelcome = !questionRevision && messages.length === 0 && !botThinking
     && pendingConfirm === null && !sessionLoading
+  const examples = isGenerationMode(mode) ? GENERATION_EXAMPLES : mode === 'data' ? DATA_EXAMPLES : []
+  const showExamples = inputDraft.length === 0 && examples.length > 0
   const interactionBusy = botThinking || sessionLoading || questionsClearing || chatStatusUnconfirmed
     || confirmBusy || pendingConfirm !== null
   const [dragOver, setDragOver] = useState(false)
@@ -132,15 +150,39 @@ export default function GenerateTab() {
         {questionRevision && (
           <QuestionRevisionPanel key={activeSessionId} revision={questionRevision} />
         )}
-      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+      <div className={`min-h-0 min-w-0 flex-1 ${showWelcome ? 'overflow-hidden' : 'overflow-y-auto'}`}>
         {sessionLoading ? (
           <div className="flex h-full items-center justify-center" role="status" aria-label="正在加载历史会话" aria-live="polite">
             <Loader2 size={22} className="animate-spin text-primary" />
           </div>
         ) : showWelcome ? (
-            <div className="flex min-h-full flex-col items-center justify-center px-8 pb-10">
+            <div className="flex h-full min-h-0 flex-col items-center justify-center px-4 py-3 sm:px-6">
               <RobotAvatar />
-              <h2 className="mt-2 text-[24px] font-bold text-ink">你好，我是AI出题助手</h2>
+              <h2 className="mt-2 shrink-0 text-center text-xl font-bold text-ink">
+                {mode === 'data' ? '你好，我是AI数据助手' : '你好，我是AI出题助手'}
+              </h2>
+              {showExamples && (
+                <section aria-label={mode === 'data' ? '数据管理提示词示例' : '出题提示词示例'} className="mt-4 w-full max-w-[600px] shrink-0">
+                  <div className="grid grid-cols-2 gap-2">
+                    {examples.map(example => (
+                      <button
+                        key={example.title}
+                        type="button"
+                        title={example.prompt}
+                        disabled={interactionBusy || chatPauseStatus !== null || checkingChatStatus}
+                        onClick={() => {
+                          setInputDraft(example.prompt)
+                          inputRef.current?.focus()
+                        }}
+                        className="group min-w-0 rounded-lg border border-line/70 bg-page/60 px-3 py-2 text-left transition-colors enabled:hover:border-primary/40 enabled:hover:bg-primary-weak focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-default"
+                      >
+                        <span className="block truncate text-xs font-medium leading-5 text-ink-2 group-hover:text-primary group-disabled:text-ink-2">{example.title}</span>
+                        <span className="block truncate text-xs leading-5 text-ink-3">{example.prompt}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
             </div>
           ) : (
             <div className="mx-auto flex w-full max-w-[980px] flex-col gap-4 px-6 py-6">
@@ -299,7 +341,7 @@ export default function GenerateTab() {
           )}
       </div>
       </div>
-      <ChatInput />
+      <ChatInput inputRef={inputRef} />
 
       {/* 拖拽上传遮罩 */}
       {dragOver && !questionRevision && !sessionLoading && (

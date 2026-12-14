@@ -16,7 +16,10 @@ from app.db import SessionLocal
 from app.schemas.question import QuestionRequest
 from app.services.generation import require_material, validate_resources
 from app.services.rag import llm, material_retrieval, pdf_context, sdk_runtime
-from app.services.rag.chat_attachment_context import AttachmentContext, attachment_reference_section
+from app.services.rag.chat_attachment_context import (
+    AttachmentContext, attachment_reference_section, declines_all_attachments,
+    search_authorized_attachments,
+)
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag.prompts import QUESTION_PLANNING_SYSTEM
 from app.services.rag.skills import ChatContext
@@ -37,6 +40,50 @@ class _MaterialSearchUnavailable(TypedDict):
 async def request_questions(requirements: QuestionRequest) -> dict:
     """提交用户明确要求和自动计划；真实范围或硬要求冲突时窄澄清。"""
     return requirements.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+
+
+def attachment_search_tool(
+    ctx: ChatContext, references: Callable[[], dict[str, str]] | None = None,
+) -> FunctionTool | None:
+    """Bind search to the selected files and optionally to the planner's live handles."""
+    context = ctx.attachment_context
+    if (not isinstance(context, AttachmentContext) or declines_all_attachments(ctx.message)
+            or not (context.selected_ids or context.fresh_reads or context.carried_reads)):
+        return None
+    session_id, user_id = ctx.session.id, ctx.user.id
+
+    def check() -> None:
+        if ctx.cancel_check():
+            raise ChatCanceled()
+        if ctx.check_access:
+            ctx.check_access()
+
+    @function_tool(failure_error_function=None)
+    def search_attachments(
+        query: str, chapter: str | None = None, start_page: int | None = None,
+        end_page: int | None = None, start_block: int | None = None, count: int = 5,
+    ) -> dict:
+        """检索本轮授权附件，可按章节、页码或片段起点筛选，返回带出处的片段，最多八条。"""
+        check()
+        handles = references() if references else None
+        result = search_authorized_attachments(
+            session_id, user_id, context, query,
+            attachment_ids=list(handles) if handles is not None else None,
+            chapter=chapter, start_page=start_page, end_page=end_page,
+            start_block=start_block, count=count, cancel_check=check,
+        )
+        check()
+        if handles is not None and references is not None:
+            if handles != references():
+                return {"status": "unavailable", "reason": "scope_changed"}
+            items = result.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    item["reference_id"] = handles[item.pop("attachment_id")]
+                    item["read"].pop("attachment_id", None)
+        return result
+
+    return search_attachments
 
 
 def material_tools(
@@ -114,11 +161,21 @@ def material_tools(
     def read_chat_attachment() -> str:
         """读取当前用户在本轮授权使用的会话附件摘录。"""
         check_run()
-        load_scope()
+        if ctx.check_access:
+            ctx.check_access()
         content = ctx.attachment_context
         return content.text if isinstance(content, AttachmentContext) else content
 
-    return [document_sources, search_material, read_chat_attachment]
+    tools: list[FunctionTool] = []
+    if ctx.session.bank_id and ctx.session.document_id:
+        tools.extend([document_sources, search_material])
+    context = ctx.attachment_context
+    text = context.text if isinstance(context, AttachmentContext) else context
+    if text.strip() and not declines_all_attachments(ctx.message):
+        tools.append(read_chat_attachment)
+    if search := attachment_search_tool(ctx):
+        tools.append(search)
+    return tools
 
 
 def plan_turn(ctx: ChatContext, mode: str) -> dict:
@@ -138,8 +195,10 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     from app.services.rag.chat_flow import _with_document_scope
     from app.services.rag.slots import merge_slots
 
+    if declines_all_attachments(ctx.message):
+        ctx = replace(ctx, attachment_context=AttachmentContext(), images=[], image_filenames=())
     retry_scope = None
-    if ctx.restoring_pdf_evidence and ctx.pdf_evidence:
+    if ctx.session.document_id and ctx.restoring_pdf_evidence and ctx.pdf_evidence:
         retry_scope = pdf_context.restored_scope(material_retrieval.pin_material(
             *require_material(ctx.session), user_id=ctx.user.id,
         ), ctx.pdf_evidence)
@@ -152,7 +211,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     except ValueError as exc:
         migration_error = str(exc)
     pinned = material_retrieval.MaterialScope(
-        *require_material(ctx.session),
+        ctx.session.bank_id or "", ctx.session.document_id or "",
         facts.get("original_version"), facts.get("simplified_version"),
     )
     restoring_previous = isinstance(prepare_planning_state(ctx.slot_state).get("question_plan"), dict)
@@ -161,7 +220,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
     started_new = False
 
     def material_context() -> dict:
-        if facts.get("catalog_complete"):
+        if not pinned.document_id or facts.get("catalog_complete"):
             return facts
         titles = {row["title"] for row in facts.get("catalog", [])}
         hints = chapter_material.chapter_reading_hints(pinned, titles)
@@ -175,7 +234,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
         facts.clear()
         facts.update(prepare_planning_context(ctx, force_catalog=True))
         pinned = material_retrieval.MaterialScope(
-            *require_material(ctx.session),
+            ctx.session.bank_id or "", ctx.session.document_id or "",
             facts.get("original_version"), facts.get("simplified_version"),
         )
         sources.reset(pinned, facts)
@@ -214,7 +273,7 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
             if had_legacy:
                 payload["_legacy_requirements_migrated"] = True
             scoped, _reference = _with_document_scope(
-                state, ctx.message, require_material(ctx.session)[1], ctx.attachment_context,
+                state, ctx.message, ctx.session.document_id or "", ctx.attachment_context,
                 replace_scope=bool(
                     state.get("scope") and state["scope"] != ctx.slot_state.get("scope")
                 ),
@@ -318,7 +377,15 @@ def plan_turn(ctx: ChatContext, mode: str) -> dict:
                     "instruction": "保留用户硬要求，仅修正自动计划后再次提交。"}
 
     instruction = QUESTION_PLANNING_SYSTEM
+    if not pinned.document_id:
+        instruction += "\n本轮仅使用会话附件及图片。不要要求选择教材，不得编造未读材料。"
     tools = [*sources.tools(), request_questions]
+    if any(tool.name == "search_attachments" for tool in tools):
+        instruction += (
+            "\n附件摘录不足时用 search_attachments 按关键词、章节或页码检索。"
+            "用返回的 reference_id 和 read.start_block 作为 read_source 的引用和起始段号，"
+            "按 read.start_offset 续读。未命中或提取截断时不要推断原件没有相关内容。"
+        )
     final = [request_questions.name]
 
     from app.services.rag.memory import ConversationHistory, bind_conversation_input

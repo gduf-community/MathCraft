@@ -81,8 +81,8 @@ class PlanningSources:
         pdf_context.set_scope(scope)
 
     def _bind(self, scope: MaterialScope, facts: dict) -> None:
-        if (scope.bank_id, scope.document_id) != (self.ctx.session.bank_id,
-                                                   self.ctx.session.document_id):
+        if (scope.bank_id, scope.document_id) != (self.ctx.session.bank_id or "",
+                                                   self.ctx.session.document_id or ""):
             raise ValueError("教材不属于当前会话")
         self.scope = scope
         self.book = _Book(scope, dict(facts), self._check)
@@ -91,6 +91,9 @@ class PlanningSources:
         self.entries = [{"reference_id": self.root, "kind": "textbook", "title": self.ctx.doc_name,
                          "original_version": scope.original_version,
                          "simplified_version": scope.simplified_version}]
+        if not scope.document_id:
+            self.entries.clear()
+            self.refs.clear()
         context = self.ctx.attachment_context
         if declines_all_attachments(self.ctx.message):
             return
@@ -266,7 +269,10 @@ class PlanningSources:
             with self.lock:
                 book = self.book
                 ref = self.refs.get(reference_id)
-            self._authorize(book.scope)
+            if ref and ref.kind == "attachment":
+                self._check()
+            else:
+                self._authorize(book.scope)
             if ref is None:
                 return {"status": "unavailable", "reason": "unknown_reference"}
             if not 1 <= limit <= 80 or start_paragraph is not None and start_paragraph < 1:
@@ -278,6 +284,8 @@ class PlanningSources:
 
         if mode == "text":
             return await asyncio.to_thread(read_text)
+        if not self.scope.document_id:
+            return {"status": "unavailable", "reason": "pdf_reference_unavailable"}
         with self.lock:
             scope, root = self.scope, self.root
             ref = self.refs.get(reference_id)
@@ -339,5 +347,7 @@ class PlanningSources:
 
     def tools(self) -> list[FunctionTool]:
         """Expose the planner's two evidence tools with stable bindings across reset."""
+        if not self.scope.document_id:
+            return [function_tool(self.read_source, failure_error_function=None)]
         return [function_tool(self.search_material, failure_error_function=None),
                 function_tool(self.read_source, failure_error_function=None)]

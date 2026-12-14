@@ -11,6 +11,7 @@ from app.models import Favorite, FavoriteGroup, Paper, PaperAttempt, Question, S
 from app.models import StudySpace, User
 from app.models.base import as_utc
 from app.schemas.question import Difficulty, normalize_difficulty
+from app.services.generation import personal_question_access
 
 
 def target_version(row: Favorite | Paper) -> str:
@@ -112,7 +113,8 @@ def collect_rows(
         q = (db.query(Favorite, Question, FavoriteGroup)
              .join(Question, Favorite.question_id == Question.id)
              .join(FavoriteGroup, Favorite.group_id == FavoriteGroup.id)
-             .filter(Favorite.user_id == user.id, FavoriteGroup.user_id == user.id)
+             .filter(Favorite.user_id == user.id, FavoriteGroup.user_id == user.id,
+                     personal_question_access(user.id))
              .order_by(Favorite.created_at.desc(), Favorite.id).populate_existing())
         if record_ids is not None:
             q = q.filter(Favorite.id.in_(record_ids))

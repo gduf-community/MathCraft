@@ -415,12 +415,12 @@ def test_qa_first_model_call_contains_both_sources_and_answers_directly(
     response = client.post(
         f"/api/chat/sessions/{session_id}/messages", headers=teacher,
         files={"files": ("讲义.md", b"The slope at x=2 is 4.", "text/markdown")},
-        data={"payload": json.dumps({"request_id": str(uuid4()), "message": "讲解导数", "mode": "qa"})},
+        data={"payload": json.dumps({"request_id": str(uuid4()), "message": "结合教材和附件讲解导数", "mode": "qa"})},
     )
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "由教材与讲义可知，斜率为 4。"
     call = next(call for call in sdk_model.calls if "answer_from_material" in call.tools)
-    assert set(call.tools) == MATERIAL_TOOLS | {"answer_from_material"}
+    assert set(call.tools) == MATERIAL_TOOLS | {"answer_from_material", "search_attachments"}
     prompt = call.input[-1]["content"]
     assert "切线斜率等于导数。" in prompt and "The slope at x=2 is 4." in prompt
 

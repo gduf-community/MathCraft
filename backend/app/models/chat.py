@@ -75,6 +75,9 @@ class ChatMessage(Base):
     chapter_delivery_json: Mapped[str | None] = mapped_column(Text)
     mode: Mapped[str | None] = mapped_column(String(16))
     data_receipt_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    attachment_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false(),
+    )
     context_included: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=true(),
     )

@@ -768,3 +768,83 @@ def test_new_task_reloads_existing_plan_material_outside_event_loop(monkeypatch)
     monkeypatch.setattr(sdk_tools.sdk_runtime, "run_agent", run)
     result = sdk_tools.plan_turn(ctx, "generate")
     assert result["planning_material"]["original_version"] == "fresh"
+
+
+def test_attachment_chapter_plan_rechecks_material_without_textbook(monkeypatch):
+    from app.services.question_planning import bind_requested_chapters
+    from app.services.rag import chapter_material, material_retrieval
+    from app.services.rag.attachment_generation import generation_attachment_context
+    from app.services.rag.chat_attachment_context import AttachmentContext
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("附件规划不应访问教材")
+
+    monkeypatch.setattr(material_retrieval, "pin_material", forbidden)
+    monkeypatch.setattr(chapter_material, "load_snapshot", forbidden)
+    text = "# 第一章 函数\n一次函数的斜率为二。\n# 第二章 导数\n常数函数的导数为零。\n# 第三章 空章"
+    ctx = SimpleNamespace(
+        session=SimpleNamespace(bank_id=None, document_id=None), message="按第二章出题",
+        cancel_check=lambda: False, check_access=lambda: None, slot_state={},
+        attachment_context=AttachmentContext(text=text, fresh_text=text),
+    )
+    facts = prepare_planning_context(ctx, force_catalog=True)
+    assert [row["title"] for row in facts["catalog"]] == ["第一章 函数", "第二章 导数"]
+    req = bind_requested_chapters(QuestionRequirements(total_count=1), facts)
+    assert [chapter.title for chapter in req.chapters] == ["第二章 导数"]
+    plan = QuestionPlan(
+        requirements=req, reason="按指定章节出题", allocations=[QuestionAllocation(
+            target_chapter=req.chapters[0], type=QuestionType.blank, difficulty=Difficulty.mid,
+            count=1,
+        )],
+    )
+    state = {"question_requirements": req.model_dump(mode="json")}
+    frozen = finalize_plan(state, plan, facts)
+    params, _ = params_from_plan({"question_plan": frozen.model_dump()}, None, None)
+    assert (params.kb_id, params.doc_id) == ("", "")
+    scoped = params.model_copy(update={"target_chapter": req.chapters[0]})
+    selected = generation_attachment_context(scoped, text)
+    assert "常数函数" in selected and "斜率" not in selected
+    ctx.attachment_context = AttachmentContext(text=text, carried_reads=())
+    assert prepare_planning_context(ctx)["catalog"] == facts["catalog"]
+    ctx.attachment_context = text.replace("常数函数", "常量函数")
+    with pytest.raises(ValueError):
+        finalize_plan(state, frozen, prepare_planning_context(ctx))
+
+
+def test_attachment_continuation_requires_owned_null_binding_and_unchanged_material():
+    from unittest.mock import Mock
+
+    from app.schemas.question import GenerateParams
+    from app.services.question_turn import (
+        QuestionProgress, load_published_questions, record_published_questions,
+    )
+
+    params = GenerateParams(kb_id="", doc_id="", types=[], allowed_sources=["new"])
+    question = Question(id="saved", type=QuestionType.blank, stem="常数函数的导数为____。",
+                        source_mode="new", classification="innovative", answer="0", analysis="常数不变")
+    slots = {}
+    record_published_questions(slots, [question])
+    progress = QuestionProgress.model_validate(slots["question_progress"])
+    row = SimpleNamespace(
+        created_by="owner", bank_id=None, document_id=None, batch_id="batch", type="blank",
+        score=question.score, difficulty=question.difficulty, stem=question.stem, options_json="[]",
+        answer=question.answer, analysis=question.analysis, knowledge_point="", source_mode="new",
+        classification="innovative", provenance_json=None, target_chapter_json=None,
+    )
+    batch = SimpleNamespace(user_id="owner", bank_id=None, document_id=None)
+
+    def restore(same=True):
+        db = Mock()
+        db.get.side_effect = [row, batch]
+        return load_published_questions(
+            db, "owner", params, progress, same_attachment_material=same,
+            attachment_context="常数函数的导数为零。",
+        )
+
+    assert restore() == [question]
+    assert not restore(False)
+    batch.user_id = "other"
+    assert not restore()
+    batch.user_id = "owner"
+    row.document_id = "doc"
+    assert not restore()

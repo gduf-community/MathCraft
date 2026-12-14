@@ -23,6 +23,7 @@ export interface ChatSession {
 
 export type ChatSessionCreateBody =
   | { mode: 'data' }
+  | { mode: Exclude<ChatMode, 'data'>; source: 'attachment' }
   | { bank_id: string; document_id: string; mode?: Exclude<ChatMode, 'data'> }
 
 /** 历史会话列表项：标题取首条用户消息，按账号隔离 */

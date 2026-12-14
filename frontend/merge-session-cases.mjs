@@ -146,8 +146,8 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
         stem:'合成题', options:[], answer:'A', analysis:'原解析'}
       const original = {version:0, has_draft:false, question}
       const draft = {version:1, has_draft:true, question:{...question, analysis:'更新解析'}}
-      h.backend.getChatSession = () => ({mode:'generate', messages:[], revision:original})
-      await window.mergeApp.openSession({id:'revision-A', bankId:'bank-A', docId:'doc-bank-A'})
+      h.backend.getChatSession = () => ({mode:'generate', bank_id:null, document_id:null, messages:[], revision:original})
+      await window.mergeApp.openSession({id:'revision-A', bankId:'', docId:''})
       h.backend.sendChatMessage = () => { throw new TypeError('连接中断') }
       h.held.getChatTurn = true
       h.recoveredReply = h.chatReply({revision:draft})
@@ -553,6 +553,29 @@ export async function runChatHistoryCases({ providerCase, selectBank, settleRend
     assert.equal(await page.evaluate(() => window.mergeApp.messages.some(m => m.text === '已完成该轮')), true)
     assert.equal(await page.evaluate(() => window.mergeHarness.calls
       .some(call => call.name === 'batchDeleteQuestions' && call.args[0].includes('late-question'))), true)
+  })
+
+  await providerCase('attachment source pause and history discard revoked document binding', async page => {
+    await page.evaluate(() => {
+      const h = window.mergeHarness
+      h.backend.getChatSession = () => ({mode:'qa', bank_id:null, document_id:null, messages:[
+        {role:'user', id:'file', text:'', attachments:[{id:'a', filename:'source.md', kind:'document'}]},
+      ]})
+      h.backend.latestBatch = () => ({batch_id:'other', questions:[{id:'unrelated'}]})
+      h.calls = []
+      sessionStorage.setItem('mathcraft:chat-pause:A', JSON.stringify({requestId:'r', sessionId:'mixed',
+        bankId:'revoked', docId:'old'}))
+      h.generation++
+      window.remountMerge()
+    })
+    await page.waitForFunction(() => window.mergeApp.activeSessionId === 'mixed' && !window.mergeApp.botThinking)
+    assert.deepEqual(await page.evaluate(() => [window.mergeApp.selectedKbId, window.mergeApp.selectedDocId,
+      window.mergeApp.questions.length, window.mergeHarness.calls.filter(c => c.name === 'latestBatch').length]), ['', '', 0, 1])
+    await page.evaluate(() => window.mergeApp.openSession({id:'mixed', bankId:'revoked', docId:'old'}))
+    await page.evaluate(() => window.mergeApp.sendChat('继续答疑'))
+    assert.deepEqual(await page.evaluate(() => window.mergeHarness.calls.filter(c =>
+      ['listDocuments','createChatSession','sendChatMessage'].includes(c.name)).map(c => [c.name,c.args[0]])),
+    [['sendChatMessage','mixed']])
   })
 
   await providerCase('failed pause stays locked and refresh continues the original request', async page => {

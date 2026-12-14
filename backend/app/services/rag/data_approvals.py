@@ -15,6 +15,7 @@ from app.schemas.api import (
     ChatApprovalReceipt, ChatConfirmResponse, ChatOperationPreview, ChatOperationTarget,
 )
 from app.services import cache
+from app.services.generation import personal_question_access
 from app.services.rag.data_rows import target_version as record_version
 
 CONFIRM_TTL_SECONDS = 300
@@ -92,6 +93,7 @@ def snapshot_target(
         Question, Favorite.question_id == Question.id,
     ).join(FavoriteGroup, Favorite.group_id == FavoriteGroup.id).where(
         Favorite.id == target_id, Favorite.user_id == user_id, FavoriteGroup.user_id == user_id,
+        personal_question_access(user_id),
     ).execution_options(populate_existing=True)).one_or_none()
     if row is None:
         raise AppError("DATA_TARGET_CONFLICT", "收藏已变化或不可访问，请重新查询并预览", 409)

@@ -1,4 +1,5 @@
 """按已确认的产品模式分发到出题、知识答疑或数据管理工作流；兼容旧创新会话。"""
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Callable
@@ -9,7 +10,6 @@ from app.models import ChatSession, User
 from app.models.bank import RetrievalSource
 from app.models.ops_run import RunErrorCode
 from app.schemas.question import ExistingQuestion, GenerateParams, OriginalShortageChoice
-from app.services.generation import require_material
 from app.services.generation_cancellation import GenerationCanceled, run_checked
 from app.services.rag.chat_attachment_context import AttachmentContext, declines_all_attachments
 from app.services.rag.chat_flow import ChatCanceled, confirms_knowledge_only, repeats_source_prompt
@@ -64,7 +64,7 @@ def run_generate(ctx: ChatContext) -> dict:
     from app.services.rag.chat_flow import handle_chat
 
     return handle_chat(
-        *require_material(ctx.session),
+        ctx.session.bank_id or "", ctx.session.document_id or "",
         ctx.doc_name,
         ctx.message,
         ctx.history,
@@ -91,7 +91,7 @@ def run_creative(ctx: ChatContext) -> dict:
     from app.services.rag.chat_flow import handle_creative
 
     return handle_creative(
-        *require_material(ctx.session),
+        ctx.session.bank_id or "", ctx.session.document_id or "",
         ctx.doc_name,
         ctx.message,
         ctx.history,
@@ -132,18 +132,18 @@ def run_qa(ctx: ChatContext) -> dict:
     try:
         check()
         scope = material_retrieval.pin_material(
-            *require_material(ctx.session), user_id=ctx.user.id,
-        )
-        if ctx.restoring_pdf_evidence:
+            ctx.session.bank_id, ctx.session.document_id, user_id=ctx.user.id,
+        ) if ctx.session.bank_id and ctx.session.document_id else None
+        if scope and ctx.restoring_pdf_evidence:
             scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
-        with pdf_context.use_material(
+        with (pdf_context.use_material(
             scope, ctx.user.id, check,
             saved=ctx.pdf_evidence if ctx.restoring_pdf_evidence else [],
             on_change=ctx.on_pdf_evidence,
-        ):
+        ) if scope else nullcontext()):
             reply = run_checked(
                 check, answer_question,
-                *require_material(ctx.session), ctx.message,
+                ctx.session.bank_id or "", ctx.session.document_id or "", ctx.message,
                 ctx.history, api_key=ctx.api_key, progress_cb=ctx.progress_cb,
                 mode="qa", doc_name=ctx.doc_name, cancel_check=check,
                 images=ctx.images, attachment_context=attachment_context,

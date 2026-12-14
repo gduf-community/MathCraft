@@ -46,6 +46,12 @@ from app.services.generation_cancellation import (
 from app.services.question_dedup import QuestionKey, normalize_stem, question_key
 from app.services.question_template import make_equation_variant, verified_template
 from app.services.rag import llm, retrieval, sdk_runtime
+from app.services.rag.attachment_generation import (
+    attachment_only,
+    attachment_provenance,
+    generation_attachment_context,
+    generation_attachment_exercises,
+)
 from app.services.rag.chat_attachment_context import attachment_reference_section
 from app.services.rag.original_source import (
     SourceExercise,
@@ -193,6 +199,8 @@ class QuestionWithParent(Question):
 
 def is_pinned_original(provenance: QuestionProvenance | None, params: GenerateParams) -> bool:
     """Match validated original material to the execution's document and source version."""
+    if attachment_only(params):
+        return attachment_provenance(provenance)
     version = original_source_version(params)
     return bool(provenance and provenance.source_role == "original"
                 and provenance.document_id == params.doc_id
@@ -201,6 +209,8 @@ def is_pinned_original(provenance: QuestionProvenance | None, params: GeneratePa
 
 def is_pinned_summary(provenance: QuestionProvenance | None, params: GenerateParams) -> bool:
     """Match a simplified parent to its published document version and chunks."""
+    if attachment_only(params):
+        return False
     return bool(provenance and provenance.source_role == "simplified" and provenance.chunk_ids
                 and provenance.document_id == params.doc_id and params.simplified_version
                 and (provenance.source_version or "legacy") == params.simplified_version)
@@ -896,7 +906,10 @@ def _gen_for_type(
         )
     )
     hits = []
-    if params.target_chapter is not None:
+    independent = attachment_only(params)
+    if independent:
+        attachment_context = generation_attachment_context(params, attachment_context)
+    elif params.target_chapter is not None:
         if chapter_retrieve_fn is not None:
             hits = run_checked(cancel_check, chapter_retrieve_fn, params, " ".join(query_parts))
     elif retrieve_fn is not None or params.simplified_version or not params.source_version:
@@ -937,7 +950,9 @@ def _gen_for_type(
                     passages = chapter_knowledge_passages(hit["text"])
                     if passages:
                         hits.append({**hit, "text": "\n\n".join(passages), "section": scope or ""})
-        if scope and params.target_chapter is None:
+        if independent:
+            scope_fallback = False
+        elif scope and params.target_chapter is None:
             scope_fallback = not params.permits_knowledge_fallback or names_knowledge_point(scope)
         elif (scope and params.target_chapter and scope == params.target_chapter.title
               and params.permits_knowledge_fallback and any(hit.get("chapter_body") for hit in retrieved)):
@@ -1098,7 +1113,14 @@ def _read_exercises(
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
     source: RetrievalSource = "original",
+    attachment_context: str = "",
 ) -> tuple[bool, list[SourceExercise]]:
+    if attachment_only(params):
+        check_cancellation(cancel_check)
+        return (
+            bool(generation_attachment_context(params, attachment_context)),
+            generation_attachment_exercises(params, attachment_context) if source == "original" else [],
+        )
     version = original_source_version(params) if source == "original" else params.simplified_version
     if version is None and (params.source_version or params.simplified_version):
         return False, []
@@ -1132,9 +1154,11 @@ def _original_questions(
     retrieve_fn: RetrieveFn | None, cancel_check: Callable[[], None] | None,
     *,
     chapter_original_blocks_fn: ChapterOriginalBlocksFn | None = None,
+    attachment_context: str = "",
 ) -> OriginalCandidates:
     has_source, exercises = _read_exercises(
         params, scope, retrieve_fn, cancel_check, chapter_original_blocks_fn=chapter_original_blocks_fn,
+        attachment_context=attachment_context,
     )
     excluded_stems = {normalize_stem(stem) for stem in existing_stems}
     excluded_questions = {refill_candidate_key(q) for q in params.existing_questions}
@@ -1158,6 +1182,8 @@ def _original_questions(
             knowledgePoint=scope, classification="original", provenance=provenance,
             target_chapter=params.target_chapter,
         )
+        if attachment_only(params):
+            candidate = QuestionWithParent.from_parent(candidate, exercise)
         questions.source_ids.add(identity)
         if (normalize_stem(candidate.stem) in excluded_stems
                 or refill_candidate_key(candidate) in excluded_questions):
@@ -1192,8 +1218,32 @@ def chapter_evidence_matches(
     original_blocks: ChapterOriginalBlocksFn | None,
     *, parent: SourceExercise | None = None,
     cancel_check: Callable[[], None] | None = None,
+    attachment_context: str = "",
 ) -> bool:
     """Verify the full original or parent against exercises in cropped chapter material."""
+    if attachment_only(params):
+        if question.target_chapter != params.target_chapter:
+            return False
+        if not generation_attachment_context(params, attachment_context):
+            return False
+        if question.provenance is None:
+            return (question.classification == "innovative" and parent is None
+                    and not params.require_parent
+                    and (params.allow_knowledge_only or params.permits_knowledge_fallback))
+        exercises = generation_attachment_exercises(params, attachment_context)
+        if parent is None and question.classification != "original":
+            parent = next((item for item in exercises
+                           if item.item.provenance == question.provenance), None)
+        return any(
+            exercise.item.provenance == question.provenance and (
+                matches_original(question, exercise) if question.classification == "original"
+                else parent is not None
+                and parent.item.provenance == exercise.item.provenance
+                and parent.kind == exercise.kind
+                and source_text(parent.stem) == source_text(exercise.stem)
+                and parent.options == exercise.options
+            ) for exercise in exercises
+        )
     if params.target_chapter is None:
         return True
     if question.target_chapter != params.target_chapter or original_blocks is None:
@@ -1229,6 +1279,8 @@ def verified_chapter_attachment(
     cancel_check: Callable[[], None] | None = None,
 ) -> str:
     """Map attachment exercises to verified chapter exercises before using their material."""
+    if attachment_only(params):
+        return generation_attachment_context(params, context)
     if not context or params.target_chapter is None:
         return context
     has_source, exercises = _read_exercises(
@@ -1289,6 +1341,10 @@ def generate_questions(
     from app.services.run_events import TracingThreadPoolExecutor as ThreadPoolExecutor
 
     check_cancellation(cancel_check)
+    independent = attachment_only(params)
+    if independent and not generation_attachment_context(params, attachment_context):
+        if params.source_mode != "original":
+            raise ValueError("附件中没有可用于当前范围的材料，请补充附件或对应章节正文")
     if progress_cb:
         progress_cb(0, "准备生成题目")
     check_cancellation(cancel_check)
@@ -1298,6 +1354,7 @@ def generate_questions(
             params, doc_name, scope or params.scope, avoid_base, original_retrieve_fn or retrieve_fn,
             cancel_check,
             chapter_original_blocks_fn=chapter_original_blocks_fn,
+            attachment_context=attachment_context,
         )
         if progress_cb:
             progress_cb(100, f"已提取 {len(originals)} 道可核对的原题")
@@ -1309,9 +1366,11 @@ def generate_questions(
     chapter_new = params.target_chapter is not None and params.source_mode == "new"
     if params.source_mode == "new" and not directive:
         directive = CREATIVE_SYSTEM_EXTRA
-    if knowledge_only or (params.variants_only and params.target_chapter is None):
+    if not independent and (knowledge_only or (
+        params.variants_only and params.target_chapter is None
+    )):
         attachment_context = ""
-    elif params.target_chapter is not None:
+    elif not independent and params.target_chapter is not None:
         try:
             attachment_context = verified_chapter_attachment(
                 params, attachment_context, chapter_original_blocks_fn, cancel_check,
@@ -1325,15 +1384,17 @@ def generate_questions(
         has_source, exercises = _read_exercises(
             params, scope, original_retrieve_fn or retrieve_fn, cancel_check,
             chapter_original_blocks_fn=chapter_original_blocks_fn,
+            attachment_context=attachment_context,
         )
         parents = [item for item in exercises if item.item.reason is None]
         if chapter_new or params.variants_only:
             parents = [item for item in parents if is_pinned_original(item.item.provenance, params)]
-        elif params.target_chapter is None:
+        elif params.target_chapter is None and not independent:
             parents = [*attachment_exercises(attachment_context), *parents]
         kinds = {parent.kind for parent in parents}
         missing_kinds = {group.type for group in params.types} - kinds
-        if missing_kinds and params.simplified_version and not (params.variants_only or knowledge_only):
+        if (not independent and missing_kinds and params.simplified_version
+                and not (params.variants_only or knowledge_only)):
             _, summaries = _read_exercises(
                 params, scope, retrieve_fn, cancel_check, source="simplified",
                 chapter_original_blocks_fn=chapter_original_blocks_fn,
@@ -1348,7 +1409,11 @@ def generate_questions(
             missing_parent = (not parents if params.source_mode == "new" and not chapter_new else
                               any(group.type not in kinds for group in params.types))
             if missing_parent:
-                raise ParentRequired(scope, original_unavailable=not has_source)
+                raise ParentRequired(
+                    scope, original_unavailable=not has_source,
+                    message="附件中没有可核验的完整母题，请补充母题或明确同意按知识点创新。"
+                    if independent else None,
+                )
 
     weights = [max(1, tc.count) for tc in params.types]
     total_weight = sum(weights)
@@ -1384,7 +1449,8 @@ def generate_questions(
                 "source_mode": "new", "allow_knowledge_only": True,
             })
             group_parents = []
-            group_context = ""
+            if not independent:
+                group_context = ""
             if params.source_mode != "new":
                 group_directive = CREATIVE_SYSTEM_EXTRA + "\n" + directive
         difficulty = (tc.difficulty or params.difficulty).value

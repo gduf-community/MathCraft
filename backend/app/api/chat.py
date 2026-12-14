@@ -1,6 +1,7 @@
 """对话出题：SQL 保存完整会话与运行状态，取消和最终提交按 run_id 隔离。"""
 import json
 import logging
+import re
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -55,7 +56,9 @@ from app.services.run_events import (
     bind_run_id, mark_run_error, record_question_delivery, trace_run,
 )
 from app.services.rag import chat_flow, question_revision
-from app.services.rag.chat_attachment_context import resolve_attachment_context
+from app.services.rag.chat_attachment_context import (
+    AttachmentContext, declines_all_attachments, resolve_attachment_context, select_turn_files,
+)
 from app.services.rag.chat_flow import ChatCanceled
 from app.services.rag import data_approvals
 from app.services.rag.conversation_context import ConversationContextManager
@@ -87,6 +90,8 @@ class _TurnState:
     mode: str
     auth_version: int
     sid: str
+    attachment_only: bool = False
+    selected_files: tuple[str, ...] = ()
     preserve_session_state: bool = False
     mode_suggestion: "_ModeSuggestion | None" = None
     continuing_mode_suggestion: bool = False
@@ -138,19 +143,29 @@ def _turn_mode(session: ChatSession, body: ChatMessageMetadata | None) -> str:
     return _normalize_stored_mode(session.mode)
 
 
+def _has_files(db: Session, session: ChatSession) -> bool:
+    return db.scalar(select(ChatAttachment.id).where(
+        ChatAttachment.session_id == session.id,
+    ).limit(1)) is not None
+
+
+def _private_messages():
+    return or_(ChatMessage.mode == "data", ChatMessage.attachment_only.is_(True))
+
+
 def _validate_turn(db: Session, session: ChatSession, mode: str) -> Document | None:
-    if mode == "data" and session.question_revision_json is None:
+    if not session.bank_id or (mode == "data" and session.question_revision_json is None):
         return None
     return generation.validate_resources(db, session.user_id, *generation.require_material(session))
 
 
 def _history_document(db: Session, session: ChatSession) -> Document | None:
-    if session.bank_id is None and session.mode == "data":
+    if session.bank_id is None:
         return None
     try:
         return _validate_turn(db, session, DEFAULT_MODE)
     except AppError as exc:
-        if session.mode == "data" and (exc.status_code in (403, 404, 409)
+        if (session.mode == "data" or _has_files(db, session)) and (exc.status_code in (403, 404, 409)
                                        or exc.code == "DOCUMENT_NOT_READY"):
             return None
         raise
@@ -170,7 +185,7 @@ def list_sessions(
             if chat_question_revision.read_state(db, session, user, history=True) is None:
                 doc = _history_document(db, session)
             else:
-                doc = db.get(Document, session.document_id)
+                doc = db.get(Document, session.document_id) if session.document_id else None
         except AppError as exc:
             if exc.status_code in (403, 404, 409) or exc.code == "DOCUMENT_NOT_READY":
                 continue
@@ -178,15 +193,16 @@ def list_sessions(
         first_query = db.query(ChatMessage).filter(
             ChatMessage.session_id == session.id, ChatMessage.role == "user",
         )
-        if doc is None:
-            first_query = first_query.filter(ChatMessage.mode == "data")
+        if doc is None and session.bank_id:
+            first_query = first_query.filter(_private_messages())
         first = first_query.order_by(
             ChatMessage.created_at, ChatMessage.id,
         ).first()
         title = (first.content if first else "").strip().replace("\n", " ")[:24]
         items.append({
             "session_id": session.id, "title": title or (doc.name if doc else "未命名对话"),
-            "bank_id": session.bank_id, "document_id": session.document_id,
+            "bank_id": session.bank_id if doc or session.mode == "data" else None,
+            "document_id": session.document_id if doc or session.mode == "data" else None,
             "document_name": doc.name if doc else None,
             "last_message_at": session.last_message_at, "created_at": session.created_at,
             "mode": _normalize_stored_mode(session.mode),
@@ -284,7 +300,7 @@ def _begin_run(
     if retry_input is not None and retry_input.body.original_shortage_confirmation is not None:
         _check_original_shortage_confirmation(db, s, retry_input.body)
     effective_body = retry_input.body if retry_input else body
-    if request_id is None or not s.bank_id:
+    if request_id is None and not _has_files(db, s):
         _validate_turn(db, s, _turn_mode(s, effective_body))
     s.run_id = new_id("run")
     s.run_status = "running"
@@ -504,15 +520,18 @@ def _saved_questions(
     rows = db.execute(
         select(SavedQuestion, Document.name, Favorite)
         .select_from(SavedQuestion)
-        .join(Bank, Bank.id == SavedQuestion.bank_id)
-        .join(Document, (Document.id == SavedQuestion.document_id)
+        .outerjoin(Bank, Bank.id == SavedQuestion.bank_id)
+        .outerjoin(Document, (Document.id == SavedQuestion.document_id)
               & (Document.bank_id == Bank.id))
         .outerjoin(Favorite, (Favorite.question_id == SavedQuestion.id)
                    & (Favorite.user_id == s.user_id))
         .where(
             SavedQuestion.batch_id == batch_id, SavedQuestion.created_by == s.user_id,
-            SavedQuestion.bank_id == s.bank_id, SavedQuestion.document_id == s.document_id,
-            Bank.status == "active", Document.status != "deleting",
+            or_(
+                SavedQuestion.bank_id.is_(None) & SavedQuestion.document_id.is_(None),
+                (SavedQuestion.bank_id == s.bank_id) & (SavedQuestion.document_id == s.document_id)
+                & (Bank.status == "active") & (Document.status != "deleting"),
+            ),
         )
         .order_by(SavedQuestion.created_at, SavedQuestion.id)
     )
@@ -520,7 +539,7 @@ def _saved_questions(
         ChatSavedQuestion.model_validate(generation.question_to_api(
             question, starred=favorite is not None,
             favorite_group_id=favorite.group_id if favorite is not None else None,
-            doc_name=doc_name,
+            doc_name=doc_name or "会话附件",
         ))
         for question, doc_name, favorite in rows
     ]
@@ -577,7 +596,8 @@ def _stored_user_message(
 
 def _check_message_access(db: Session, s: ChatSession, user: User, message_id: str) -> None:
     message = db.get(ChatMessage, message_id)
-    if message is None or message.session_id != s.id or message.mode != "data":
+    if s.bank_id and (message is None or message.session_id != s.id
+                      or (message.mode != "data" and not message.attachment_only)):
         resolve_bank_access(db, user, generation.require_material(s)[0])
 
 
@@ -589,7 +609,12 @@ def _request_response(
         if request.status != "canceled" and request.result_json is not None else None
     )
     if result is not None:
-        if result.mode != "data" and chat_question_revision.read_state(db, s, user, history=True) is None:
+        if (s.bank_id and result.mode != "data"
+                and chat_question_revision.read_state(db, s, user, history=True) is None
+                and not db.scalar(select(ChatMessage.id).where(
+                    ChatMessage.session_id == s.id, ChatMessage.id == request.user_message_id,
+                    ChatMessage.attachment_only.is_(True),
+                ))):
             resolve_bank_access(db, user, generation.require_material(s)[0])
         if result.confirm:
             result.confirm = data_approvals.pending_preview(db, result.confirm.id, s.id, user.id)
@@ -633,7 +658,7 @@ def create_session(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """数据管理允许省略题库和文档，提供来源时校验访问权。"""
+    """数据管理和独立附件会话可省略教材，提交时复核实际材料。"""
     if body.bank_id is not None and body.document_id is not None:
         generation.validate_resources(db, user.id, body.bank_id, body.document_id)
     s = ChatSession(
@@ -788,7 +813,7 @@ def _public_slots(slots: dict) -> dict:
             if key not in (
                 _MODE_SUGGESTION, "source_conflict_message", "pending_question_batch",
                 "question_requirements", "question_plan", "question_progress", "_planning_context",
-                "legacy_chapter_plan",
+                "legacy_chapter_plan", "_selected_files", "_attachment_only",
                 "_pdf_evidence",
             )}
 
@@ -858,6 +883,7 @@ def get_session(
     db: Session = Depends(get_db),
 ):
     s = _get_session(session_id, user, db)
+    restricted = False
     revision = None
     message_order = (
         ChatMessage.created_at, case((ChatMessage.role == "user", 0), else_=1), ChatMessage.id,
@@ -880,19 +906,20 @@ def get_session(
         revision = chat_question_revision.read_state(db, s, user, history=True)
     else:
         query = db.query(ChatMessage).filter(ChatMessage.session_id == s.id)
-        if s.mode == "data":
-            if _history_document(db, s) is None:
-                query = query.filter(ChatMessage.mode == "data")
-        else:
-            resolve_bank_access(db, user, generation.require_material(s)[0])
+        restricted = bool(s.bank_id and _history_document(db, s) is None)
+        if restricted:
+            query = query.filter(_private_messages())
         messages = query.order_by(*message_order).all()
     attachments = _attachment_metadata(db, s.id)
     mode = _normalize_stored_mode(s.mode)
     slots = _read_slots(s)
+    if restricted and not slots.get("_attachment_only"):
+        slots = {}
     shortage = slots.get("original_shortage_pending")
     suggestion = _current_mode_suggestion(db, s, slots)
     return {
-        "session_id": s.id, "bank_id": s.bank_id, "document_id": s.document_id,
+        "session_id": s.id, "bank_id": None if restricted and mode != "data" else s.bank_id,
+        "document_id": None if restricted and mode != "data" else s.document_id,
         "mode": mode,
         "question_plan": _public_question_plan(slots),
         "original_shortage": shortage if product_mode(mode) == "generate" and isinstance(shortage, dict) else None,
@@ -1060,6 +1087,9 @@ def send_message(
             raise AppError("CHAT_REVISION_INVALID", "请提交修改指令、请求标识和草稿版本", 422)
     elif body.revision_version is not None:
         raise AppError("CHAT_REVISION_INVALID", "此会话未绑定待修改的题目", 422)
+    if (not s.bank_id and not revision and _turn_mode(s, body) != "data"
+            and not incoming.files and not body.images and not _has_files(db, s)):
+        raise AppError("DOCUMENT_REQUIRED", "请添加附件或选择知识库文档", 422)
     run_id = None
     request_error = None
     try:
@@ -1095,7 +1125,8 @@ def send_message(
 
 
 def _message_api_key(db: Session, s: ChatSession, user_id: str, mode: str) -> str:
-    _validate_turn(db, s, mode)
+    if not _has_files(db, s):
+        _validate_turn(db, s, mode)
     api_key = get_effective_deepseek_key(db, user_id)
     if not api_key:
         raise AppError(
@@ -1119,7 +1150,8 @@ def _lock_turn(
     session = db.get(ChatSession, session_id, populate_existing=True)
     if session is None:
         raise ChatCanceled
-    _validate_turn(db, session, mode)
+    if mode != "attachment":
+        _validate_turn(db, session, mode)
     return session
 
 
@@ -1138,7 +1170,7 @@ def _save_attachment_message(
     message_id = new_id("msg")
     _write_progress(session_id, run_id, 1, "正在提取附件")
     with chat_attachments.prepare_attachments(files, mineru_token, check_canceled) as prepared:
-        session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在收录附件", sid, mode)
+        session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在收录附件", sid, "attachment")
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
         if request is None or request.run_id != run_id:
             raise ChatCanceled
@@ -1204,7 +1236,7 @@ def _send_message(
         retry = db.get(ChatRequest, (session_id, str(body.request_id)))
         assert retry is not None and retry.input_json
         mode = _turn_mode(s, _AttachmentTurnInput.model_validate_json(retry.input_json).body)
-    source = (None, None) if mode == "data" else generation.require_material(s)
+    source = (None, None) if mode == "data" else (s.bank_id, s.document_id)
     run = GenerationRun(
         RunEntrypoint.CONVERSATION, user_id, *source, session_id=session_id,
     )
@@ -1213,7 +1245,7 @@ def _send_message(
             if _is_canceled(session_id, run_id):
                 raise ChatCanceled
             if api_key is None:
-                api_key = _message_api_key(db, s, user_id, mode)
+                api_key = _message_api_key(db, s, user_id, "data" if files or body.images else mode)
             message_id = None
             saved_input = None
             image_filenames: tuple[str, ...] = ()
@@ -1265,7 +1297,7 @@ def _resume_message(
     db: Session, session_id: str, user_id: str, auth_version: int, run_id: str,
     body: ChatMessageMetadata, suggestion: _ModeSuggestion, sid: str,
 ) -> tuple[ChatMessageMetadata, tuple[str, ...]]:
-    session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复原消息", sid, body.mode)
+    session = _lock_turn(db, session_id, user_id, auth_version, run_id, "正在恢复原消息", sid, "attachment")
     resumed = suggestion.body.model_copy(update={"mode": body.mode})
     if body.request_id is not None:
         request = db.get(ChatRequest, (session_id, str(body.request_id)))
@@ -1295,6 +1327,10 @@ def _run_message(
     stored_slots = _read_slots(s)
     slots = dict(retry_input.slot_state) if retry_input is not None else dict(stored_slots)
     slots.pop(_MODE_SUGGESTION, None)
+    stored_files = slots.get("_selected_files")
+    previous_files = tuple(item for item in stored_files if isinstance(item, str)) if isinstance(
+        stored_files, list,
+    ) else ()
     state = _TurnState(
         slots=normalize_difficulty_slots(slots), mode=_normalize_stored_mode(base_mode),
         auth_version=auth_version, sid=sid,
@@ -1305,11 +1341,10 @@ def _run_message(
 
     requested_mode = body.mode if "mode" in body.model_fields_set else state.mode
     doc = None
-    if requested_mode != "data":
-        _, source_id = generation.require_material(s)
-        doc = db.get(Document, source_id)
-        if doc is None:
-            raise AppError("DOCUMENT_NOT_FOUND", "文档不存在或已被删除", 404)
+    if requested_mode != "data" and s.bank_id:
+        doc = _history_document(db, s)
+        db.refresh(s)
+        db.refresh(user)
     doc_name = doc.name if doc else ""
     has_original = doc is not None and doc.original_version is not None
     qa_source = "original" if doc and has_original and not doc.simplified_version else "simplified"
@@ -1365,6 +1400,16 @@ def _run_message(
             "message": legacy_message, "images": legacy_images, "switch_only": False,
         })
     elif body.switch_only:
+        if state.mode != "data" and doc is None and not _has_files(db, s):
+            raise AppError("DOCUMENT_REQUIRED", "请添加可用附件或选择有权访问的教材", 422)
+        if state.mode != "data" and _has_files(db, s) and (
+            slots.get("_attachment_only") or doc is None
+        ):
+            state.attachment_only = True
+            if slots.get("_attachment_only"):
+                state.selected_files = previous_files
+            else:
+                state.slots = {}
         result = base_result(
             reply=(f"已切换到「{mode_label(state.mode)}」模式。"
                    + (f"{interrupted_stage}；请重新发送需求文字和图片。"
@@ -1380,7 +1425,64 @@ def _run_message(
         if _is_canceled(session_id, run_id):
             raise ChatCanceled
 
-    data_only = False
+    wants_files = state.mode == "data"
+    current_files = False
+    if state.mode != "data":
+        has_files = _has_files(db, s)
+        current_files = bool(user_message_id and db.scalar(select(ChatAttachment.id).where(
+            ChatAttachment.session_id == s.id, ChatAttachment.message_id == user_message_id,
+        ).limit(1)))
+        text = body.message
+        book = r"(?:教材|知识库|所选文档|选中.{0,2}文档)"
+        exclusive = r"(?:只|仅)(?:使用|用|按|根据|参考|依据|看|从|基于)?"
+        files_only = bool(re.search(
+            exclusive + r"(?:本轮|本次|我)?(?:附件|上传|截图|图片)|(?:不用|不要|忽略|排除|不参考|不使用).{0,3}" + book, text,
+        ))
+        excludes_screenshot = chat_flow.screenshot_reference(
+            text, current_images=bool(body.images),
+        ) == "exclude"
+        book_only = declines_all_attachments(text) or bool(re.search(exclusive + book, text))
+        if excludes_screenshot and not current_files and not re.search(r"附件|文档|上传", text):
+            book_only = True
+        wants_book = not files_only and bool(re.search(book, text))
+        explicit_files = bool(re.search(
+            r"附件|上传|截图|\.(?:pdf|docx|markdown|md|png|webp|jpe?g)(?![a-z0-9])", text, re.I,
+        ))
+        if doc and not current_files and previous_files and re.search(
+            r"(?:不要用|不用|忽略|排除)\s*附件", text,
+        ):
+            remaining, _ = select_turn_files(
+                session_id, user_id, user_message_id, text, previous_files,
+                include_history=True, exclude_images=excludes_screenshot,
+            )
+            if not remaining:
+                book_only = True
+        changed_scope = bool(re.search(r"改考|改为考|换成考", text))
+        wants_files = not book_only and (
+            current_files or bool(body.images) or files_only or explicit_files
+            or (not wants_book and (doc is None or (bool(previous_files) and not changed_scope)))
+        )
+        if wants_files and not has_files and (files_only or explicit_files):
+            raise AppError("DOCUMENT_REQUIRED", "请先添加指定的附件", 422)
+        if (not current_files and not explicit_files and not files_only
+                and slots.get("_selected_files") and not slots.get("_attachment_only") and doc):
+            wants_book = True
+        state.attachment_only = has_files and wants_files and not wants_book
+        if not state.attachment_only and not doc:
+            raise AppError("DOCUMENT_REQUIRED", "请添加可用附件或选择有权访问的教材", 422)
+        if state.attachment_only:
+            doc_name, has_original, qa_source = "会话附件", False, "simplified"
+            if bank_id and not slots.get("_attachment_only"):
+                state.slots = {key: value for key, value in state.slots.items()
+                               if key in ("types", "difficulty", "count")}
+            s.bank_id = s.document_id = None
+        elif slots.get("_attachment_only"):
+            state.slots = {key: value for key, value in state.slots.items()
+                           if key in ("types", "difficulty", "count", "question_requirements",
+                                      "scope", "source_mode", "allowed_sources")}
+        if not wants_files:
+            body = body.model_copy(update={"images": []})
+    data_only = state.attachment_only and bank_id is not None
     if state.mode == "data" and bank_id is not None:
         with SessionLocal() as reader:
             data_only = _history_document(reader, s) is None
@@ -1409,7 +1511,7 @@ def _run_message(
         db.rollback()
     state.conversation_context = ConversationContextManager(
         db, s, user_message_id=user_message_id, is_retry=retry_input is not None,
-        data_only=data_only,
+        data_only=data_only, attachment_only=state.attachment_only,
         cancel_check=check_canceled, check_access=check_context_access,
     )
     history = state.conversation_context.prepare(api_key, body.message)
@@ -1456,6 +1558,9 @@ def _run_message(
         return _commit_turn(db, session_id, user_id, bank_id, document_id, run_id, body,
                             state, result, user_message_id=user_message_id)
 
+    exclude_images = chat_flow.screenshot_reference(
+        body.message, current_images=bool(body.images),
+    ) == "exclude"
     if (product_mode(state.mode) == "generate"
             and chat_flow.screenshot_reference(body.message) == "exclude"):
         for field in ("image_note", "image_exercise", "screenshot_scope"):
@@ -1468,12 +1573,46 @@ def _run_message(
             image_filenames = ()
     hyde_text = None
     include_history = retry_input.include_history if retry_input else not reuse_attachments
-    attachment_context = resolve_attachment_context(
-        session_id, user_id, user_message_id, body.message, api_key, check_canceled,
-        include_history=include_history,
-        slot_state=state.slots if include_history and state.mode in ("generate", "creative")
-        else None,
-    )
+    attachment_context = AttachmentContext()
+    allowed_ids = None
+    if wants_files and state.mode != "data":
+        allowed_ids, selected_images = select_turn_files(
+            session_id, user_id, user_message_id, body.message, previous_files,
+            include_history=include_history, exclude_images=exclude_images,
+        )
+        state.selected_files = tuple(sorted(allowed_ids or ()))
+        reuse_transcript = (
+            not current_files and state.mode in ("generate", "creative")
+            and state.slots.get("image_exercise") and set(previous_files) == allowed_ids
+        )
+        if (selected_images or body.images) and not reuse_transcript:
+            try:
+                images = [
+                    pair for mid in dict.fromkeys(mid for mid, _ in selected_images)
+                    for pair in chat_attachments.load_named_message_images(
+                        db, session_id, mid, {key for _, key in selected_images},
+                    )
+                ]
+            except FileNotFoundError as exc:
+                raise AppError("CHAT_ATTACHMENT_NOT_FOUND", "原始图片不存在", 404) from exc
+            image_filenames = tuple(name for name, _ in images)
+            body = body.model_copy(update={"images": [url for _, url in images]})
+    if wants_files:
+        attachment_context = resolve_attachment_context(
+            session_id, user_id, user_message_id, body.message, api_key, check_canceled,
+            include_history=include_history,
+            prefer_history=state.mode != "data" and not current_files,
+            allowed_ids=allowed_ids,
+            slot_state=state.slots if include_history and state.mode in ("generate", "creative")
+            else None,
+        )
+        if (state.mode != "data" and not attachment_context.text and not body.images
+                and not state.slots.get("image_exercise")):
+            return _commit_turn(
+                db, session_id, user_id, bank_id, document_id, run_id, body, state,
+                base_result(reply="没有读到指定的附件材料，请重新上传、补充材料或调整范围。"),
+                user_message_id=user_message_id, run=run,
+            )
     if not (source_selection or confirms_parent or state.continuing_mode_suggestion
             or repeats_source or attachment_context.fresh_text or user_message_id) and (
         detected.get("intent") == "smalltalk" or (
@@ -1497,7 +1636,7 @@ def _run_message(
 
     checkpoint = retry_input.generation_plan if retry_input is not None else None
     if checkpoint is not None:
-        if (checkpoint.bank_id, checkpoint.document_id) != (bank_id, document_id):
+        if (checkpoint.bank_id, checkpoint.document_id) != (s.bank_id or "", s.document_id or ""):
             raise AppError("CHAT_RETRY_PLAN_STALE", "已保存计划不属于当前教材", 409)
         state.slots["question_plan"] = checkpoint.plan.model_dump(mode="json")
         state.slots["question_requirements"] = checkpoint.plan.requirements.model_dump(mode="json")
@@ -1533,7 +1672,7 @@ def _run_message(
             params.source_version = prior_shortage.get("source_version")
             params.original_version = params.source_version
             params.simplified_version = prior_shortage.get("simplified_version")
-        elif params.original_version is None:
+        elif not state.attachment_only and params.original_version is None:
             with SessionLocal() as reader:
                 assert bank_id and document_id
                 doc = generation.validate_resources(reader, user_id, bank_id, document_id)
@@ -1571,6 +1710,7 @@ def _run_message(
                 request.input_json = frozen.model_dump_json()
             writer.commit()
 
+    db.rollback()
     ctx = ChatContext(
         db=db, user=user, session=s, doc_name=doc_name, message=body.message,
         history=history, slot_state=state.slots, existing_stems=body.existing_stems,
@@ -1664,7 +1804,7 @@ def _run_question_revision(
     assert revision is not None
     chat_question_revision.require_version(revision, body.revision_version)
     session_id = session.id
-    bank_id, document_id = generation.require_material(session)
+    bank_id, document_id = session.bank_id, session.document_id
     previous = revision.preview.question
     base = Question.model_construct(
         id=previous.id, type=previous.type, score=previous.score, difficulty=previous.difficulty,
@@ -1679,8 +1819,8 @@ def _run_question_revision(
 
     _write_progress(session_id, run_id, 20, "正在修改并验收题目")
     candidate, reason = question_revision.revise_question(
-        db, base=base, instruction=body.message, user_id=user_id, bank_id=bank_id,
-        document_id=document_id, api_key=api_key, cancel_check=check_canceled, images=body.images,
+        db, base=base, instruction=body.message, user_id=user_id, bank_id=bank_id or "",
+        document_id=document_id or "", api_key=api_key, cancel_check=check_canceled, images=body.images,
     )
     check_canceled()
     result = {
@@ -1704,7 +1844,8 @@ def _commit_turn(
     checkpoint_message: bool = False,
 ) -> ChatMessageResponse:
     """所有模型已完成后，锁内重新验证 run 和资源，单次提交整轮结果。"""
-    s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存", state.sid, state.mode)
+    s = _lock_turn(db, session_id, user_id, state.auth_version, run_id, "正在保存", state.sid,
+                   "attachment" if state.attachment_only else state.mode)
     if s.bank_id != bank_id or s.document_id != document_id:
         raise ChatCanceled
     failed = failure_code is not None and failure_code != RunErrorCode.NEED_CONFIRM
@@ -1748,7 +1889,9 @@ def _commit_turn(
     chapter_delivery = result.get("chapter_delivery")
     if params is not None and (questions or (chapter_delivery and failure_code is None)):
         batch_id = persist_batch(
-            db, user_id, *generation.require_material(s), "chat", params, hyde_text, questions or [], commit=False,
+            db, user_id, None if state.attachment_only else bank_id,
+            None if state.attachment_only else document_id, "chat", params, hyde_text,
+            questions or [], commit=False,
             run=run if run is not None and run.run_id is not None else None,
             chapter_delivery=chapter_delivery,
         ).id
@@ -1775,6 +1918,10 @@ def _commit_turn(
     frozen_input = _freeze_attachment_input(body, s) if failed_text_generation else None
     saved_message_id = user_message_id
     parent_message_id = user_message_id
+    if user_message_id and state.attachment_only:
+        db.query(ChatMessage).filter_by(id=user_message_id, session_id=session_id).update(
+            {"attachment_only": True},
+        )
     if user_message_id is None:
         content = _user_message_text(body)
         message_id = state.mode_suggestion.message_id if state.mode_suggestion else new_id("msg")
@@ -1782,13 +1929,13 @@ def _commit_turn(
         db.add(ChatMessage(
             id=message_id, session_id=session_id, role="user", content=content,
             mode="data" if state.mode == "data" else None,
-            context_included=not body.switch_only,
+            attachment_only=state.attachment_only, context_included=not body.switch_only,
         ))
-        if (failed_text_generation or body.source_clarification_id or state.mode_suggestion
+        if (state.attachment_only or failed_text_generation or body.source_clarification_id or state.mode_suggestion
                 or body.original_shortage_confirmation):
             db.flush()
             saved_message_id = message_id
-    if checkpoint_message and not retryable_failure:
+    if checkpoint_message and not retryable_failure and not state.attachment_only:
         saved_message_id = None
     shortage = result.get("original_shortage")
     assistant_message_id = None
@@ -1797,7 +1944,8 @@ def _commit_turn(
         shortage_json = None
         if shortage is not None:
             source_params = params or generation.build_params_from_slots(
-                result["slot_state"], *generation.require_material(s),
+                result["slot_state"], "" if state.attachment_only else s.bank_id or "",
+                "" if state.attachment_only else s.document_id or "",
             )
             shortage_json = json.dumps({
                 "shortage": shortage.model_dump(mode="json"),
@@ -1810,6 +1958,7 @@ def _commit_turn(
             result["slot_state"].pop("original_shortage_message_id", None)
         db.add(ChatMessage(id=assistant_message_id, session_id=session_id, role="assistant",
                            content=result["reply"], batch_id=batch_id,
+                           attachment_only=state.attachment_only,
                            mode="data" if state.mode == "data" else None,
                            context_reply_to_id=parent_message_id,
                            context_included=not body.switch_only,
@@ -1822,6 +1971,14 @@ def _commit_turn(
     )
     if not preserve_session_state:
         stored_slots = dict(result["slot_state"])
+        if state.selected_files:
+            stored_slots["_selected_files"] = state.selected_files
+        else:
+            stored_slots.pop("_selected_files", None)
+        if state.attachment_only:
+            stored_slots["_attachment_only"] = True
+        else:
+            stored_slots.pop("_attachment_only", None)
         if state.mode_suggestion:
             stored_slots[_MODE_SUGGESTION] = state.mode_suggestion.model_dump(mode="json")
         s.slot_state_json = json.dumps(stored_slots, ensure_ascii=False)
@@ -2007,8 +2164,8 @@ def read_generation_progress(
 ):
     """SQL 进度在 Redis 丢失、过期或不可用时仍可完整读取。"""
     s = _get_session(session_id, user, db)
-    if s.mode != "data":
-        resolve_bank_access(db, user, generation.require_material(s)[0])
+    if s.mode != "data" and s.bank_id:
+        _history_document(db, s)
     active = s.run_status == "running"
     return {"active": active, "percent": s.run_progress if active else 0,
             "stage": s.run_stage if active or s.run_status == "interrupted" else ""}
@@ -2099,9 +2256,7 @@ def download_attachment(
     user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ) -> FileResponse:
     """下载当前会话所属账号的附件原件。"""
-    session = _get_session(session_id, user, db)
-    if session.mode != "data":
-        resolve_bank_access(db, user, generation.require_material(session)[0])
+    _get_session(session_id, user, db)
     attachment = db.execute(select(ChatAttachment.filename).where(
         ChatAttachment.id == attachment_id, ChatAttachment.session_id == session_id,
     )).scalar_one_or_none()

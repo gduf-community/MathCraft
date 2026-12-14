@@ -33,10 +33,10 @@ def latest_batch(
     if batch is None:
         return {"batch_id": None, "questions": []}
     try:
-        document = generation.validate_resources(db, user.id, batch.bank_id, batch.document_id)
+        document_name = _document_name(db, user.id, batch)
     except AppError:
         return {"batch_id": None, "questions": []}
-    return _batch_payload(db, batch, document.name)
+    return _batch_payload(db, batch, document_name)
 
 
 @router.get("/batches/{batch_id}", responses={200: {"model": LatestGenerationBatch}})
@@ -47,12 +47,22 @@ def saved_batch(
     batch = db.query(GenerationBatch).filter_by(id=batch_id, user_id=user.id, status="done").first()
     if batch is None:
         raise AppError("BATCH_NOT_FOUND", "找不到出题批次", 404)
-    document = generation.validate_resources(db, user.id, batch.bank_id, batch.document_id)
-    return _batch_payload(db, batch, document.name)
+    return _batch_payload(db, batch, _document_name(db, user.id, batch))
+
+
+def _document_name(db: Session, user_id: str, batch: GenerationBatch) -> str:
+    """Personal batches need ownership; material batches retain current source checks."""
+    if batch.bank_id is None and batch.document_id is None:
+        return ""
+    if batch.bank_id is None or batch.document_id is None:
+        raise AppError("QUESTION_RESOURCE_UNAVAILABLE", "批次来源绑定不完整", 409)
+    return generation.validate_resources(db, user_id, batch.bank_id, batch.document_id).name
 
 
 def _batch_payload(db: Session, batch: GenerationBatch, document_name: str) -> dict:
-    rows = db.query(Question).filter(Question.batch_id == batch.id).order_by(
+    rows = db.query(Question).filter(
+        Question.batch_id == batch.id, generation.personal_question_access(batch.user_id),
+    ).order_by(
         Question.created_at, Question.id,
     ).all()
     groups = {

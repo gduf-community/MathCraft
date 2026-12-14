@@ -9,7 +9,7 @@ from app.models import Document, Favorite, FavoriteGroup, Question, User
 from app.models.base import new_id
 from app.schemas.api import FavoriteAddBody, FavoriteGroupBody, FavoriteMoveBody
 from app.schemas.question import difficulty_filter_values
-from app.services.generation import question_to_api
+from app.services.generation import personal_question_access, question_to_api
 
 router = APIRouter(prefix="/api", tags=["favorites"])
 
@@ -49,7 +49,8 @@ def list_groups(user: User = Depends(get_current_user), db: Session = Depends(ge
     )
     count_rows = (
         db.query(Favorite.group_id, func.count(Favorite.id))
-        .filter(Favorite.user_id == user.id)
+        .join(Question, Question.id == Favorite.question_id)
+        .filter(Favorite.user_id == user.id, personal_question_access(user.id))
         .group_by(Favorite.group_id)
         .all()
     )
@@ -127,7 +128,7 @@ def list_favorites(
     q = (
         db.query(Favorite, Question)
         .join(Question, Question.id == Favorite.question_id)
-        .filter(Favorite.user_id == user.id)
+        .filter(Favorite.user_id == user.id, personal_question_access(user.id))
     )
     if group_id:
         q = q.filter(Favorite.group_id == group_id)
@@ -136,7 +137,7 @@ def list_favorites(
     if difficulty:
         q = q.filter(Question.difficulty.in_(difficulty_filter_values(difficulty)))
     rows = q.order_by(Favorite.created_at.desc()).all()
-    doc_ids = {row.document_id for _fav, row in rows}
+    doc_ids = {row.document_id for _fav, row in rows if row.document_id is not None}
     doc_names = (
         dict(db.query(Document.id, Document.name).filter(Document.id.in_(doc_ids)).all())
         if doc_ids
@@ -147,7 +148,7 @@ def list_favorites(
             row,
             starred=True,
             favorite_group_id=fav.group_id,
-            doc_name=doc_names.get(row.document_id, ""),
+            doc_name=doc_names.get(row.document_id, "") if row.document_id else "",
         )
         for fav, row in rows
     ]

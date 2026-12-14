@@ -4,9 +4,10 @@ from datetime import datetime
 import json
 import logging
 
-from sqlalchemy import case, inspect
+from sqlalchemy import case, inspect, or_
 from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db import SessionLocal
 from app.deps import resolve_bank_access
@@ -66,8 +67,8 @@ def pin_sources(doc: Document, params: GenerateParams) -> None:
 def persist_batch(
     db: Session,
     user_id: str,
-    bank_id: str,
-    document_id: str,
+    bank_id: str | None,
+    document_id: str | None,
     mode: str,
     params: GenerateParams,
     hyde_text: str | None,
@@ -78,6 +79,12 @@ def persist_batch(
     chapter_delivery: ChapterDelivery | None = None,
 ) -> GenerationBatch:
     """写入批次、题目及可选台账；commit=False 时由调用者一起提交。"""
+    if (bank_id is None) != (document_id is None) or bank_id == "" or document_id == "":
+        raise AppError("QUESTION_MATERIAL_PAIR", "题库和文档必须同时提供或同时为空", 422)
+    if bank_id is None:
+        owner = db.get(User, user_id, populate_existing=True)
+        if owner is None or owner.status != "active":
+            raise AppError("FORBIDDEN", "账号不可用", 403)
     batch = GenerationBatch(
         id=new_id("batch"),
         user_id=user_id,
@@ -134,6 +141,15 @@ def persist_batch(
         if run is not None:
             run.committed()
     return batch
+
+
+def personal_question_access(user_id: str) -> ColumnElement[bool]:
+    """Keep existing material access while restricting personal source rows to their creator."""
+    return or_(
+        Question.bank_id.is_not(None) & Question.document_id.is_not(None),
+        Question.bank_id.is_(None) & Question.document_id.is_(None)
+        & (Question.created_by == user_id),
+    )
 
 
 def question_to_api(

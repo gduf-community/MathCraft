@@ -325,7 +325,9 @@ def test_continuation_uses_current_variant_parent(
         assert saved["question"]["id"] not in {q.id for q in persisted}
     for question in persisted:
         if expected_parent == old_parent:
-            assert question.provenance_json is None
+            provenance = json.loads(question.provenance_json)
+            assert provenance["source_version"].startswith("attachment:")
+            assert provenance["document_name"] == "A.md"
         else:
             version = "v2" if change == "replace-book" else "v1"
             provenance = json.loads(question.provenance_json)

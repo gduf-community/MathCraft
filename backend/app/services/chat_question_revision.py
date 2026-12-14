@@ -37,7 +37,8 @@ def resolve_target(
         raise AppError("FORBIDDEN", "只能操作自己生成的题目", 403)
     if session and (question.bank_id != session.bank_id or question.document_id != session.document_id):
         raise AppError("QUESTION_NOT_FOUND", "题目已不属于此对话的来源", 404)
-    generation.validate_resources(db, user.id, question.bank_id, question.document_id)
+    if question.bank_id and question.document_id:
+        generation.validate_resources(db, user.id, question.bank_id, question.document_id)
     return question
 
 
@@ -45,13 +46,13 @@ def snapshot_original(db: Session, question: SavedQuestion, version: int) -> Rev
     """以原题为基准创建或刷新修订会话。"""
     document = generation.validate_resources(
         db, question.created_by, question.bank_id, question.document_id,
-    )
+    ) if question.bank_id and question.document_id else None
     favorite = db.query(Favorite).filter_by(
         user_id=question.created_by, question_id=question.id,
     ).first()
     snapshot = ChatSavedQuestion.model_validate(generation.question_to_api(
         question, starred=favorite is not None,
-        favorite_group_id=favorite.group_id if favorite else None, doc_name=document.name,
+        favorite_group_id=favorite.group_id if favorite else None, doc_name=document.name if document else "会话附件",
     ))
     return RevisionState(
         original_updated_at=as_utc(question.updated_at),
@@ -73,7 +74,8 @@ def read_state(
             raise
         if db.get(SavedQuestion, state.preview.question.id) is not None:
             raise
-        generation.validate_resources(db, user.id, *generation.require_material(session))
+        if session.bank_id:
+            generation.validate_resources(db, user.id, *generation.require_material(session))
     return state
 
 
@@ -127,7 +129,7 @@ def save_original(db: Session, state: RevisionState, original: SavedQuestion) ->
             "id": original.id, "type": draft.type, "stem": draft.stem, "options": draft.options,
         })
         if question_key(candidate) != question_key(previous) and has_exact_saved_duplicate(
-            db, candidate, original.created_by, original.bank_id,
+            db, candidate, original.created_by, original.bank_id or "",
         ):
             raise AppError("CHAT_REVISION_DUPLICATE", "题库中已有相同题目，草稿已保留", 409)
         original.blueprint_json = None

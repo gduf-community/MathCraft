@@ -603,8 +603,21 @@ def merge_requirements(state: dict, extracted: dict) -> QuestionRequirements:
     return _identify_constraints(QuestionRequirements.model_validate(data))
 
 
-def params_from_plan(state: dict, bank_id: str, document_id: str) -> tuple[GenerateParams, str]:
+def material_ids(ctx: "ChatContext") -> tuple[str, str]:
+    """Map only a fully unbound session to the attachment generation contract."""
+    if ctx.session.bank_id is None and ctx.session.document_id is None:
+        return "", ""
+    return require_material(ctx.session)
+
+
+def params_from_plan(
+    state: dict, bank_id: str | None, document_id: str | None,
+) -> tuple[GenerateParams, str]:
     """Build shared execution parameters without collapsing chapter quotas."""
+    if bank_id is None and document_id is None:
+        bank_id = document_id = ""
+    if bank_id is None or document_id is None or bool(bank_id) != bool(document_id):
+        raise ValueError("题库和文档必须成对提供")
     plan = validate_plan(QuestionPlan.model_validate(state["question_plan"]))
     req = plan.requirements
     counts: Counter[tuple[QuestionType, Difficulty]] = Counter()
@@ -671,6 +684,24 @@ def continuing_chapter_plan(state: dict, bank_id: str, document_id: str) -> Ques
     return None
 
 
+def attachment_catalog(text: str) -> list[ChapterReference]:
+    """Use the generator's excerpt boundaries and bind chapter IDs to the exact material."""
+    from app.services.rag.attachment_generation import _regions, generation_attachment_context
+
+    probe = GenerateParams(kb_id="", doc_id="", types=[])
+    titles = dict.fromkeys(
+        region.section.split(" / ")[0] for region in _regions(text)
+        if region.section and generation_attachment_context(probe, region.text)
+    )
+    digest = sha256(text.encode()).hexdigest()
+    catalog = []
+    for title in titles:
+        identifier = sha256(f"{digest}\n{title}".encode()).hexdigest()[:24]
+        chapter = ChapterReference(id=f"ch_{identifier}", title=title)
+        catalog.append(chapter)
+    return catalog
+
+
 def prepare_planning_context(
     ctx: "ChatContext", *, force_catalog: bool = False, pinned_scope: "MaterialScope | None" = None,
 ) -> dict:
@@ -681,13 +712,28 @@ def prepare_planning_context(
             raise GenerationCanceled()
 
     check()
-    if not ctx.session.document_id:
-        return {"catalog": [], "catalog_complete": False,
-                "original_version": None, "simplified_version": None}
     if ctx.check_access is not None:
         ctx.check_access()
+    bank_id, document_id = material_ids(ctx)
+    if not document_id:
+        from app.services.rag.chat_attachment_context import AttachmentContext, declines_all_attachments
+
+        context = ctx.attachment_context
+        text = context.text if isinstance(context, AttachmentContext) else context
+        if declines_all_attachments(ctx.message):
+            text = ""
+        chapters = attachment_catalog(text)
+        check()
+        return {
+            "bank_id": "", "document_id": "", "catalog_loaded": True,
+            "catalog": [item.model_dump() for item in chapters], "temporary_chapters": [],
+            "catalog_complete": False, "catalog_issues": ["仅核验了附件摘录中的章节正文"],
+            "requested_chapter_numbers": chapter_material.explicit_chapter_numbers(ctx.message),
+            "original_version": "attachment:" + sha256(text.encode()).hexdigest() if text else None,
+            "simplified_version": None,
+        }
     pinned = pinned_scope or material_retrieval.pin_material(
-        *require_material(ctx.session), user_id=ctx.user.id,
+        bank_id, document_id, user_id=ctx.user.id,
     )
     if (pinned.bank_id, pinned.document_id) != (ctx.session.bank_id, ctx.session.document_id):
         raise ValueError("固定教材不属于当前会话")
@@ -809,6 +855,8 @@ def bind_planning_submission(
         facts.get("bank_id", ""), facts.get("document_id", ""),
         facts.get("original_version"), facts.get("simplified_version"),
     )
+    if facts.get("document_id") == "" and (proposals or inherited):
+        raise ValueError("独立附件只能使用已核验的附件章节")
     if not facts.get("catalog_loaded", bool(facts.get("catalog"))):
         base, _ = chapter_material.load_snapshot(scope, check, temporary_chapters=inherited)
         derived.update(catalog=[{"id": row.id, "title": row.title} for row in base.chapters],
@@ -866,6 +914,8 @@ def finalize_plan(
             )]
             if context is not None and any(item not in temporary for item in proposed.temporary_chapters):
                 raise ValueError("临时章节必须先通过定位工具注册")
+            if temporary and facts.get("document_id") == "":
+                raise ValueError("独立附件不能使用教材临时章节")
             if temporary:
                 first = temporary[0]
                 scope = material_retrieval.MaterialScope(

@@ -2,6 +2,7 @@
 import json
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -31,6 +32,10 @@ def _get_owned_question(question_id: str, user: User, db: Session) -> Question:
 
 def _assert_question_material_available(db: Session, question: Question) -> None:
     """调用方持有资料变更门禁，避免对删除中的资源确认题目写入。"""
+    if question.bank_id is None and question.document_id is None:
+        return
+    if question.bank_id is None or question.document_id is None:
+        raise AppError("QUESTION_RESOURCE_UNAVAILABLE", "题目来源绑定不完整", 409)
     bank = db.get(Bank, question.bank_id, populate_existing=True)
     document = db.get(Document, question.document_id, populate_existing=True)
     if (bank is None or bank.status != "active" or document is None
@@ -53,12 +58,14 @@ def list_questions(
     """本人题目分页及收藏状态；过滤删除中、已删除或归属不符的源资料。"""
     q = (
         db.query(Question)
-        .join(Bank, Bank.id == Question.bank_id)
-        .join(Document, (Document.id == Question.document_id) & (Document.bank_id == Bank.id))
+        .outerjoin(Bank, Bank.id == Question.bank_id)
+        .outerjoin(Document, (Document.id == Question.document_id) & (Document.bank_id == Bank.id))
         .filter(
             Question.created_by == user.id,
-            Bank.status == "active",
-            Document.status != "deleting",
+            or_(
+                and_(Question.bank_id.is_(None), Question.document_id.is_(None)),
+                and_(Bank.status == "active", Document.status != "deleting"),
+            ),
         )
     )
     if batch_id:
@@ -80,7 +87,7 @@ def list_questions(
             Favorite.user_id == user.id, Favorite.question_id.in_([r.id for r in rows])
         ).all()
     }
-    doc_ids = {r.document_id for r in rows}
+    doc_ids = {r.document_id for r in rows if r.document_id is not None}
     doc_names = (
         dict(db.query(Document.id, Document.name).filter(Document.id.in_(doc_ids)).all())
         if doc_ids
@@ -92,7 +99,7 @@ def list_questions(
                 r,
                 starred=r.id in favs,
                 favorite_group_id=favs[r.id].group_id if r.id in favs else None,
-                doc_name=doc_names.get(r.document_id, ""),
+                doc_name=doc_names.get(r.document_id, "") if r.document_id else "",
             )
             for r in rows
         ],

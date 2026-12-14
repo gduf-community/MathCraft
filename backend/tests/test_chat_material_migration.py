@@ -91,8 +91,8 @@ def test_material_constraints_preserve_history_and_block_lossy_downgrade(
         columns = {column["name"]: column for column in inspect(engine).get_columns("chat_sessions")}
         assert columns["bank_id"]["nullable"] and columns["document_id"]["nullable"]
         ops_columns = {column["name"]: column for column in inspect(engine).get_columns("ops_runs")}
-        assert not ops_columns["bank_id"]["nullable"]
-        assert not ops_columns["document_id"]["nullable"]
+        assert ops_columns["bank_id"]["nullable"] is (not migrated)
+        assert ops_columns["document_id"]["nullable"] is (not migrated)
         with engine.connect() as connection:
             for table, rows in snapshots.items():
                 assert connection.execute(text(f"SELECT * FROM {table}")).all() == rows

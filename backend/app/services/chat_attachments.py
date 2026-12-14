@@ -6,7 +6,7 @@ import re
 import shutil
 import warnings
 from binascii import Error as Base64Error
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -47,6 +47,105 @@ _MIME_TYPES = {
     ".jpeg": "image/jpeg",
 }
 logger = logging.getLogger(__name__)
+_CHAPTER_HEADING = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+[^\r\n]+|"
+    r"第[零〇一二三四五六七八九十百千万\d]+[章节篇部][^\r\n]*|"
+    r"(?:Chapter|Section)[ \t]+[\dIVXLC]+[^\r\n]*)\r?$", re.IGNORECASE,
+)
+_CHUNK_CHARS = 1600
+_CHUNK_OVERLAP = 160
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentChunk:
+    """可回读的附件分片；偏移对应已保存原片段，页码只采用提取时的记录。"""
+
+    block: int
+    start_offset: int
+    end_offset: int
+    text: str
+    page: int | None
+    chapter: str | None
+
+
+def iter_attachment_chunks(
+    blocks: Sequence[Mapping[str, object]],
+) -> Iterable[AttachmentChunk]:
+    """按章节和有重叠的窗口切分已提取文本，兼容未分片的历史附件。"""
+    chapter: str | None = None
+    chapter_stack: dict[int, str] = {}
+    for number, block in enumerate(blocks, 1):
+        body = block.get("text")
+        if not isinstance(body, str) or not body.strip():
+            continue
+        saved_chapter = block.get("chapter")
+        if isinstance(saved_chapter, str) and saved_chapter.strip():
+            chapter = saved_chapter.strip()[:200]
+        page = block.get("page")
+        page = page if type(page) is int and page >= 1 else None
+        headings = list(_CHAPTER_HEADING.finditer(body))
+        boundaries = sorted({0, len(body), *(match.start() for match in headings)})
+        titles = {match.start(): match.group().strip() for match in headings}
+        for left, right in zip(boundaries, boundaries[1:]):
+            heading = titles.get(left)
+            if heading:
+                depth = len(heading) - len(heading.lstrip("#")) if heading.startswith("#") else (
+                    2 if re.match(r"(?:第.+节|Section\b)", heading, re.IGNORECASE) else 1
+                )
+                chapter_stack = {level: title for level, title in chapter_stack.items()
+                                 if level < depth}
+                chapter_stack[depth] = heading.lstrip("#").strip()[:200]
+                chapter = " / ".join(chapter_stack.values())[:200]
+            start = left
+            while start < right:
+                end = min(start + _CHUNK_CHARS, right)
+                yield AttachmentChunk(number, start, end, body[start:end], page, chapter)
+                if end == right:
+                    break
+                start = end - _CHUNK_OVERLAP
+
+
+def search_attachment_chunks(
+    blocks: Sequence[Mapping[str, object]], query: str = "", *, chapter: str | None = None,
+    start_page: int | None = None, end_page: int | None = None,
+    start_block: int | None = None, count: int = 5,
+) -> list[AttachmentChunk]:
+    """在提取结果中检索章节、页码及原片段，返回有界且可定位的真实文本。"""
+    if not 1 <= count <= 8 or (start_block is not None and start_block < 1):
+        raise ValueError("片段从 1 计，每次返回 1 至 8 个分片")
+    if ((start_page is not None and start_page < 1)
+            or (end_page is not None and (start_page is None or end_page < start_page))):
+        raise ValueError("页码须为正数且范围顺序有效")
+    folded = query.strip().casefold()
+    words = re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", folded)
+    terms: set[str] = set()
+    for word in words:
+        if re.fullmatch(r"[\u3400-\u9fff]+", word) and len(word) > 2:
+            terms.update(word[index:index + 2] for index in range(len(word) - 1))
+        else:
+            terms.add(word)
+    terms = set(sorted(terms)[:128])
+    ranked: list[tuple[int, AttachmentChunk]] = []
+    for chunk in iter_attachment_chunks(blocks):
+        if chapter and chapter.casefold() not in (chunk.chapter or "").casefold():
+            continue
+        if start_page is not None and (
+            chunk.page is None or not start_page <= chunk.page <= (end_page or start_page)
+        ):
+            continue
+        if start_block is not None and chunk.block < start_block:
+            continue
+        body = chunk.text.casefold()
+        title = (chunk.chapter or "").casefold()
+        score = sum(1 for term in terms if term in body)
+        score += sum(3 for term in terms if term in title)
+        if folded and folded in body:
+            score += 20
+        if folded and not score:
+            continue
+        ranked.append((score, chunk))
+    ranked.sort(key=lambda item: (-item[0], item[1].block, item[1].start_offset))
+    return [chunk for _, chunk in ranked[:count]]
 
 
 class AttachmentError(ValueError):
@@ -233,6 +332,8 @@ def _pdf_blocks(
 
 
 def _docx_blocks(path: Path, filename: str) -> Generator[dict[str, str | int], None, None]:
+    from docx import Document
+
     from app.services.parsing.docx import DocxParser
 
     with ZipFile(path) as archive:
@@ -246,10 +347,23 @@ def _docx_blocks(path: Path, filename: str) -> Generator[dict[str, str | int], N
             raise AttachmentError("attachment_format", f"「{filename}」不是有效的 DOCX")
     try:
         blocks = DocxParser().parse(path)
+        headings = {}
+        for paragraph in Document(str(path)).paragraphs:
+            if paragraph.style is not None and (match := re.fullmatch(
+                r"(?:Heading|标题)\s*(\d+)", paragraph.style.name or "", re.IGNORECASE,
+            )):
+                headings[paragraph.text.strip()] = int(match[1])
     except RuntimeError as exc:
         raise AttachmentError("attachment_format", f"「{filename}」不是有效的 DOCX") from exc
+    chapter = ""
+    chapter_stack: dict[int, str] = {}
     for block in blocks:
-        yield {"text": block.text}
+        if block.text in headings:
+            depth = headings[block.text]
+            chapter_stack = {level: title for level, title in chapter_stack.items() if level < depth}
+            chapter_stack[depth] = block.text[:200]
+            chapter = " / ".join(chapter_stack.values())[:200]
+        yield {"text": block.text, **({"chapter": chapter} if chapter else {})}
 
 
 def _extract_document(
@@ -472,7 +586,7 @@ def recover_orphan_files() -> None:
 
 
 def load_named_message_images(
-    db: Session, session_id: str, message_id: str,
+    db: Session, session_id: str, message_id: str, ids: set[str] | None = None,
 ) -> list[tuple[str, str]]:
     """按上传顺序返回本轮图片的原始文件名和 data URL。"""
     rows = db.scalars(select(ChatAttachment).where(
@@ -483,7 +597,7 @@ def load_named_message_images(
     return [
         (row.filename, f"data:{row.mime_type};base64,"
          + base64.b64encode(open_path(session_id, row.id).read_bytes()).decode("ascii"))
-        for row in rows
+        for row in rows if ids is None or row.id in ids
     ]
 
 

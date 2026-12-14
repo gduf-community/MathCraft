@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -11,11 +11,16 @@ from app.models.base import StrPK, TimestampMixin, utcnow
 
 class GenerationBatch(Base):
     __tablename__ = "generation_batches"
+    __table_args__ = (CheckConstraint(
+        "(bank_id IS NULL AND document_id IS NULL) OR "
+        "(bank_id IS NOT NULL AND document_id IS NOT NULL)",
+        name="ck_generation_batches_material_pair",
+    ),)
 
     id: Mapped[StrPK]
     user_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), nullable=False, index=True)
-    bank_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
-    document_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    bank_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    document_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     mode: Mapped[str] = mapped_column(String(16), nullable=False)       # parametric / chat
     params_json: Mapped[Optional[str]] = mapped_column(Text)            # 题型、难度、范围等
     chapter_delivery_json: Mapped[str | None] = mapped_column(Text)
@@ -27,11 +32,16 @@ class GenerationBatch(Base):
 
 class Question(Base, TimestampMixin):
     __tablename__ = "questions"
+    __table_args__ = (CheckConstraint(
+        "(bank_id IS NULL AND document_id IS NULL) OR "
+        "(bank_id IS NOT NULL AND document_id IS NOT NULL)",
+        name="ck_questions_material_pair",
+    ),)
 
     id: Mapped[StrPK]
     batch_id: Mapped[str] = mapped_column(String(40), ForeignKey("generation_batches.id", ondelete="CASCADE"), nullable=False, index=True)
-    bank_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
-    document_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    bank_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    document_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     type: Mapped[str] = mapped_column(String(16), nullable=False, index=True)   # single/multiple/judge/blank/compute/essay
     score: Mapped[int] = mapped_column(default=5, nullable=False)
     difficulty: Mapped[str] = mapped_column(String(8), nullable=False)          # 低/中/高，保留历史原值

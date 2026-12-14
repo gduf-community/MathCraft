@@ -1,4 +1,5 @@
 import { useRef } from 'react'
+import type { RefObject } from 'react'
 import { CheckCircle2, FileText, Image, LoaderCircle, Paperclip, ShieldAlert, SendHorizontal, Square, X, XCircle } from 'lucide-react'
 import { CHAT_ATTACHMENT_ACCEPT, CHAT_ATTACHMENT_TYPES_LABEL } from '../../../lib/chatAttachments'
 import { useApp } from '../../../store/AppContext'
@@ -83,10 +84,10 @@ function ConfirmOverlay() {
 }
 
 
-export default function ChatInput() {
+export default function ChatInput({ inputRef }: { inputRef: RefObject<HTMLTextAreaElement | null> }) {
   const {
     inputDraft, setInputDraft, sendChat, botThinking, showToast,
-    selectedDocId, pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
+    pauseChat, chatPauseStatus, chatAttachments, addChatAttachments, removeChatAttachment,
     mode, setMode, sessionMode, modeSuggested, modeSuggestionId, activeSessionId, confirmBusy, pendingConfirm,
     sessionLoading, questionsClearing,
     modelSettings, chatStatusUnconfirmed, checkingChatStatus, checkChatStatus, questionRevision, revisionBusy,
@@ -106,10 +107,6 @@ export default function ChatInput() {
       return
     }
     if (!canSend) return
-    if (!revising && mode !== 'data' && !selectedDocId) {
-      showToast('请先通过「题库选择」选定文档，才能基于知识库出题')
-      return
-    }
     void sendChat(inputDraft, revising ? [] : chatAttachments)
   }
 
@@ -182,6 +179,7 @@ export default function ChatInput() {
             {inputDraft}{inputDraft.endsWith('\n') && '\u200b'}
           </div>
           <textarea
+            ref={inputRef}
             rows={2}
             aria-label={revising ? '修题要求' : '出题消息'}
             maxLength={2000}

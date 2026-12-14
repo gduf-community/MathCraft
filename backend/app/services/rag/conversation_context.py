@@ -84,6 +84,7 @@ class ConversationContextManager:
         user_message_id: str | None,
         is_retry: bool,
         data_only: bool = False,
+        attachment_only: bool = False,
         cancel_check: Callable[[], None],
         check_access: Callable[[], None],
     ) -> None:
@@ -101,7 +102,8 @@ class ConversationContextManager:
             ChatMessage.id, ChatMessage.role, ChatMessage.content, ChatMessage.context_reply_to_id,
         ).where(ChatMessage.session_id == session.id, ChatMessage.context_included.is_(True))
         if data_only:
-            query = query.where(ChatMessage.mode == "data")
+            query = query.where(ChatMessage.attachment_only.is_(True) if attachment_only
+                                else ChatMessage.mode == "data")
         if user_message_id is not None:
             if is_retry:
                 original = db.get(ChatMessage, user_message_id)

@@ -94,8 +94,8 @@ class RunLedger:
         self._sessions = session_factory
 
     def accept(
-        self, *, entrypoint: RunEntrypoint, owner_user_id: str, bank_id: str,
-        document_id: str, requested_count: int, session_id: str | None = None,
+        self, *, entrypoint: RunEntrypoint, owner_user_id: str, bank_id: str | None,
+        document_id: str | None, requested_count: int, session_id: str | None = None,
         task_id: str | None = None, run_id: str | None = None,
         observed_at: datetime | None = None, db: Session | None = None,
     ) -> str:
@@ -109,9 +109,12 @@ class RunLedger:
         )
         if type(requested_count) is not int or requested_count <= 0:
             raise ValueError("请求数量必须是正整数")
+        if (bank_id is None) != (document_id is None):
+            raise ValueError("题库和文档必须同时提供或同时为空")
         fields = {
             "entrypoint": entrypoint.value, "owner_user_id": _identifier(owner_user_id),
-            "bank_id": _identifier(bank_id), "document_id": _identifier(document_id),
+            "bank_id": _identifier(bank_id) if bank_id is not None else None,
+            "document_id": _identifier(document_id) if document_id is not None else None,
             "requested_count": requested_count,
             "session_id": _identifier(session_id) if session_id is not None else None,
             "task_id": _identifier(task_id) if task_id is not None else None,
@@ -131,14 +134,17 @@ class RunLedger:
                 if not same(row):
                     raise RunConflictError("重复受理与已有运行关联不一致")
                 return
-            doc = session.get(Document, document_id)
-            if (session.get(User, owner_user_id) is None or session.get(Bank, bank_id) is None
-                    or doc is None or doc.bank_id != bank_id):
-                raise RunConflictError("受理账号或资源关联不存在或不一致")
+            if session.get(User, owner_user_id) is None:
+                raise RunConflictError("受理账号不存在")
+            if bank_id is not None:
+                doc = session.get(Document, document_id)
+                if (session.get(Bank, bank_id) is None or doc is None or doc.bank_id != bank_id):
+                    raise RunConflictError("受理资源关联不存在或不一致")
             if session_id is not None:
                 chat = session.get(ChatSession, session_id)
                 if (chat is None or chat.user_id != owner_user_id
-                        or chat.bank_id != bank_id or chat.document_id != document_id):
+                        or (bank_id is not None and (
+                            chat.bank_id != bank_id or chat.document_id != document_id))):
                     raise RunConflictError("会话与受理账号或资源不一致")
             session.add(OpsRun(
                 run_id=run_id, **fields, status=RunStatus.ACCEPTED.value,

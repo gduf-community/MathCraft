@@ -23,6 +23,7 @@ from app.models.base import new_id
 from app.services import auth, chat_attachments
 from app.services.rag import chat_attachment_context, llm, qa
 from app.services.rag.llm import LLMError
+from app.services.rag.question_gen import generate_questions
 from test_generation_runs import resources as resources
 from test_sdk_runtime_request import _completion, wire as wire
 
@@ -54,6 +55,74 @@ def _intent(monkeypatch, mode):
     monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
         "intent": mode, "confidence": "high", "reason": "测试意图",
     })
+
+
+def _unbound(client, teacher, mode):
+    response = client.post("/api/chat/sessions", headers=teacher, json={
+        "source": "attachment", "mode": mode,
+    })
+    assert response.status_code == 201, response.text
+    return _session_url(response.json())
+
+
+def test_attachment_session_reuses_named_sources(client, teacher, resources, monkeypatch):
+    _intent(monkeypatch, "qa")
+    base = _unbound(client, teacher, "qa")
+    seen = []
+
+    def model(messages, **kwargs):
+        seen.append(str(messages[-1]["content"]))
+        return {"answer": "已读取", "related": True}
+
+    monkeypatch.setattr(qa, "answer_with_sdk", model)
+    monkeypatch.setattr(chat_attachment_context, "_run_selector", lambda *a, **kw: {})
+
+    def ask(message):
+        return client.post(f"{base}/messages", headers=teacher, json={
+            "request_id": str(uuid4()), "mode": "qa", "message": message,
+        })
+
+    assert ask("解释导数").status_code == 422
+    for name in ("甲", "乙"):
+        files = [_markup(f"{name}.md", f"marker-{name}".encode()),
+                 ("files", (f"{name}.png", _png(), "image/png"))]
+        assert _send(client, teacher, base, str(uuid4()), files).is_success
+    for message in ("根据甲.md和甲.png解释", "继续讲"):
+        assert ask(message).json()["reply"] == "已读取"
+        assert "marker-甲" in seen[-1] and "甲.png" in seen[-1]
+        assert "marker-乙" not in seen[-1] and "乙.png" not in seen[-1]
+    assert "没有读到" in ask("根据不存在.png解释").json()["reply"]
+    assert len(seen) == 4
+    for text in ("本轮只参考 A.md 答疑", "不要参考截图，根据文档回答"):
+        files = [_markup("A.md"), ("files", ("B.png", _png(), "image/png"))]
+        assert _send(client, teacher, base, str(uuid4()), files, message=text).is_success
+        assert "Polynomial factors" in seen[-1] and "image_url" not in seen[-1]
+
+
+def test_unbound_generation_saves_personal_questions(
+    client, teacher, resources, monkeypatch, sdk_model,
+):
+    from app.models import GenerationBatch, Question
+    from app.services.rag import question_gen
+
+    monkeypatch.setattr(question_gen, "generate_questions", generate_questions)
+    sdk_model.on_tool("request_questions", lambda _: {"requirements": {
+        "types": [{"type": "compute", "count": 2, "difficulty": "中"}],
+        "scope": "导数", "source_mode": "original",
+    }})
+    base = _unbound(client, teacher, "generate")
+    response = _send(client, teacher, base, str(uuid4()), [_markup(
+        "导数.md", "1. 求函数 $f(x)=x^2$ 的导数。\n2. 求函数 $g(x)=x^3$ 的导数。".encode(),
+    )], message="从附件取两道导数计算原题，中等难度", mode="generate")
+    assert response.status_code == 200, response.text
+    assert len(response.json()["questions"]) == 2, response.text
+    assert client.delete(base, headers=teacher).status_code == 204
+    with SessionLocal() as db:
+        rows = db.query(Question).join(GenerationBatch).filter(
+            GenerationBatch.user_id == resources["owner"],
+        ).all()
+        assert len(rows) == 2
+        assert all(q.bank_id is None and q.document_id is None for q in rows)
 
 
 def test_mixed_attachments_reach_same_model_and_download_unchanged(

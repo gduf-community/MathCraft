@@ -271,7 +271,7 @@ def test_short_window_summary_survives_reopening_and_switching_chat_mode(
     ))
     first_question = "讲解方程，请用天平比喻。" + "等式两边保持平衡。" * 190
     first_answer = "可以把等式想成一架天平。"
-    next_question = "讲解怎样把等式两边同时减去三。"
+    next_question = "仅根据教材讲解怎样把等式两边同时减去三。"
     next_answer = "两边同时减三，天平仍然平衡。"
     data_question = "查询我的试卷"
     summary = "用户希望用天平比喻理解方程，已经讲过等式两边的平衡。"

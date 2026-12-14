@@ -249,6 +249,33 @@ async function prepareConfirmation(page, entity, action = 'delete') {
   await page.waitForFunction(() => window.mergeApp.pendingConfirm?.id === 'cache-confirm')
 }
 {
+  for (const mode of ['generate', 'creative', 'qa']) {
+    await providerCase('attachment source standalone ' + mode, async page => {
+      if (mode === 'creative') await selectBank(page)
+      await page.evaluate(async mode => {
+        const h = window.mergeHarness
+        window.mergeApp.setMode(mode)
+        await window.mergeApp.sendChat('没有来源')
+        h.backend.sendChatMessage = (id, text, context, signal, files) => h.chatReply({mode,
+          user_message:{id:files.length ? 'file' : 'follow', role:'user', text,
+            attachments:files.map(file => ({id:'a', filename:file.name, kind:'document'}))},
+          ...(mode !== 'qa' && files.length ? {batch_id:'own', questions:[{id:'own-q'}]} : {}),
+        })
+      }, mode)
+      await page.getByLabel('选择对话附件').setInputFiles({name:'source.md', mimeType:'text/markdown', buffer:Buffer.from('x')})
+      await page.getByRole('button', {name:'发送', exact:true}).click()
+      await page.waitForFunction(() => window.mergeApp.messages.some(m => m.id === 'file') && !window.mergeApp.botThinking)
+      await page.evaluate(() => window.mergeApp.sendChat('继续使用上一份附件'))
+      const calls = await page.evaluate(() => window.mergeHarness.calls.flatMap(({name,args}) => {
+        if (name === 'createChatSession') return [args[0]]
+        if (name === 'sendChatMessage') return [[args[0],args[1],args[2].map(q => q.id),args[4].length]]
+        return []
+      }))
+      assert.deepEqual(calls, [{mode,source:'attachment'}, ['session-A','',[],1],
+        ['session-A','继续使用上一份附件',mode === 'qa' ? [] : ['own-q'],0]])
+    }, 'attachments')
+  }
+
   await providerCase('mixed file selection, drop and paste share a draft and send original multipart files in order', async page => {
     const input = page.getByLabel('选择对话附件')
     await input.setInputFiles({name:'notes.md', mimeType:'text/markdown', buffer:Buffer.from('# Synthetic notes')})

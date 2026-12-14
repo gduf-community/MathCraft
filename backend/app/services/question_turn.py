@@ -30,6 +30,7 @@ from app.services.question_delivery import Progress, matches_reviewed_original, 
 from app.services.rag import (
     chapter_material, chat_flow, material_retrieval, question_gen, retrieval, sdk_tools,
 )
+from app.services.rag.attachment_generation import attachment_only
 from app.services.rag.chat_attachment_context import SCOPE_ATTACHMENT_REFERENCES, AttachmentContext
 from app.services.rag.llm import LLMError, friendly_error, observe_failure
 from app.services.rag.original_source import SourceExercise, original_candidate_id
@@ -53,6 +54,8 @@ class _ChapterEvidence:
 
     @classmethod
     def load(cls, params: GenerateParams, check: Callable[[], None]) -> "_ChapterEvidence":
+        if attachment_only(params):
+            return cls({})
         plan = params.question_plan
         chapters = ([item.target_chapter for item in plan.allocations] if plan else [])
         if params.target_chapter is not None:
@@ -156,6 +159,7 @@ class PendingCandidate(BaseModel):
     def restore(
         self, params: GenerateParams, *, same_attachment_material: bool,
         chapter_original_blocks_fn: question_gen.ChapterOriginalBlocksFn | None = None,
+        attachment_context: str = "",
     ) -> Question | None:
         """Restore a candidate only when its recorded source can still be verified."""
         question = self.question
@@ -166,7 +170,10 @@ class PendingCandidate(BaseModel):
         provenance = question.provenance
         if self.parent is not None and self.parent.item.provenance != provenance:
             return None
-        if provenance is not None:
+        if attachment_only(params):
+            if not same_attachment_material:
+                return None
+        elif provenance is not None:
             original = params.original_version and question_gen.is_pinned_original(provenance, params)
             summary = self.parent is not None and question_gen.is_pinned_summary(provenance, params)
             if not provenance.chunk_ids or not (original or summary):
@@ -176,10 +183,13 @@ class PendingCandidate(BaseModel):
                 return None
         elif question.classification == "variant":
             return None
-        if question.classification == "original" and not matches_reviewed_original(question, params):
+        if question.classification == "original" and not matches_reviewed_original(
+            question, params, attachment_context=attachment_context,
+        ):
             return None
         if not question_gen.chapter_evidence_matches(
             question, params, chapter_original_blocks_fn, parent=self.parent,
+            attachment_context=attachment_context,
         ):
             return None
         return QuestionWithParent.from_parent(question, self.parent) if self.parent else question
@@ -230,20 +240,20 @@ def load_published_questions(
     db: Session, user_id: str, params: GenerateParams, progress: QuestionProgress, *,
     same_attachment_material: bool,
     chapter_original_blocks_fn: question_gen.ChapterOriginalBlocksFn | None = None,
+    attachment_context: str = "",
 ) -> list[Question]:
     """Count only existing, owned publications whose reviewed content is still unchanged."""
+    binding = (None, None) if attachment_only(params) else (params.kb_id, params.doc_id)
     published = []
     known = set(progress.published_question_ids)
     for reference in progress.published_questions:
         if reference.question.id not in known:
             continue
         row = db.get(SavedQuestion, reference.question.id, populate_existing=True)
-        if (row is None or row.created_by != user_id or row.bank_id != params.kb_id
-                or row.document_id != params.doc_id):
+        if (row is None or row.created_by != user_id or (row.bank_id, row.document_id) != binding):
             continue
         batch = db.get(GenerationBatch, row.batch_id, populate_existing=True)
-        if (batch is None or batch.user_id != user_id or batch.bank_id != params.kb_id
-                or batch.document_id != params.doc_id):
+        if (batch is None or batch.user_id != user_id or (batch.bank_id, batch.document_id) != binding):
             continue
         try:
             actual_data = {**reference.question.model_dump(), **{
@@ -275,7 +285,7 @@ def load_published_questions(
             actual = actual.model_copy(update={"id": source_id})
         restored = reference.model_copy(update={"question": actual}).restore(
             candidate_params, same_attachment_material=same_attachment_material,
-            chapter_original_blocks_fn=chapter_original_blocks_fn,
+            chapter_original_blocks_fn=chapter_original_blocks_fn, attachment_context=attachment_context,
         )
         if restored is not None:
             restored.id = published_id
@@ -409,6 +419,7 @@ def approve_candidates(
     pinned = material_retrieval.MaterialScope(
         params.kb_id, params.doc_id, params.original_version, params.simplified_version,
     )
+    independent = attachment_only(params)
     evidence = chapter_evidence or _ChapterEvidence.load(params, cancel_check)
 
     def chapter_originals(round_params: GenerateParams) -> tuple[list[dict], bool]:
@@ -441,8 +452,9 @@ def approve_candidates(
         return {"selected": list(dict.fromkeys(chunk_ids))}
 
     material_ctx = replace(ctx, attachment_context=attachment_context)
-    tools = [*sdk_tools.material_tools(material_ctx, remember, pinned, include_chunk_ids=True),
-             select_generation_material]
+    tools = sdk_tools.material_tools(material_ctx, remember, pinned, include_chunk_ids=True)
+    if not independent:
+        tools = [*tools, select_generation_material]
     if evidence.materials:
         def check_material_access() -> None:
             cancel_check()
@@ -507,13 +519,14 @@ def approve_candidates(
         pool: list[Question], review_params: GenerateParams, _stems: list[str],
     ) -> tuple[list[Question], question_review.ReviewStats]:
         cancel_check()
-        if review_params.target_chapter is not None:
+        if not independent and review_params.target_chapter is not None:
             evidence.for_params(review_params)
         with Session(bind=review_bind) as review_db:
             return question_review.review_questions(
                 review_db, user_id, pool, review_params, doc_name, api_key, None,
                 progress=candidate_progress, cancel_check=cancel_check, deduplicate=False,
-                chapter_original_blocks_fn=chapter_originals,
+                attachment_context=attachment_context,
+                chapter_original_blocks_fn=None if independent else chapter_originals,
             )
 
     def refill(
@@ -523,7 +536,7 @@ def approve_candidates(
             cancel_check()
             return list(selected)
 
-        if refill_params.target_chapter is not None:
+        if not independent and refill_params.target_chapter is not None:
             evidence.for_params(refill_params)
 
         return question_gen.generate_questions(
@@ -533,8 +546,8 @@ def approve_candidates(
             allow_partial=True, on_failure=on_failure,
             original_retrieve_fn=selected_blocks if selected else None,
             attachment_context=attachment_context,
-            chapter_retrieve_fn=chapter_retrieve,
-            chapter_original_blocks_fn=chapter_originals,
+            chapter_retrieve_fn=None if independent else chapter_retrieve,
+            chapter_original_blocks_fn=None if independent else chapter_originals,
         )
 
     requested = (params.question_plan.total_count if params.question_plan is not None
@@ -546,7 +559,7 @@ def approve_candidates(
             progress_cb=delivery_progress, cancel_check=cancel_check, initial_events=initial_events,
             deduper=deduper, preapproved_originals=preapproved_originals,
             preapproved_questions=preapproved_questions,
-            api_key=api_key, material_tools=tools,
+            api_key=api_key, material_tools=tools, attachment_context=attachment_context,
             published_questions=published_questions,
         )
         details.update(delivered_count=len(questions), group_count=len(groups),
@@ -687,9 +700,13 @@ def _prepare_question_turn(
 
     def begin(params: GenerateParams) -> None:
         nonlocal generation_params
+        if (params.kb_id, params.doc_id) != question_planning.material_ids(ctx):
+            raise ValueError("出题材料与当前会话不一致")
         generation_params = params
         if ctx.on_generate is not None:
             ctx.on_generate(params)
+        if attachment_only(params):
+            return
         from app.services.rag import pdf_context
 
         pdf_context.set_scope(material_retrieval.MaterialScope(
@@ -735,7 +752,7 @@ def _prepare_question_turn(
     candidates = [item if isinstance(item, Question) else Question.model_validate(item)
                   for item in result.get("questions", [])]
     params = generation_params or generation.build_params_from_slots(
-        prepared.slots, *generation.require_material(ctx.session),
+        prepared.slots, *question_planning.material_ids(ctx),
     ).model_copy(update={"existing_questions": ctx.existing_questions})
     prepared.params = params
     directive = result.get("generation_directive")
@@ -758,6 +775,23 @@ def _prepare_question_turn(
         ], ensure_ascii=False, sort_keys=True)
         attachment_fingerprint = sha256(material.encode()).hexdigest()
     try:
+        if attachment_only(params):
+            if not generation_material.strip():
+                if ctx.images:
+                    prepared.reply = "截图中未识别出完整母题，请补充清晰截图或上传题目正文。"
+                    prepared.slots["parent_confirmation_pending"] = True
+                    prepared.done = False
+                    prepared.failure_code = RunErrorCode.NEED_CONFIRM
+                    prepared.delivery_reason = "parent_material_required"
+                    return prepared
+                raise ValueError("请提供可用的附件正文")
+            if params.question_plan and any(
+                item.target_chapter for item in params.question_plan.allocations
+            ):
+                catalog = question_planning.attachment_catalog(generation_material)
+                if any(item.target_chapter is not None and item.target_chapter not in catalog
+                       for item in params.question_plan.allocations):
+                    raise ValueError("当前附件与计划章节不一致，请重新确认出题范围")
         evidence = _ChapterEvidence.load(params, cancel_check)
     except ValueError as exc:
         prepared.reply = str(exc)
@@ -782,6 +816,7 @@ def _prepare_question_turn(
         return candidate.restore(
             candidate_params, same_attachment_material=same_material,
             chapter_original_blocks_fn=evidence.exercise_blocks,
+            attachment_context=generation_material,
         )
 
     published: list[Question] = []
@@ -793,6 +828,7 @@ def _prepare_question_turn(
                     attachment_fingerprint is not None
                     and progress_state.attachment_fingerprint == attachment_fingerprint
                 ), chapter_original_blocks_fn=evidence.exercise_blocks,
+                attachment_context=generation_material,
             )
     else:
         progress_state.published_questions = []
@@ -981,36 +1017,45 @@ def prepare_question_turn(
         slots.pop(PENDING_QUESTION_BATCH, None)
         ctx = replace(ctx, slot_state=slots)
     cancel_check()
-    scope = material_retrieval.pin_material(
-        *generation.require_material(ctx.session), user_id=ctx.user.id,
-    )
-    chapter_plan = question_planning.continuing_chapter_plan(
-        ctx.slot_state, scope.bank_id, scope.document_id,
-    )
-    if chapter_plan is not None:
-        scope = material_retrieval.MaterialScope(
-            scope.bank_id, scope.document_id, chapter_plan.original_version,
-            chapter_plan.simplified_version,
-        )
-    if ctx.restoring_pdf_evidence:
-        scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
-    if ctx.restoring_pdf_evidence:
-        saved = ctx.pdf_evidence
-    elif continue_task is False or closed:
-        saved = []
-    else:
-        saved = ctx.pdf_evidence or ctx.slot_state.get("_pdf_evidence", [])
-    with pdf_context.use_material(
-        scope, ctx.user.id, cancel_check, saved=saved, on_change=ctx.on_pdf_evidence,
-    ) as pdf_material:
-        prepared = _prepare_question_turn(
+
+    def prepare() -> PreparedQuestionTurn:
+        return _prepare_question_turn(
             ctx, mode, execute=execute, cancel_check=cancel_check, review_progress=review_progress,
             keep_slots_on_failure=keep_slots_on_failure, prior_shortage=prior_shortage,
         )
-        if pdf_material.evidence:
-            prepared.slots["_pdf_evidence"] = pdf_material.snapshot()
+
+    bank_id, document_id = question_planning.material_ids(ctx)
+    if not document_id:
+        prepared = prepare()
+        prepared.slots.pop("_pdf_evidence", None)
+    else:
+        scope = material_retrieval.pin_material(
+            bank_id, document_id, user_id=ctx.user.id,
+        )
+        chapter_plan = question_planning.continuing_chapter_plan(
+            ctx.slot_state, scope.bank_id, scope.document_id,
+        )
+        if chapter_plan is not None:
+            scope = material_retrieval.MaterialScope(
+                scope.bank_id, scope.document_id, chapter_plan.original_version,
+                chapter_plan.simplified_version,
+            )
+        if ctx.restoring_pdf_evidence:
+            scope = pdf_context.restored_scope(scope, ctx.pdf_evidence)
+        if ctx.restoring_pdf_evidence:
+            saved = ctx.pdf_evidence
+        elif continue_task is False or closed:
+            saved = []
         else:
-            prepared.slots.pop("_pdf_evidence", None)
+            saved = ctx.pdf_evidence or ctx.slot_state.get("_pdf_evidence", [])
+        with pdf_context.use_material(
+            scope, ctx.user.id, cancel_check, saved=saved, on_change=ctx.on_pdf_evidence,
+        ) as pdf_material:
+            prepared = prepare()
+            if pdf_material.evidence:
+                prepared.slots["_pdf_evidence"] = pdf_material.snapshot()
+            else:
+                prepared.slots.pop("_pdf_evidence", None)
     if prepared.params is not None and prepared.params.question_plan is not None:
         plan = prepared.params.question_plan
         prepared.slots["question_plan"] = plan.model_dump(mode="json")

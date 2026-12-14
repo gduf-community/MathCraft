@@ -91,11 +91,17 @@ class OpsRun(Base):
         ),
         CheckConstraint(
             "length(run_id) BETWEEN 1 AND 40 AND length(owner_user_id) BETWEEN 1 AND 40 "
-            "AND length(bank_id) BETWEEN 1 AND 40 AND length(document_id) BETWEEN 1 AND 40 "
+            "AND (bank_id IS NULL OR length(bank_id) BETWEEN 1 AND 40) "
+            "AND (document_id IS NULL OR length(document_id) BETWEEN 1 AND 40) "
             "AND (session_id IS NULL OR length(session_id) BETWEEN 1 AND 40) "
             "AND (task_id IS NULL OR length(task_id) BETWEEN 1 AND 40) "
             "AND (batch_id IS NULL OR length(batch_id) BETWEEN 1 AND 40)",
             name="ck_ops_identifiers",
+        ),
+        CheckConstraint(
+            "(bank_id IS NULL AND document_id IS NULL) OR "
+            "(bank_id IS NOT NULL AND document_id IS NOT NULL)",
+            name="ck_ops_material_pair",
         ),
         CheckConstraint(
             "(entrypoint = 'conversation' AND session_id IS NOT NULL AND task_id IS NULL) "
@@ -154,8 +160,8 @@ class OpsRun(Base):
     )
     session_id: Mapped[str | None] = mapped_column(String(40))
     task_id: Mapped[str | None] = mapped_column(String(40), unique=True)
-    bank_id: Mapped[str] = mapped_column(String(40), nullable=False)
-    document_id: Mapped[str] = mapped_column(String(40), nullable=False)
+    bank_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    document_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     batch_id: Mapped[str | None] = mapped_column(String(40), unique=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     requested_count: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -21,6 +21,7 @@ from app.services.question_dedup import QuestionDeduper, QuestionKey
 from app.evaluation.question_trace import trace_stage
 from app.services.question_review import ReviewStats
 from app.services.rag import llm, sdk_runtime
+from app.services.rag.attachment_generation import attachment_only
 from app.services.rag.original_source import (
     original_candidate_id, original_source_version, source_text,
 )
@@ -32,7 +33,9 @@ from app.services.rag.question_gen import (
     NeedConfirmError,
     OriginalCandidates,
     ParentRequired,
+    QuestionWithParent,
     QuestionOutputError,
+    chapter_evidence_matches,
     refill_candidate_key,
 )
 
@@ -86,9 +89,15 @@ class Reviewer(Protocol):
     ) -> tuple[list[Question], ReviewStats]: ...
 
 
-def matches_reviewed_original(question: Question, params: GenerateParams) -> bool:
+def matches_reviewed_original(
+    question: Question, params: GenerateParams, *, attachment_context: str = "",
+) -> bool:
     """Match a saved original to its document, scope, version and extracted content."""
     provenance = question.provenance
+    if attachment_only(params) and not chapter_evidence_matches(
+        question, params, None, attachment_context=attachment_context,
+    ):
+        return False
     version = original_source_version(params)
     return (
         question.classification == "original"
@@ -136,8 +145,11 @@ def review_with_refill(
     published_questions: list[Question] | None = None,
     api_key: str | None = None,
     material_tools: list[FunctionTool] | None = None,
+    attachment_context: str = "",
 ) -> tuple[list[Question], ReviewStats, list[GenerationReviewGroup]]:
     """Run one batch strategy; every generated candidate crosses fixed gates."""
+    if attachment_only(params):
+        material_tools = []
     plan = params.question_plan
     if (plan is not None and params.source_mode == "original"
             and params.original_shortage_choice == "fill_with_variants"):
@@ -297,6 +309,13 @@ def review_with_refill(
         last_review_guidance[key] = ("重复题目",)
         return False
 
+    def current_attachment(question: Question, key: GroupKey) -> bool:
+        return not attachment_only(params) or chapter_evidence_matches(
+            question, chapter_params(key[0]), None,
+            parent=question.parent if isinstance(question, QuestionWithParent) else None,
+            attachment_context=attachment_context, cancel_check=cancel_check,
+        )
+
     published_ids: set[str] = set()
     for question in published_questions or []:
         check_cancellation(cancel_check)
@@ -319,7 +338,9 @@ def review_with_refill(
                 and question.id not in preapproved_ids
                 and question.id not in published_ids
                 and question.target_chapter == chapters.get(key[0])
-                and matches_reviewed_original(question, chapter_params(key[0]))
+                and matches_reviewed_original(
+                    question, chapter_params(key[0]), attachment_context=attachment_context,
+                )
                 and (inventory is None or question.id in inventory.source_ids)
                 and "original" in sources_for(key[0])
                 and unique_approved(question, key)
@@ -337,6 +358,7 @@ def review_with_refill(
                 and valid_source(question)
                 and question.id not in published_ids
                 and question.target_chapter == chapters.get(key[0])
+                and current_attachment(question, key)
                 and unique_approved(question, key)):
             accepted.append(question.model_copy(deep=True))
             delivered[key] += 1
