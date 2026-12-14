@@ -112,6 +112,7 @@ def run_data_turn(ctx: ChatContext) -> dict:
                 positions = [item.position for item in targets]
                 displayed_reference = data_results.resolve_display_reference(
                     catalog, ctx.message, result_id, positions,
+                    proposed_names=[item.new_name for item in targets],
                     read_targets=lambda page: data_results.resolve_targets(
                         db, user, sid, result_id, page,
                     ),

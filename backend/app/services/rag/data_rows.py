@@ -38,7 +38,7 @@ def filter_label(entity: str, condition: dict) -> str | None:
     numeric_field = {"attempts": "score", "favorites": "difficulty_score",
                      "questions": "difficulty_score"}.get(entity)
     if field == numeric_field and op in _COMPARISONS:
-        number = _attempt_score(value)
+        number = _numeric_score(value)
         if number is not None:
             label = "得分" if field == "score" else "难度分"
             text = str(number)
@@ -82,8 +82,8 @@ def _match(value, op: str, expected) -> bool:
     return {"gt": a > b, "lt": a < b, "ge": a >= b, "le": a <= b}.get(op, False)
 
 
-def _attempt_score(value: object) -> Decimal | None:
-    """Parse an exact, finite score for an attempt equality filter."""
+def _numeric_score(value: object) -> Decimal | None:
+    """Compare stored scores and filter values at their decimal precision."""
     try:
         score = Decimal(str(value))
     except InvalidOperation:
@@ -223,9 +223,12 @@ def collect_rows(
         expected = f["value"]
         if raw_key == "difficulty" and isinstance(expected, str):
             expected = normalize_difficulty(expected)
-        if entity == "attempts" and raw_key == "score" and op == "eq":
-            score = _attempt_score(expected)
-            rows = [row for row in rows if row["raw"][raw_key] == score] if score is not None else []
+        if raw_key in {"score", "difficulty_score"} and op == "eq":
+            score = _numeric_score(expected)
+            if score is None:
+                rows = []
+            else:
+                rows = [row for row in rows if _numeric_score(row["raw"][raw_key]) == score]
         else:
             rows = [r for r in rows if _match(r["raw"].get(raw_key), op, expected)]
 

@@ -122,6 +122,58 @@ def test_delete_from_previous_page_checks_name_and_freezes_global_position(
     assert not any(paper.deleted for paper in papers)
 
 
+def test_page_rename_requires_the_displayed_position_and_requested_title(
+    client, teacher, db, resources, monkeypatch, sdk_model,
+):
+    """第二页首份须绑定全局第三份，校验新名且只生成预览。"""
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "detect_intent", lambda *a, **kw: {
+        "intent": "data", "confidence": "high",
+    })
+    names = ["A卷", "B卷", "C卷", "D卷"]
+    papers = [Paper(id=new_id("p"), name=name, owner_id=resources["owner"], closed=True)
+              for name in names]
+    db.add_all(papers)
+    db.commit()
+    selected = {}
+
+    def next_page(call):
+        page, = json.loads(call.input[-1]["content"])["prior_results"]
+        selected["result_id"] = page["result_id"]
+        return {**selected, "offset": 2}
+
+    def preview(position, title):
+        return {**selected, "operation": "rename_paper", "targets": [{
+            "position": position, "expected_name": names[position - 1], "new_name": title,
+        }]}
+
+    def retry(call, title):
+        assert _feedback(call)["error"] == "DATA_DISPLAY_REFERENCE"
+        return preview(3, title)
+
+    _script(sdk_model, monkeypatch, [
+        ("query_data", lambda _: {"queries": [
+            {"entity": "papers", "selection": {"order_by": "name", "limit": 2}},
+        ]}),
+        ("finish_data", lambda _: {"result_ids": []}),
+        ("read_result_page", next_page), ("finish_data", lambda _: {"result_ids": []}),
+        ("preview_result_change", lambda _: preview(1, "期末卷")),
+        ("preview_result_change", lambda call: retry(call, "其他卷")),
+        ("preview_result_change", lambda call: retry(call, "期末卷")),
+    ])
+    url = f"/api/chat/sessions/{resources['session_id']}/messages"
+    for message in ("查询试卷，每页两份", "展示第二页", "把第2页第1份改名为期末卷"):
+        response = client.post(url, headers=teacher, json={"mode": "data", "message": message})
+        assert response.status_code == 200, response.text
+    target, = response.json()["confirm"]["targets"]
+    assert (target["id"], target["expected_name"], target["new_name"]) == (
+        papers[2].id, "C卷", "期末卷",
+    )
+    db.expire_all()
+    assert [paper.name for paper in papers] == names
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_named_page_delete_checks_all_conditions_before_preview(
     client, teacher, db, resources, monkeypatch, sdk_model, conflict,

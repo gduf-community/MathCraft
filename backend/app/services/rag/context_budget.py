@@ -212,6 +212,13 @@ def _structured_result(output: str) -> object:
 
 
 def _trim_record_groups(result: dict[str, object], target: int) -> str | None:
+    pages = result.get("pages")
+    if isinstance(pages, list) and pages and all(
+        isinstance(page, dict) and "result_id" in page for page in pages
+    ):
+        return _trim_pages(pages, target, wrap=lambda kept: {**result, "pages": kept})
+    if "result_id" in result and "items" in result:
+        return _trim_pages([result], target, wrap=lambda kept: kept[0])
     projected = result.copy()
     for field, value in result.items():
         if field in _ERROR_FIELDS or not isinstance(value, (list, tuple)) or not value:
@@ -225,26 +232,50 @@ def _trim_record_groups(result: dict[str, object], target: int) -> str | None:
     return _json(projected) if projected != result else None
 
 
+def _trim_pages(
+    pages: list[dict[str, object]], target: int,
+    *, wrap: Callable[[list[dict[str, object]]], object],
+) -> str | None:
+    """Keep every result identity, even when no detail fits the model input."""
+    groups = [items if isinstance(items := page.get("items"), list) else [] for page in pages]
+
+    def render(limit: int) -> str:
+        kept = []
+        for page, items in zip(pages, groups, strict=True):
+            selected = _select_records(items, limit)
+            kept.append(page if len(selected) == len(items) else {
+                **page, "items": selected, "context_truncated": True,
+            })
+        return _json(wrap(kept))
+
+    return _fit_records(max(map(len, groups)), target, render)
+
+
 def _reduce_records(
     rows: list[object], target: int, *, wrap: Callable[[list[object]], object],
 ) -> str | None:
-    annotated = [(row, _is_error_record(row)) for row in rows]
-    removable_count = sum(not is_error for _, is_error in annotated)
-    if not removable_count:
+    return _fit_records(len(rows), target, lambda limit: _json(wrap(_select_records(rows, limit))))
+
+
+def _select_records(rows: list[object], limit: int) -> list[object]:
+    selected: list[object] = []
+    for row in rows:
+        if _is_error_record(row):
+            selected.append(row)
+        elif limit:
+            selected.append(row)
+            limit -= 1
+    return selected
+
+
+def _fit_records(count: int, target: int, render: Callable[[int], str]) -> str | None:
+    if not count:
         return None
-    low, high = 1, removable_count - 1
-    best = _json(wrap([row for row, is_error in annotated if is_error]))
+    low, high = 1, count
+    best = render(0)
     while low <= high:
         keep = (low + high) // 2
-        selected: list[object] = []
-        remaining = keep
-        for row, is_error in annotated:
-            if is_error:
-                selected.append(row)
-            elif remaining:
-                selected.append(row)
-                remaining -= 1
-        candidate = _json(wrap(selected))
+        candidate = render(keep)
         if estimate_text_tokens(candidate) <= target:
             best = candidate
             low = keep + 1

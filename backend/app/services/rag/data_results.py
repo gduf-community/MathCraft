@@ -351,6 +351,9 @@ _PAGE_PAPER_NAME = re.compile(
     r"\s*(?:名为|名称为|名字是|名称是|叫做|叫)\s*(?P<name>.+?)\s*的试卷[。！!]*\s*"
 )
 _PAGE_ACTION = re.compile(r"(?:请|帮我|把|将|整卷|删除|移除|取消收藏|清空|的|刚才|显示|展示|[，,])*")
+_PAGE_RENAME = re.compile(
+    r"(?:的?试卷)?(?:改名为|重命名为|更名为)(?P<title>[^,。!?;、]{1,128})[。!]?"
+)
 _PAGE_SUBJECT = re.compile(r"(?:的|试卷|组卷记录|记录|收藏|题目|结果|整卷|删除|移除|取消收藏|[。！!，,])*")
 _WHOLE_PAGE = re.compile(
     r"(?:请|帮我|把|将|整卷|删除|移除|取消收藏|清空|全部|所有|都|的|中|里|上|"
@@ -384,6 +387,7 @@ def _reference_error() -> AppError:
 def resolve_display_reference(
     recent_catalog: list[dict], message: str, result_id: str | None, positions: list[int],
     *, read_targets: Callable[[list[int]], list[dict]] | None = None,
+    proposed_names: list[str | None] | None = None,
 ) -> bool:
     """Validate a user's reference against committed displays; False permits ordinary matching."""
     text = "".join(unicodedata.normalize("NFKC", message).split())
@@ -452,11 +456,18 @@ def resolve_display_reference(
         ]
     elif selectors:
         start, end = selectors[0].start(), selectors[-1].end()
-        if pages and (
-            not re.fullmatch(r"(?:中|里|上)?的?", text[pages[0].end():start])
-            or not _PAGE_SUBJECT.fullmatch(_REFERENCE_ID.sub("", text[end:]))
-        ):
-            raise _reference_error()
+        if pages:
+            page = pages[0]
+            if not re.fullmatch(r"(?:中|里|上)?的?", text[page.end():start]):
+                raise _reference_error()
+            rename = _PAGE_RENAME.fullmatch(text[end:])
+            if rename:
+                if (len(selectors) != 1 or selectors[0].lastgroup != "ordinal"
+                        or re.search(r"删除|移除|取消收藏|清空", text[:page.start()])
+                        or (proposed_names is not None and proposed_names != [rename["title"]])):
+                    raise _reference_error()
+            elif not _PAGE_SUBJECT.fullmatch(_REFERENCE_ID.sub("", text[end:])):
+                raise _reference_error()
         if not pages and re.search(r"(?<!改)名为|名称|名字是|叫做|叫", text):
             raise _reference_error()
         if (re.search(r"(?:以及|还有|和|与|或|跟|、|到|至)$", text[:start])

@@ -9,8 +9,9 @@ from sqlalchemy import event, select
 from app.db import SessionLocal
 from app.errors import AppError
 from app.models import BankMember, ChatSession, DataResult, Favorite, FavoriteGroup, Paper, User
-from app.models import PaperAttempt, SpaceMember, StudySpace
+from app.models import PaperAttempt, Question, SpaceMember, StudySpace
 from app.models.base import utcnow
+from app.services.rag import context_budget
 from app.services.rag import data_results as results
 from app.services.rag.data_rows import target_version
 from conftest import create_bank, make_questions
@@ -191,6 +192,47 @@ def test_full_statistics_truncation_and_empty_result(db, scope, monkeypatch):
     first, second = results.recent_results(db, user, sid)
     assert first["result_id"] == empty["result_id"] and first["shown_positions"] == []
     assert second["result_id"] == page["result_id"] and second["shown_positions"] == [2]
+
+
+def test_difficulty_equality_matches_numeric_values_in_questions_and_favorites(db, scope):
+    user, sid = scope
+    ids = make_questions(db, user.id, [("compute", "1", 5)] * 3)
+    db.add(FavoriteGroup(id="group", user_id=user.id, name="考试"))
+    db.flush()
+    for i, score in enumerate((3.0, 3.1, 3.001)):
+        db.get(Question, ids[i]).difficulty_score = score
+        db.add(Favorite(id=f"fav-{i}", user_id=user.id, question_id=ids[i], group_id="group"))
+    db.commit()
+    for entity, keys in (("questions", ids), ("favorites", ["fav-0", "fav-1", "fav-2"])):
+        for value, expected in (("3", [keys[0]]), (3, [keys[0]]), ("3.10", [keys[1]]), ("NaN", [])):
+            page = results.query(db, user, sid, "original", {
+                "entity": entity, "filters": [{"field": "difficulty_score", "op": "eq",
+                                                "value": value}],
+            })
+            assert page["total"] == len(expected)
+            assert [item["id"] for item in page["items"]] == expected
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_tool_budget_keeps_page_identity_and_marks_partial_details(db, scope, wrapped):
+    user, sid = scope
+    page = papers(db, user, sid, limit=3)
+    page["items"][1]["cells"]["试卷"] = "模拟试卷" * 500
+    page["items"].append({"error": "DATA_CHANGED"})
+    original = repr({"pages": [page]} if wrapped else page)
+    call = {"type": "function_call_output", "call_id": "query", "output": original}
+    budget = 650
+    projected, saved = context_budget.trim_tool_outputs(
+        [call], context_budget.estimate_text_tokens(original) - budget,
+    )
+    output = projected[0]["output"]
+    assert saved > 0 and context_budget.estimate_text_tokens(output) <= budget
+    parsed = json.loads(output)
+    if wrapped:
+        parsed, = parsed["pages"]
+    assert parsed == {**page, "items": [page["items"][0], page["items"][-1]],
+                      "context_truncated": True}
+    assert call["output"] == original and projected[0]["call_id"] == "query"
 
 
 def test_favorite_version_and_full_precision_decimal_payload(db, scope, monkeypatch):
