@@ -391,6 +391,20 @@ def test_stale_versions_cannot_mutate_draft_and_discard_survives_reload(
     assert _saved_question(client, teacher, original_question) == original_question
 
 
+def test_original_edit_rejects_incomplete_options(client, teacher, original_question, db):
+    row = db.get(SavedQuestion, original_question["id"])
+    row.classification = "original"
+    db.commit()
+    url = f"/api/questions/{row.id}"
+    before = _saved_question(client, teacher, original_question)
+    response = client.put(url, headers=teacher, json={"options": [{}]})
+    assert response.status_code == 422, response.text
+    assert _saved_question(client, teacher, original_question) == before
+    saved = _json(client.put(url, headers=teacher, json={"options": FIRST_OPTIONS}))
+    assert saved["options"] == FIRST_OPTIONS
+    assert saved["classification"] == "variant"
+
+
 def test_manual_question_edit_conflicts_with_draft_save(
     client, teacher, original_question, revision_session,
 ):

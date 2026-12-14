@@ -9,7 +9,8 @@ from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_val
 
 from app.schemas.model_diagnostic import DiagnosticKind
 from app.schemas.question import (
-    ChapterReference, Difficulty, ExistingQuestion, OriginalShortage, OriginalShortageChoice, Question,
+    ChapterReference, Difficulty, ExistingQuestion, OptionItem, OriginalShortage,
+    OriginalShortageChoice, Question,
     QuestionClassification, QuestionProvenance, QuestionType, SourceMode,
 )
 
@@ -72,7 +73,7 @@ class QuestionUpdateBody(BaseModel):
     score: int | None = Field(default=None, ge=1, le=100)
     difficulty: Difficulty | None = None
     stem: str | None = Field(default=None, min_length=1)
-    options: list[dict] | None = None
+    options: list[OptionItem] | None = None
     answer: str | None = None
     analysis: str | None = None
     knowledge_point: str | None = Field(default=None, max_length=255)

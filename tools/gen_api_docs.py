@@ -109,6 +109,8 @@ def main() -> int:
         "已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的",
         " `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。",
         "题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。",
+        "`PUT /api/questions/{question_id}` 的 `options` 每项须含字符串 `label` 和 `text`，"
+        "格式错误返回 422，传空数组清空选项。",
         "参见[单题对话修订设计](design/单题对话修订设计.md)。",
         "数据查询结果保留稳定序号和原任务 ID，可在有效期内续读。",
         "写预览包含逐项目标、预期值和版本；确认后可重读原任务回执。参见",

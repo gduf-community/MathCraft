@@ -145,7 +145,10 @@ def update_question(
     if body.stem is not None:
         q.stem = body.stem
     if body.options is not None:
-        q.options_json = json.dumps(body.options, ensure_ascii=False) if body.options else None
+        q.options_json = (
+            json.dumps([item.model_dump() for item in body.options], ensure_ascii=False)
+            if body.options else None
+        )
     if body.answer is not None:
         q.answer = body.answer
     if body.analysis is not None:
