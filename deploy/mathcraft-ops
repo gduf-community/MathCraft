@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 1 ] || exit 64
+cd /opt/mathcraft/deploy
+case "$1" in
+  status) set -- ps -a ;;
+  logs-backend|logs-frontend|logs-redis) set -- logs --no-color --tail 100 "${1#logs-}" ;;
+  restart-backend|restart-frontend|restart-redis) set -- restart --no-deps "${1#restart-}" ;;
+  start) set -- start ;;
+  stop) set -- stop ;;
+  ping) set -- exec -T redis redis-cli ping ;;
+  *) exit 64 ;;
+esac
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /usr/bin/docker compose -p mathcraft-prod -f /opt/mathcraft/deploy/compose.yml "$@"

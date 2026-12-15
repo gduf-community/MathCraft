@@ -274,3 +274,4 @@ uv run ruff check app tests
 - [账号与权限](../docs/implementation/账号系统整合与审查修复.md)、[知识库说明](../docs/design/知识库模块说明.md)、[模型配置](../docs/design/模型配置来源与普通知识库流程.md)：功能与配置边界。
 - 后台方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[运行台账基础](../docs/design/运维后台运行台账基础.md)、[入口接入](../docs/design/运维后台出题入口接入.md)和[查询 V2](../docs/design/运维查询V2接口与查询设计.md)。台账覆盖对话出题，管理员查询与 V2 前端继续读取历史记录。
 - 出题阶段事件与独立裁判评估见[运行事件与离线评估设计](../docs/design/运行事件与离线评估设计.md)和[运维后台运行手册](../docs/operations/运维后台运行手册.md)。
+- 生产容器的配置挂载、迁移及管理员初始化见[部署说明](../deploy/README.md)。

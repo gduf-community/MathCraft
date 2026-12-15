@@ -63,6 +63,7 @@ MathCraft/
 │   └── ops_g0/               # 已退役的 G0 工具和独立测试
 ├── apps/desktop/             # 桌面客户端预留目录
 ├── packages/contracts/       # 共享契约预留目录
+├── deploy/                   # 生产 Compose、镜像、Nginx 和受限运维入口
 ├── compose.yaml              # 本地 Redis 容器
 ├── pyproject.toml            # 仓库级依赖与检查配置
 ├── openapi.json              # 接口契约
@@ -72,7 +73,9 @@ MathCraft/
 
 ## 启动方法
 
-以下命令以 PowerShell 为例。先在终端进入仓库根目录，即包含 `compose.yaml`、`backend/` 和 `frontend/` 的目录；Redis、后端、前端按顺序启动。
+Linux 服务器请按[容器部署与 JumpServer 运维](deploy/README.md)启动全栈，默认入口为宿主机 `127.0.0.1:18080`，对外需 HTTPS。
+
+以下本地命令以 PowerShell 为例。先在终端进入仓库根目录，即包含 `compose.yaml`、`backend/` 和 `frontend/` 的目录；Redis、后端、前端按顺序启动。
 
 ### 1. 准备环境
 
