@@ -1,4 +1,6 @@
 Cmnd_Alias MATHCRAFT = /usr/local/sbin/mathcraft-ops status, \
+    /usr/local/sbin/mathcraft-ops pull, \
+    /usr/local/sbin/mathcraft-ops deploy, \
     /usr/local/sbin/mathcraft-ops ping, \
     /usr/local/sbin/mathcraft-ops start, \
     /usr/local/sbin/mathcraft-ops stop, \

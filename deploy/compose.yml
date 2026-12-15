@@ -12,9 +12,7 @@ services:
       timeout: 3s
       retries: 12
   backend:
-    build:
-      context: ../backend
-      dockerfile: ../deploy/backend.Dockerfile
+    image: ghcr.io/gduf-community/mathcraft-backend:${MATHCRAFT_VERSION:?Set MATHCRAFT_VERSION in .env}
     restart: unless-stopped
     depends_on:
       redis:
@@ -38,11 +36,7 @@ services:
       retries: 8
       start_period: 30s
   frontend:
-    build:
-      context: ../frontend
-      dockerfile: ../deploy/frontend.Dockerfile
-      additional_contexts:
-        config: .
+    image: ghcr.io/gduf-community/mathcraft-frontend:${MATHCRAFT_VERSION:?Set MATHCRAFT_VERSION in .env}
     restart: unless-stopped
     depends_on:
       backend:

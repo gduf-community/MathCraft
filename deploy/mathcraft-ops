@@ -2,7 +2,18 @@
 set -eu
 [ "$#" -eq 1 ] || exit 64
 cd /opt/mathcraft/deploy
+compose() {
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /usr/bin/docker compose --env-file /opt/mathcraft/deploy/.env -p mathcraft-prod -f /opt/mathcraft/deploy/compose.yml "$@"
+}
 case "$1" in
+  pull) set -- pull backend frontend ;;
+  deploy)
+    compose pull backend frontend
+    compose stop frontend backend
+    compose up -d --wait redis
+    compose run --rm --no-deps backend alembic upgrade head
+    compose up -d --wait --force-recreate --no-deps backend frontend
+    exit 0 ;;
   status) set -- ps -a ;;
   logs-backend|logs-frontend|logs-redis) set -- logs --no-color --tail 100 "${1#logs-}" ;;
   restart-backend|restart-frontend|restart-redis) set -- restart --no-deps "${1#restart-}" ;;
@@ -11,4 +22,4 @@ case "$1" in
   ping) set -- exec -T redis redis-cli ping ;;
   *) exit 64 ;;
 esac
-exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /usr/bin/docker compose -p mathcraft-prod -f /opt/mathcraft/deploy/compose.yml "$@"
+compose "$@"

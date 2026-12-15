@@ -99,3 +99,51 @@ jobs:
             release-dist/*.zip
             release-dist/SHA256SUMS
           if-no-files-found: error
+
+  images:
+    name: Publish versioned images and deployment files
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_SHA: ${{ needs.validate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+      - name: Prepare deployment files and validate image references
+        run: |
+          export MATHCRAFT_VERSION="${RELEASE_VERSION/+/_}"
+          test "${#MATHCRAFT_VERSION}" -le 128
+          mkdir deploy-dist
+          cp deploy/{compose.yml,mathcraft-ops,mathcraft.sudoers,README.md} deploy-dist/
+          cp backend/.env.example deploy-dist/backend.env.example
+          echo "MATHCRAFT_VERSION=$MATHCRAFT_VERSION" > deploy-dist/version.env
+          docker compose -f deploy-dist/compose.yml config --quiet
+          sh -n deploy-dist/mathcraft-ops
+          sudo visudo -cf deploy-dist/mathcraft.sudoers
+      - name: Build both images before publishing
+        run: |
+          version="${RELEASE_VERSION/+/_}"
+          labels=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$RELEASE_SHA")
+          docker build "${labels[@]}" -t "ghcr.io/gduf-community/mathcraft-backend:$version" -f deploy/backend.Dockerfile backend
+          docker build "${labels[@]}" -t "ghcr.io/gduf-community/mathcraft-frontend:$version" -f deploy/frontend.Dockerfile --build-context config=deploy frontend
+      - name: Publish to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version="${RELEASE_VERSION/+/_}"
+          docker push "ghcr.io/gduf-community/mathcraft-backend:$version"
+          docker push "ghcr.io/gduf-community/mathcraft-frontend:$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mathcraft-deploy-${{ needs.validate.outputs.version }}
+          path: deploy-dist/
+          if-no-files-found: error
