@@ -73,7 +73,7 @@ MathCraft/
 
 ## 启动方法
 
-Linux 服务器请按[容器部署与 JumpServer 运维](deploy/README.md)启动全栈，默认入口为宿主机 `127.0.0.1:18080`，对外需 HTTPS。
+Linux amd64 服务器请按[容器部署与 JumpServer 运维](deploy/README.md)使用 GitHub Actions 在版本标签推送后发布的 GHCR 镜像。部署包的 version.env 复制为同目录 .env，提供必填的 MATHCRAFT_VERSION。默认入口为宿主机 `127.0.0.1:18080`，对外需 HTTPS。
 
 以下本地命令以 PowerShell 为例。先在终端进入仓库根目录，即包含 `compose.yaml`、`backend/` 和 `frontend/` 的目录；Redis、后端、前端按顺序启动。
 
