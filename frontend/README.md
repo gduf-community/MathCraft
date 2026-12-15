@@ -212,3 +212,4 @@ Phoenix 由后端独立接入，不新增前端必需跳转或正文查看；其
 - [知识库模块说明](../docs/design/知识库模块说明.md)、[题目收藏页面设计](../docs/design/题目收藏页面设计.md)：题库、上传预览与收藏。
 - 运维方案：[系统方案说明](../docs/design/运维后台系统方案说明.md)、[模块说明](../docs/design/运维后台模块说明.md)、[三人分工](../docs/implementation/运维后台三人实施分工方案.md)、[运行手册](../docs/operations/运维后台运行手册.md)和[Phoenix 可选扩展](../docs/design/Phoenix可选扩展.md)；当前演示边界见 [STUBS](../STUBS.md)。
 - [运维代码审查与精简](../docs/implementation/运维后台代码审查与精简.md)：独立双轴审查、冗余删除依据及回归结果。
+- 生产容器使用 Nginx 同源代理，构建与 HTTPS 接入见[部署说明](../deploy/README.md)。

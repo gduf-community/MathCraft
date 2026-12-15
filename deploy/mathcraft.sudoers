@@ -1,0 +1,11 @@
+Cmnd_Alias MATHCRAFT = /usr/local/sbin/mathcraft-ops status, \
+    /usr/local/sbin/mathcraft-ops ping, \
+    /usr/local/sbin/mathcraft-ops start, \
+    /usr/local/sbin/mathcraft-ops stop, \
+    /usr/local/sbin/mathcraft-ops logs-backend, \
+    /usr/local/sbin/mathcraft-ops logs-frontend, \
+    /usr/local/sbin/mathcraft-ops logs-redis, \
+    /usr/local/sbin/mathcraft-ops restart-backend, \
+    /usr/local/sbin/mathcraft-ops restart-frontend, \
+    /usr/local/sbin/mathcraft-ops restart-redis
+%mathcraft-ops ALL=(root) NOPASSWD: NOSETENV: MATHCRAFT
