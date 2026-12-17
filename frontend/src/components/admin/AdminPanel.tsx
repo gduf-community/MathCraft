@@ -164,7 +164,7 @@ function Console({ layout }: { layout: ReturnType<typeof useAdminLayout> }) {
 export default function AdminPanel() {
   const layout = useAdminLayout()
   const { compact, spacious } = layout
-  return <ConfigProvider locale={zhCN} theme={{
+  return <ConfigProvider locale={zhCN} wave={{ disabled: true }} theme={{
     token: { colorPrimary: '#1677ff', colorText: '#14213d', colorTextSecondary: '#637593',
       colorBorderSecondary: '#e7ebf2', colorBgLayout: '#f5f7fa', borderRadius: 6,
       borderRadiusLG: 8, fontFamily: '"Microsoft YaHei", "PingFang SC", sans-serif' },
