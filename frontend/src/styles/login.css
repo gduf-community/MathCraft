@@ -882,7 +882,22 @@
 .auth-error { color: #9a2635; background: #fff1f2; }
 .auth-notice button, .auth-challenge button { display: inline-block; margin-left: 8px; color: #0b4fb8; text-decoration: underline; min-height: 32px; }
 .auth-code-block { display: grid; gap: 10px; min-width: 0; }
-.auth-challenge { min-height: 65px; max-width: 100%; overflow-x: auto; font-size: 12px; }
+.auth-challenge { min-height: 65px; min-width: 0; max-width: 100%; font-size: 12px; }
+.auth-challenge__widget { overflow-x: auto; }
+.auth-challenge__loading { display: flex; align-items: center; gap: 8px; min-height: 65px; }
+.auth-challenge__widget:not(:empty) + .auth-challenge__loading { display: none; }
+.auth-challenge__loading::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border: 2px solid #cbd5e1;
+  border-top-color: #0b4fb8;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .auth-challenge__loading::before { animation: challenge-spin 1s linear infinite; }
+}
+@keyframes challenge-spin { to { transform: rotate(360deg); } }
 .auth-dev { display: flex; gap: 12px; margin-top: 12px; font-size: 12px; color: #465a73; }
 .auth-dev button { min-height: 44px; }
 .auth-stage button:disabled { opacity: .5; cursor: not-allowed; }

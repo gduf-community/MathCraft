@@ -174,7 +174,7 @@ export function onSessionCleared(listener: () => void) {
   return () => { listeners.delete(listener) }
 }
 async function fetchAuthConfig(): Promise<AuthConfig> {
-  const response = await fetch(apiUrl('/api/auth/config'), { credentials: 'include', cache: 'no-store' })
+  const response = await fetch(apiUrl('/api/auth/config'), { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) })
   if (!response.ok) throw await failure(response)
   const value: unknown = await response.json()
   if (!isRecord(value) || typeof value.site_key !== 'string'
@@ -202,7 +202,8 @@ async function withSessionLock<T>(action: () => Promise<T>): Promise<T> {
   if (!navigator.locks) throw new ApiError('当前浏览器不支持安全会话协调，请使用新版浏览器')
   return navigator.locks.request('mathcraft-refresh', action)
 }
-export async function refreshSession(): Promise<void> {
+export type LoginConfig = Omit<AuthConfig, 'csrf_token'>
+export async function refreshSession(onLoginRequired?: (config: LoginConfig) => void): Promise<void> {
   if (pendingLogoutToken || tabState.blocked) throw new ApiError('会话已结束，请重新登录；退出未确认时可重试退出', 'SESSION_ENDED', 401)
   if (refreshFlight?.generation === generation) return refreshFlight.promise
   const started = generation
@@ -210,9 +211,13 @@ export async function refreshSession(): Promise<void> {
   const flight = { generation: started, promise: Promise.resolve() }
   flight.promise = withSessionLock(async () => {
     assertCurrentSession(started)
-    await fetchAuthConfig()
+    const config = await fetchAuthConfig()
     assertCurrentSession(started)
     const response = await fetch(apiUrl('/api/auth/refresh'), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: '{}' })
+    if (response.status === 401 && onLoginRequired && started === generation) {
+      const { site_key, available, turnstile_enabled, admin_contact, development_accounts_enabled } = config
+      onLoginRequired({ site_key, available, turnstile_enabled, admin_contact, development_accounts_enabled })
+    }
     if (!response.ok) throw await failure(response)
     const result = parseLoginResult(await response.json())
     assertCurrentSession(started)

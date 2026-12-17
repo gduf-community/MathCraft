@@ -571,8 +571,13 @@ try {
   assert.equal(cloudflareRequests, disabledCloudflareRequests)
   authAvailable = true; turnstileEnabled = undefined
   console.log('PASS 开关严格 boolean 校验、缺省启用兼容；available=false 继续阻止密码登录')
+  const configCount = () => calls.filter(call => call.path === '/api/auth/config').length
+  const beforeLoginConfig = configCount()
   user = fixture(); await openLogin()
   await page.waitForFunction(() => Boolean(window.turnstile))
+  await submitLogin.waitFor()
+  await page.waitForFunction(() => !document.querySelector('.login-cta')?.disabled)
+  assert.equal(configCount() - beforeLoginConfig, 1, '首次登录复用会话恢复配置')
   assert.ok(cloudflareRequests > disabledCloudflareRequests, '缺省启用仍加载原 Turnstile 流程')
   await page.screenshot({ path: join(artifacts, 'login-desktop.png'), fullPage: true })
   for (const width of [1440, 375]) {

@@ -2,7 +2,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { ArrowRight, Eye, EyeOff, LockKeyhole, UserRound } from 'lucide-react'
-import { ApiError, developmentAccount, getAuthConfig, loginAccount } from '../../api/auth'
+import { ApiError, developmentAccount, loginAccount } from '../../api/auth'
+import type { LoginConfig } from '../../api/session'
 import type { AuthRole, AuthUser } from '../../api/auth'
 import { useAuth } from '../../store/AuthContext'
 import { AuthDialog } from './AuthDialog'
@@ -17,7 +18,7 @@ export default function LoginPage() {
   const emailLoginRef = useRef<HTMLButtonElement>(null)
   const [role, setRole] = useState<Exclude<AuthRole, 'admin'>>('student')
   const [showPassword, setShowPassword] = useState(false)
-  const { signIn, restoreError, logoutError, authNotice, restore, logout } = useAuth()
+  const { loginConfig, signIn, restoreError, logoutError, authNotice, restore, logout } = useAuth()
   const [dialog, setDialog] = useState<'email' | 'reset' | 'bind' | null>(null)
   const [account, setAccount] = useState('')
   const [password, setPassword] = useState('')
@@ -28,8 +29,9 @@ export default function LoginPage() {
   const [status, setStatus] = useState('')
   const [retryAt, setRetryAt] = useState(0)
   const [now, setNow] = useState(Date.now)
-  const [devEnabled, setDevEnabled] = useState(false)
-  const [adminContact, setAdminContact] = useState('请联系本校或平台管理员')
+  const [config, setConfig] = useState<LoginConfig | undefined>(loginConfig)
+  const adminContact = config?.admin_contact || '请联系本校或平台管理员'
+  const devEnabled = import.meta.env.DEV && window.location.hostname === '127.0.0.1' && config?.development_accounts_enabled === true
 
   useEffect(() => {
     const viewport = window.visualViewport
@@ -52,21 +54,6 @@ export default function LoginPage() {
     }
   }, [])
 
-  useEffect(() => {
-    let active = true
-    async function loadConfig() {
-      try {
-        const config = await getAuthConfig()
-        if (!active) return
-        setAdminContact(config.admin_contact || '请联系本校或平台管理员')
-        setDevEnabled(import.meta.env.DEV && window.location.hostname === '127.0.0.1' && config.development_accounts_enabled === true)
-      } catch (error: unknown) {
-        if (active) setStatus(error instanceof Error ? error.message : '认证配置加载失败')
-      }
-    }
-    void loadConfig()
-    return () => { active = false }
-  }, [])
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(id)
@@ -340,7 +327,7 @@ export default function LoginPage() {
           <fieldset className="auth-fields" disabled={busy}>
             <label className="auth-field"><span>登录账号</span><span className="login-field__box"><UserRound size={18} className="login-field__icon" aria-hidden="true" /><input aria-label="登录账号" placeholder="请输入管理员分配的登录账号" required autoComplete="username" value={account} maxLength={64} onChange={event => setAccount(event.target.value)} /></span></label>
             <label className="auth-field"><span>密码</span><span className="login-field__box"><LockKeyhole size={18} className="login-field__icon" aria-hidden="true" /><input aria-label="密码" placeholder="请输入密码" type={showPassword ? 'text' : 'password'} autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)} /><button className="login-reveal" type="button" aria-label={showPassword ? '隐藏密码' : '显示密码'} aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}</button></span></label>
-            <Turnstile key={epoch} action="password_login" onToken={setToken} onRequired={setTurnstileRequired} />
+            <Turnstile key={epoch} initialConfig={epoch === 0 ? loginConfig : undefined} onConfig={setConfig} action="password_login" onToken={setToken} onRequired={setTurnstileRequired} />
           </fieldset>
           <div className="login-assist">
             <button ref={emailLoginRef} className="login-link auth-link" type="button" disabled={busy} onClick={() => openDialog('email')}>邮箱登录</button>
