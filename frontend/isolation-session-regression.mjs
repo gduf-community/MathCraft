@@ -461,7 +461,8 @@ console.log('PASS: queued cookie mutations reject obsolete generations before se
 const providerSource = (await readFile(new URL('./src/store/AuthContext.tsx', import.meta.url), 'utf8'))
   .replace("import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'", 'const { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } = globalThis.testHooks')
   .replace("import { fetchAuthUser, logout as authLogout } from '../api/auth'", 'const { fetchAuthUser, authLogout } = globalThis.testAuth')
-  .replace("import { ApiError, onSessionCleared, refreshSession } from '../api/session'", 'const { ApiError, onSessionCleared, refreshSession } = globalThis.testAuth')
+  .replace(/^import .* from '\.\.\/api\/session'$/m, 'const { ApiError, onSessionCleared, refreshSession } = globalThis.testAuth')
+  .replace(/^import .* from '\.\.\/components\/auth\/turnstileLoader'$/m, 'const preloadTurnstile = () => {}')
   .replace('return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>', 'void children; return value')
 for (const fail of [false, true]) {
   let cursor = 0
