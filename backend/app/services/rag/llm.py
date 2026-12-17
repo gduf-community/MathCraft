@@ -557,18 +557,51 @@ class ThinkingProbe:
             self._cache[self._key] = index
 
 
-def _completion_request(client: OpenAI, kwargs: dict):
+def report_usage(
+    runtime: LlmRuntime, usage: object | None, *, success: bool, scene: str,
+) -> None:
+    """Keep accounting failures separate from provider retries."""
+    try:
+        from app.services.model_usage import record_usage
+
+        record_usage(runtime, usage, success=success, scene=scene)
+    except Exception:
+        logger.warning("模型用量采集失败 scene=%s", scene)
+
+
+def tracked_completion(
+    runtime: LlmRuntime, call: Callable[[], _ModelResult], *, scene: str = "chat",
+    stream: bool = False,
+) -> _ModelResult:
+    """Record one attempt, deferring an opened stream until consumption ends."""
+    try:
+        response = call()
+    except Exception:
+        report_usage(runtime, None, success=False, scene=scene)
+        raise
+    if not stream:
+        report_usage(runtime, getattr(response, "usage", None), success=True, scene=scene)
+    return response
+
+
+def _completion_request(client: OpenAI, kwargs: dict, runtime: LlmRuntime):
     """Trace each non-streaming provider request without recording its content."""
     if kwargs.get("stream"):
         try:
-            return client.chat.completions.create(**kwargs, stream_options={"include_usage": True})
+            return tracked_completion(
+                runtime, lambda: client.chat.completions.create(
+                    **kwargs, stream_options={"include_usage": True},
+                ), stream=True,
+            )
         except APIStatusError as exc:
             if (exc.status_code not in (400, 422) or
                     "stream_options" not in str(exc).lower()):
                 raise
-            return client.chat.completions.create(**kwargs)
+            return tracked_completion(
+                runtime, lambda: client.chat.completions.create(**kwargs), stream=True,
+            )
     with trace_stage("llm.request") as details:
-        response = client.chat.completions.create(**kwargs)
+        response = tracked_completion(runtime, lambda: client.chat.completions.create(**kwargs))
         usage = getattr(response, "usage", None)
         if usage is not None:
             for name, field in (("usage_in", "prompt_tokens"), ("usage_out", "completion_tokens")):
@@ -590,10 +623,10 @@ def _create_with_thinking(
         request = {**kwargs, "extra_body": extra_body} if extra_body is not None else kwargs
         try:
             if model_slot_held:
-                response = _completion_request(client, request)
+                response = _completion_request(client, request, runtime)
             else:
                 response = run_with_model_slot(
-                    lambda: _completion_request(client, request), cancel_check,
+                    lambda: _completion_request(client, request, runtime), cancel_check,
                 )
         except APIStatusError as exc:
             if not probe.retry_after(index, exc):
@@ -619,9 +652,9 @@ def _create(
         )
     check_cancellation(cancel_check)
     if model_slot_held:
-        return _completion_request(client, kwargs)
+        return _completion_request(client, kwargs, runtime)
     return run_with_model_slot(
-        lambda: _completion_request(client, kwargs), cancel_check,
+        lambda: _completion_request(client, kwargs, runtime), cancel_check,
     )
 
 
@@ -798,15 +831,19 @@ def chat_stream(
                 kwargs, runtime, api_key, thinking_off, cancel_check, thinking=thinking,
                 model_slot_held=True,
             )
+            stream_usage = None
+            completed = False
             try:
                 chunks = iter(resp)
                 while True:
                     with private_model_logs():
                         chunk = next(chunks, None)
                     if chunk is None:
+                        completed = True
                         break
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
+                        stream_usage = usage
                         record_stream_usage(getattr(resp, "response", None), usage)
                     choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
                     delta = getattr(choice, "delta", None) if choice else None
@@ -814,8 +851,11 @@ def chat_stream(
                     if piece:
                         yield piece
             finally:
-                with private_model_logs():
-                    resp.close()
+                try:
+                    with private_model_logs():
+                        resp.close()
+                finally:
+                    report_usage(runtime, stream_usage, success=completed, scene="chat")
         check_cancellation(cancel_check)
     except GenerationCanceled:
         raise

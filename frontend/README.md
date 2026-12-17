@@ -118,21 +118,27 @@ CI 使用 Ubuntu 24.04 runner 预装的 Chromium 系统库。精简 Linux 环境
 
 `npm test` 与 `npm run test:regression` 都会先执行 TypeScript 检查和一次生产构建，再按以下固定顺序逐个运行脚本：
 
-1. `auth-session-regression.mjs`：HTTP、刷新与 XHR 上传的会话边界。
-2. `logout-session-regression.mjs`：退出、失败重试与身份清理。
-3. `isolation-session-regression.mjs`：标签、恢复、下载与环境文件隔离。
-4. `document-upload-regression.mjs`：真实上传组件、校验与部分失败重试。
-5. `document-preview-regression.mjs`：预览传输、渲染、取消与下载。
-6. `admin-panel-regression.mjs`：管理员面板、账号操作与模型配置。
-7. `merge-frontend-regression.mjs`：主线整合、会话竞态、聊天与通知。
-8. `ops-panel-regression.mjs`：V2 页面、筛选分页、错误、竞态、窄屏与生产产物。
-9. `e2e-auth.mjs`：完整认证页面与多标签流程，自动启动并关闭本地隔离 Vite。
+1. `latex-regression.mjs` 检查数学公式渲染。
+2. `auth-session-regression.mjs`：HTTP、刷新与 XHR 上传的会话边界。
+3. `logout-session-regression.mjs`：退出、失败重试与身份清理。
+4. `isolation-session-regression.mjs`：标签、恢复、下载与环境文件隔离。
+5. `document-upload-regression.mjs`：真实上传组件、校验与部分失败重试。
+6. `document-preview-regression.mjs`：预览传输、渲染、取消与下载。
+7. `admin-panel-regression.mjs`：管理员面板、账号操作与模型配置。
+8. `admin-workflows-regression.mjs` 使用本地 5189 端口预览已构建的控制台，验证模型占位、单价保存、用量明细、批量开户与移动导航。
+9. `merge-frontend-regression.mjs`：主线整合、会话竞态、聊天与通知。
+10. `ops-panel-regression.mjs`：V2 页面、筛选分页、错误、竞态、窄屏与生产产物。
+11. `e2e-auth.mjs`：完整认证页面与多标签流程，自动启动并关闭本地隔离 Vite。
 
 仅验证聊天、历史、清空事务及后台任务恢复边界时，执行 `node merge-frontend-regression.mjs --chat-only`；旧参数 `--generation-only` 作为同一范围的兼容入口。`merge-session-cases.mjs` 复用离线浏览器夹具，直接验证保留的任务生命周期 Hook，不依赖已移除的快速面板。
 
 运行器固定工作目录为 `frontend/`，保留子进程输出；构建、断言、清理失败或超时均非零退出，并停止后续脚本。类型检查、构建及普通回归各限时 180 秒，完整认证回归限时 300 秒；超时或中断会结束子进程树。浏览器与 Vite 在初始化或测试失败后也会关闭。运维页面测试使用回环端口 5182，认证测试使用回环端口 5178；端口占用时明确失败，都不会复用外部运行的前端。
 
-CI 无需额外执行 `npm run typecheck` 或 `npm run build`。若同一 job 已成功构建当前代码，可执行 `npm run test:regression -- --skip-build`，复用该次 `dist/`。单个回归可用 `node <脚本名>.mjs` 定向运行；单独执行 ops-panel 前需先运行 `npm run build`。完整认证也可用 `npm run test:auth` 单独执行。
+Windows 下 `build.mjs` 仅在构建进程内将临时目录设为 `node_modules/.cache/mathcraft-build/`，避免 esbuild 清理大文件时遇到系统临时目录权限错误。
+
+前端 Docker 镜像在 Linux 中执行 `npm run typecheck && npm exec -- vite build --base=/`，以站点根路径加载资源。GitHub Pages 构建继续使用相对路径。
+
+CI 无需额外执行 `npm run typecheck` 或 `npm run build`。若同一 job 已成功构建当前代码，可执行 `npm run test:regression -- --skip-build`，复用该次 `dist/`。单个回归可用 `node <脚本名>.mjs` 定向运行。单独执行 ops-panel 或 admin-workflows 前需先运行 `npm run build`。完整认证也可用 `npm run test:auth` 单独执行。
 
 截图和运维检查结果默认保存在已忽略的 `frontend/.test-results/`，可作为 CI artifact 收集；`OPS_TEST_OUTPUT` 可显式覆盖运维结果路径。
 
@@ -190,7 +196,7 @@ CI 无需额外执行 `npm run typecheck` 或 `npm run build`。若同一 job �
 
 ### 运维后台 V2
 
-管理员保留平台概览、出题运行、账号管理、模型与检索和账号安全。依赖状态、异常中心、管理员告警、质量统计、自监控和追踪访问演示已从当前前端删除。
+管理员登录后按需加载 Ant Design 6 和 ProComponents 3 的 ProLayout 控制台。更新依赖后在 `frontend/` 执行 `npm ci`。工作台提供资源统计与快捷入口，用户管理支持师生批量导入及启停，运行监控保留运行详情与诊断。模型管理提供嵌入和重排测试、价格配置与用量统计，大语言模型页仅显示暂未开放。索引管理提供向量索引重建，系统管理提供服务健康检查。通过个人中心管理账号安全，通过右上角头像退出。页面预览见[管理后台前端设计](../docs/design/管理后台前端设计.md)，接口详见[管理后台账号与模型用量设计](../docs/design/管理后台账号与模型用量设计.md)。
 
 前端只消费正式 V2 概览、运行列表和基本详情。使用 status/canceled、limit/offset 和 has_more；数量 null 显示未知、0 显示零，批次已保存不表示质量通过。字段以根 OpenAPI 为准，见[前端 V2 与联调](../docs/implementation/运维后台前端V2适配与联调.md)。
 

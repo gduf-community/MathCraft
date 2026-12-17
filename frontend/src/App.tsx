@@ -15,7 +15,9 @@ import ProfileTab from './components/tabs/ProfileTab'
 import ApiConfigModal from './components/tabs/ProfileTab/ApiConfigModal'
 import Toast from './components/ui/Toast'
 import LoginPage from './components/auth/LoginPage'
-import AdminPanel from './components/admin/AdminPanel'
+import { lazy, Suspense } from 'react'
+
+const AdminPanel = lazy(() => import('./components/admin/AdminPanel'))
 
 function Shell() {
   const { activeTab } = useApp()
@@ -64,7 +66,11 @@ function AuthGate() {
   const { user, restoring } = useAuth()
   if (restoring) return <div className="flex min-h-screen items-center justify-center bg-page text-ink" role="status">正在恢复安全会话…</div>
   if (!user) return <LoginPage />
-  if (user.role === 'admin') return <AdminPanel />
+  if (user.role === 'admin') return (
+    <Suspense fallback={<div role="status" className="grid min-h-screen place-items-center bg-page">正在加载管理控制台…</div>}>
+      <AdminPanel key={user.userId} />
+    </Suspense>
+  )
   return (
     <AppProvider key={`${user.userId}:${user.role}`}>
       <Shell />

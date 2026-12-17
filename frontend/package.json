@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "npm run typecheck && vite build",
+    "build": "npm run typecheck && node build.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
@@ -15,6 +15,10 @@
     "test:ops-ledger": "node ops-ledger-regression.mjs"
   },
   "dependencies": {
+    "@ant-design/icons": "^6.3.4",
+    "@ant-design/pro-components": "^3.0.0",
+    "antd": "^6.7.4",
+    "dayjs": "^1.11.23",
     "katex": "^0.16.11",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",

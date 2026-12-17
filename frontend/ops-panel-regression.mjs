@@ -70,6 +70,10 @@ await context.route('**/*', async route => {
   else if (path === '/api/auth/login/account') { signedIn = true; body = login() }
   else if (path === '/api/auth/me') body = { user }
   else if (path === '/api/users/me') body = user
+  else if (path === '/api/admin/usage/overview') body = { calls: 7, success_calls: 7, failed_calls: 0, unknown_token_calls: 0,
+    input_tokens: 220, output_tokens: 101, cached_tokens: 0, total_tokens: 321, unpriced_calls: 0, cost_cny: '0.12' }
+  else if (['trends', 'models', 'users'].some(key => path === '/api/admin/usage/' + key)) body = []
+  else if (path === '/api/health/ready') body = { database: 'ok', redis: 'ok', chroma: 'ok' }
   else if (path === '/api/admin/overview') body = legacy
   else if (path === '/api/admin/accounts') body = []
   else if (path === '/api/admin/rag-settings') body = { active: { embedding_model: 'test', embedding_base_url: '',
@@ -117,10 +121,49 @@ await context.route('**/*', async route => {
   try { await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }) }
   catch (error) { if (!request.failure()) throw error }
 })
-const nav = name => page.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button', { name, exact: true })
-const rows = () => page.getByRole('button', { name: /^查看运行 / })
+const menu = target => target.getByRole('navigation', { name: '管理员后台导航' })
+const groups = {
+  用户管理: ['用户列表', '管理员列表', '批量导入'],
+  运行监控: ['运行概览', '出题运行记录'],
+  模型管理: ['大语言模型', '嵌入模型', '重排模型', '价格配置', '用量与费用'],
+  索引管理: ['向量索引与重建'],
+  系统管理: ['服务健康检查'],
+}
+async function navigate(name, target = page) {
+  const toggle = target.getByRole('button', { name: '展开导航' })
+  const mobile = await toggle.isVisible()
+  if (mobile) await toggle.click()
+  const nav = menu(target)
+  await nav.waitFor()
+  const item = nav.getByText(name, { exact: true })
+  const parent = Object.keys(groups).find(group => groups[group].includes(name))
+  if (parent) {
+    const group = nav.getByRole('menuitem', { name: parent, exact: true })
+    if (await group.getAttribute('aria-expanded') !== 'true') await group.click()
+    await nav.getByRole('menuitem', { name: parent, exact: true, expanded: true }).waitFor()
+  }
+  await item.click()
+  if (mobile) await nav.waitFor({ state: 'hidden' })
+  await target.getByRole('heading', { name, level: 1, exact: true }).waitFor()
+}
+async function checkMenu(target) {
+  const nav = menu(target)
+  for (const name of ['工作台', ...Object.keys(groups), '个人中心']) {
+    await nav.getByText(name, { exact: true }).waitFor()
+  }
+}
+async function choose(label, option) {
+  await page.getByRole('combobox', { name: label, exact: true }).click()
+  await page.locator('.ant-select-dropdown:visible').getByText(option, { exact: true }).click()
+}
+async function expandFilters() {
+  const more = page.getByRole('button', { name: '更多筛选' })
+  if (await more.isVisible()) await more.click()
+}
+const runsRegion = page.getByRole('region', { name: /^出题运行(列表|概览)$/ })
+const rows = () => runsRegion.getByRole('button', { name: /^查看运行 / })
 const lastList = () => calls.filter(call => call.path === '/api/admin/ops/runs').at(-1)
-const fact = (scope, label) => scope.getByText(label, { exact: true }).locator('..').locator('dd')
+const fact = (scope, label) => scope.locator('dt').filter({ hasText: label }).locator('+ dd')
 async function check(name, action) { await action(); passed.push(name); console.log('PASS ' + name) }
 async function refresh() {
   const response = page.waitForResponse(value => new URL(value.url()).pathname === '/api/admin/ops/runs')
@@ -129,14 +172,25 @@ async function refresh() {
 try {
   await mkdir(output, { recursive: true })
   await page.goto(origin)
+  await page.getByLabel('登录账号', { exact: true }).waitFor({ timeout: 45000 })
   await page.getByLabel('登录账号', { exact: true }).fill('fake-admin')
   await page.getByLabel('密码', { exact: true }).fill('Fake-test-password')
   await page.getByRole('button', { name: '进入学习空间', exact: true }).click()
-  await page.getByRole('heading', { name: '运维后台', exact: true }).waitFor()
-  await check('五个保留入口、真实平台统计与概览 V2', async () => {
-    assert.equal(await page.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button').count(), 5)
-    await page.getByText('持久化生成批次总数：51', { exact: true }).waitFor()
-    await page.getByText('已记录总数：27', { exact: true }).waitFor()
+  await page.getByRole('heading', { name: '工作台', exact: true }).waitFor({ timeout: 45000 })
+  await check('后台导航、工作台快捷入口、真实平台统计与运行概览', async () => {
+    await checkMenu(page)
+    await page.getByText('51', { exact: true }).waitFor()
+    await page.getByTitle(/起共 27 次/).waitFor()
+    const dashboard = page.locator('#admin-content')
+    await dashboard.getByRole('button', { name: '查看运行 test_run_026' }).waitFor()
+    assert.equal(await dashboard.getByRole('button', { name: /^查看运行 / }).count(), 3)
+    await page.getByRole('button', { name: '快捷入口' }).click()
+    await page.getByText(/调用 7 次 · 321 Token/).waitFor()
+    await page.getByRole('button', { name: '运行记录', exact: true }).click()
+    await rows().nth(19).waitFor()
+    await navigate('运行概览')
+    await page.getByRole('button', { name: '运行总数 27' }).waitFor()
+    await rows().nth(9).waitFor()
     assert.equal(await rows().count(), 10)
     for (const name of ['使用演示数据', '管理员通知', '依赖状态', '异常中心']) assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0)
   })
@@ -177,7 +231,7 @@ try {
     assert.equal(projection.overview.total_runs, 1)
 
   })
-  await nav('出题运行').click(); await rows().nth(19).waitFor()
+  await navigate('出题运行记录'); await rows().nth(19).waitFor()
   await check('诊断解析拒绝越界数值、未脱敏片段及开放文本', async () => {
     const rejected = await page.evaluate(async run => {
       const { parseOpsRunDetail } = await import('/src/api/adminOps.ts')
@@ -204,24 +258,27 @@ try {
     assert.ok(anchored.from && anchored.to)
     await page.getByRole('button', { name: '上一页', exact: true }).click(); await rows().nth(19).waitFor()
     assert.deepEqual({ from: lastList().params.from, to: lastList().params.to }, anchored)
-    await page.getByLabel('每页数量', { exact: true }).selectOption('50'); await rows().nth(26).waitFor()
+    await choose('每页数量', '50 条/页'); await rows().nth(26).waitFor()
     assert.equal(lastList().params.offset, '0'); assert.equal(lastList().params.limit, '50')
     assert.equal(await page.getByRole('button', { name: '下一页', exact: true }).isDisabled(), true)
   })
   await check('全部合法筛选、AND 组合、筛选重置页码', async () => {
+    await expandFilters()
     await page.getByLabel('归属账号 ID', { exact: true }).fill('unsaved-draft')
     await page.getByRole('button', { name: '重置查询', exact: true }).click()
     assert.equal(await page.getByLabel('归属账号 ID', { exact: true }).inputValue(), '')
-    await page.getByLabel('运行状态', { exact: true }).selectOption('canceled')
-    await page.getByLabel('出题入口', { exact: true }).selectOption('parameterized')
+    await choose('运行状态', '已取消')
+    await choose('出题入口', '快速出题')
+    await expandFilters()
     await page.getByLabel('归属账号 ID', { exact: true }).fill('test-owner')
     await page.getByLabel('任务 ID', { exact: true }).fill('test-task')
     await page.getByRole('button', { name: '应用筛选', exact: true }).click()
-    await page.waitForFunction(() => document.querySelectorAll('[aria-label^="查看运行 "]').length === 4)
+    await page.waitForFunction(() => document.querySelectorAll('section[aria-label="出题运行列表"] [aria-label^="查看运行 "]').length === 4)
     assert.equal(lastList().params.status, 'canceled'); assert.equal(lastList().params.task_id, 'test-task')
     assert.equal(lastList().params.offset, '0')
     await page.getByRole('button', { name: '重置查询', exact: true }).click(); await rows().nth(26).waitFor()
     for (const [label, key, value] of [['会话 ID', 'session_id', 'test-session'], ['批次 ID', 'batch_id', 'test-batch']]) {
+      await expandFilters()
       await page.getByLabel(label, { exact: true }).fill(value)
       const response = page.waitForResponse(response => new URL(response.url()).searchParams.get(key) === value)
       await page.getByRole('button', { name: '应用筛选', exact: true }).click()
@@ -231,23 +288,28 @@ try {
     }
   })
   await check('详情零值/未知、关联字段、Escape和焦点恢复', async () => {
-    const opener = page.getByRole('button', { name: '查看运行 test_run_005', exact: true })
+    const opener = runsRegion.getByRole('button', { name: '查看运行 test_run_005', exact: true })
     await opener.click(); const dialog = page.getByRole('dialog', { name: '运行详情', exact: true })
     await dialog.getByRole('heading', { name: '运行结果', exact: true }).waitFor()
     assert.equal(await fact(dialog, '请求数量').innerText(), '未知')
     assert.equal(await dialog.getByRole('heading', { name: '模型诊断' }).count(), 0)
     assert.equal(await fact(dialog, '已保存数量').innerText(), '未知')
-    for (let index = 0; index < 6; index++) { await page.keyboard.press('Tab'); assert.ok(await dialog.evaluate(el => el.contains(document.activeElement))) }
+    await dialog.getByRole('button', { name: '刷新详情' }).focus()
+    for (let index = 0; index < 6; index++) {
+      await page.keyboard.press('Tab')
+      assert.ok(await dialog.evaluate(el => el.contains(document.activeElement)))
+    }
     await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' })
     assert.ok(await opener.evaluate(el => el === document.activeElement))
-    await page.getByRole('button', { name: '查看运行 test_run_002', exact: true }).click()
+    await runsRegion.getByRole('button', { name: '查看运行 test_run_002', exact: true }).click()
     await dialog.getByRole('heading', { name: '运行结果', exact: true }).waitFor()
     assert.equal(await fact(dialog, '已保存数量').innerText(), '0')
     await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
   })
   await check('终止原因、多项观测、截断提示与安全字段展示', async () => {
     for (const [runId, terminal] of [['test_run_003', true], ['test_run_009', false]]) {
-      await page.getByRole('button', { name: `查看运行 ${runId}`, exact: true }).click()
+      await runsRegion.getByRole('button', { name: `查看运行 ${runId}`, exact: true }).click()
       const dialog = page.getByRole('dialog', { name: '运行详情' })
       await dialog.getByRole('heading', { name: '模型诊断' }).waitFor()
       assert.equal(await dialog.getByRole('heading', { name: '终止原因' }).count(), Number(terminal))
@@ -256,9 +318,11 @@ try {
         await dialog.getByText('配额不足（insufficient_quota）').waitFor()
         await dialog.getByText('0123456789abcdef').waitFor()
       }
-      await dialog.getByRole('button', { name: '刷新详情' }).focus()
-      await page.keyboard.press('Tab')
       const summary = dialog.getByText('候选题生成 · 候选题格式校验失败', { exact: true })
+      await dialog.getByRole('button', { name: '刷新详情' }).focus()
+      for (let step = 0; step < 6 && !await summary.evaluate(el => el === document.activeElement); step++) {
+        await page.keyboard.press('Tab')
+      }
       assert.ok(await summary.evaluate(el => el === document.activeElement))
       await page.keyboard.press('Enter')
       const observation = dialog.locator('details[open]')
@@ -269,6 +333,7 @@ try {
       await dialog.getByText('补题 · 未生成候选题', { exact: true }).waitFor()
       assert.ok(!(await dialog.textContent()).includes('synthetic-private'))
       await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
     }
   })
   await check('404仅不存在、503不可用及私有错误不回显', async () => {
@@ -278,6 +343,7 @@ try {
       await dialog.getByRole('alert').filter({ hasText: text }).waitFor()
       const body = await dialog.innerText(); assert.equal(body.includes('保留期'), false); assert.equal(body.includes('synthetic-private'), false)
       await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
     }
     detailFailure = 0
     for (const [code, text] of [[503, '运行数据暂不可用'], [422, '查询参数无效'], [403, '需要管理员权限']]) {
@@ -294,7 +360,8 @@ try {
     invalidSchema = false; await refresh(); await rows().nth(26).waitFor()
   })
   await check('自定义超过十四天及未来窗口符合 V2', async () => {
-    await page.getByLabel('时间窗口', { exact: true }).selectOption('custom')
+    await expandFilters()
+    await choose('时间窗口', '自定义')
     await page.getByLabel('开始时间（本地，包含）', { exact: true }).fill('2026-10-01T08:00')
     await page.getByLabel('结束时间（本地，不包含）', { exact: true }).fill('2027-01-01T08:00')
     const response = page.waitForResponse(value => new URL(value.url()).searchParams.get('from') === '2026-10-01T00:00:00.000Z')
@@ -303,23 +370,26 @@ try {
     await page.getByRole('button', { name: '重置查询', exact: true }).click(); await rows().nth(26).waitFor()
   })
   await check('晚到旧请求不能覆盖新筛选', async () => {
+    await expandFilters()
     await page.getByLabel('归属账号 ID', { exact: true }).fill('old-user')
     await page.getByRole('button', { name: '应用筛选', exact: true }).click(); await oldArrived
+    await expandFilters()
     await page.getByLabel('归属账号 ID', { exact: true }).fill('new-user')
     await page.getByRole('button', { name: '应用筛选', exact: true }).click()
-    await page.getByRole('button', { name: '查看运行 fresh-run', exact: true }).waitFor()
+    await runsRegion.getByRole('button', { name: '查看运行 fresh-run', exact: true }).waitFor()
     releaseOld(); await page.waitForTimeout(100)
-    assert.equal(await page.getByRole('button', { name: '查看运行 stale-run', exact: true }).count(), 0)
+    assert.equal(await runsRegion.getByRole('button', { name: '查看运行 stale-run', exact: true }).count(), 0)
     await page.getByRole('button', { name: '重置查询', exact: true }).click(); await rows().nth(26).waitFor()
   })
   await check('首页轮询、隐藏暂停及翻页后不自动刷新', async () => {
     await page.clock.install()
+    await choose('每页数量', '20 条/页')
+    await page.waitForFunction(() => document.querySelectorAll('section[aria-label="出题运行列表"] [aria-label^="查看运行 "]').length === 20)
     await page.clock.pauseAt(new Date(Date.now() + 1000))
-    await page.getByLabel('每页数量', { exact: true }).selectOption('20'); await rows().nth(19).waitFor()
     const count = () => calls.filter(call => call.path === '/api/admin/ops/runs').length
     let before = count()
     await page.clock.runFor(16000)
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('button')).find(button => button.textContent === '刷新第一页')?.disabled === false)
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('button')).find(button => button.textContent === '刷新第一页')?.disabled === false, null, { polling: 50 })
     assert.ok(count() > before)
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
@@ -337,25 +407,27 @@ try {
     await page.clock.resume()
   })
   await check('概览跳转沿用窗口和状态条件', async () => {
-    await nav('平台概览').click(); await page.getByText('已记录总数：27', { exact: true }).waitFor()
+    await navigate('运行概览')
+    await page.getByRole('button', { name: '运行总数 27' }).waitFor()
     const overview = page.getByRole('region', { name: '出题运行概览', exact: true })
     await overview.getByRole('button', { name: '已取消 4', exact: true }).click()
-    await page.waitForFunction(() => document.querySelectorAll('[aria-label^="查看运行 "]').length === 4)
+    await page.waitForFunction(() => document.querySelectorAll('section[aria-label="出题运行列表"] [aria-label^="查看运行 "]').length === 4)
     assert.equal(lastList().params.status, 'canceled'); assert.ok(lastList().params.from && lastList().params.to)
   })
   await check('移动布局、保留平台/账号/RAG/安全页面', async () => {
     for (const width of [375, 768, 1440]) {
       await page.setViewportSize({ width, height: 1000 })
-      for (const name of ['平台概览', '出题运行', '账号管理', '模型与检索', '账号安全']) {
-        await nav(name).click()
+      for (const name of ['工作台', '运行概览', '出题运行记录', '用户列表', '嵌入模型', '个人中心']) {
+        await navigate(name)
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `${name} ${width}px 溢出`)
       }
-      await nav('出题运行').click(); await rows().first().waitFor()
+      await navigate('出题运行记录'); await rows().first().waitFor()
       await page.screenshot({ path: join(output, `runs-${width}.png`) })
       await rows().first().click(); const dialog = page.getByRole('dialog', { name: '运行详情', exact: true })
       await dialog.getByRole('heading', { name: '业务关联', exact: true }).waitFor()
       assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       await page.screenshot({ path: join(output, `detail-${width}.png`) }); await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
     }
   })
   await check('生产构建及浏览器只含 V2 能力', async () => {
@@ -376,13 +448,15 @@ try {
     const built = await context.newPage()
     try {
       await built.goto(productionOrigin)
-      await built.getByRole('heading', { name: '运维后台', exact: true }).waitFor()
-      await built.getByText('已记录总数：27', { exact: true }).waitFor()
-      assert.equal(await built.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button').count(), 5)
+      await built.getByRole('heading', { name: '工作台', exact: true }).waitFor()
+      await checkMenu(built)
+      await built.getByTitle(/起共 27 次/).waitFor()
+      await navigate('运行概览', built)
+      await built.getByRole('button', { name: '运行总数 27' }).waitFor()
     } finally { await built.close() }
   })
   await check('401沿用真实会话失效流程', async () => {
-    await nav('出题运行').click(); await rows().first().waitFor()
+    await navigate('出题运行记录'); await rows().first().waitFor()
     failure = 401; signedIn = false
     await refresh()
     await page.getByRole('button', { name: '进入学习空间', exact: true }).waitFor()

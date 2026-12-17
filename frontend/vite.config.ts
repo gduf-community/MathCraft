@@ -14,6 +14,23 @@ export default defineConfig({
   base: './',
   envDir,
   plugins: [react(), tailwindcss()],
+  build: {
+    rollupOptions: {
+      output: {
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          if (id.includes('vite/preload-helper') || id.includes('commonjsHelpers')) return 'runtime'
+          if (!id.includes('/node_modules/')) return
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'react'
+          if (id.includes('/@ant-design/pro-components/')) return 'admin-pro'
+          if (id.includes('/antd/')) return 'admin-antd'
+          if (id.includes('/@ant-design/icons')) return 'admin-icons'
+          if (id.includes('/katex/')) return 'katex'
+          if (!id.includes('/lucide-react/')) return 'vendor'
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     proxy: {

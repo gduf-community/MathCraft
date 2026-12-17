@@ -5,6 +5,7 @@ from app.models.chat import ChatApproval, ChatAttachment, ChatMessage, ChatReque
 from app.models.data_result import DataResult, DataResultPosition
 from app.models.deletion import DeletionOperation
 from app.models.favorite import Favorite, FavoriteGroup
+from app.models.model_usage import ModelPrice, ModelUsage
 from app.models.notification import Notification
 from app.models.ops_run import OpsRun
 from app.models.paper import (
@@ -28,6 +29,7 @@ __all__ = [
     "ChatApproval", "ChatAttachment", "ChatMessage", "ChatRequest", "ChatSession",
     "DataResult", "DataResultPosition", "DeletionOperation",
     "Favorite", "FavoriteGroup",
+    "ModelPrice", "ModelUsage",
     "Notification",
     "OpsRun",
     "Paper", "PaperAttempt", "PaperPublication", "PaperQuestion", "AttemptAnswer",

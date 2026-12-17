@@ -4,7 +4,7 @@ MathCraft 面向教师与学生，提供题库协作、文档解析与检索、�
 
 - 教师：管理题库与学习空间，上传教学资料，出题、组卷、发布试卷和催交。
 - 学生：加入学习空间，作答、查看获准公开的解析，收藏题目。
-- 管理员：开通与管理账号，维护平台模型、检索配置和索引重建。
+- 管理员通过 [管理控制台](docs/design/管理后台账号与模型用量设计.md) 批量开户和启停账号，查看出题运行、Token 用量和预估费用，维护模型单价、嵌入与重排配置及向量索引。平台大语言模型设置页暂未开放。
 
 文档支持 PDF、DOCX、XLSX、Markdown 和 TXT；扫描 PDF 通过 MinerU OCR 解析，提供按原书小节组织的简化稿和保留教材题目的原文段落。已校验的解析缓存可结合目录、原页书眉及正文恢复缺失章标题，保留原文段落编号。检索采用向量与全文混合召回、重排，出题与批卷使用 DeepSeek。
 
@@ -47,11 +47,13 @@ MathCraft/
 │   └── README.md             # 后端配置、迁移与排错
 ├── frontend/                 # React + TypeScript 前端
 │   ├── src/                  # 页面、组件、API 与状态管理
+│   ├── build.mjs             # Vite 生产构建入口
 │   └── README.md             # 前端开发说明
 ├── docs/                     # API、设计与维护文档
 │   ├── api.md                # API 索引
 │   ├── 测试与持续集成.md     # 测试范围与 CI 维护说明
 │   ├── design/               # 功能与架构设计
+│   │   └── admin-ui/         # 管理控制台画板预览
 │   ├── requirements/         # 产品需求、功能规格与待定讨论
 │   ├── implementation/       # 实施、交接与历史验收
 │   ├── research/             # 调查与评估
@@ -63,7 +65,7 @@ MathCraft/
 │   └── ops_g0/               # 已退役的 G0 工具和独立测试
 ├── apps/desktop/             # 桌面客户端预留目录
 ├── packages/contracts/       # 共享契约预留目录
-├── deploy/                   # 生产 Compose、镜像、Nginx 和受限运维入口
+├── deploy/                   # 生产 Compose、镜像、Nginx、备份和升级入口
 ├── compose.yaml              # 本地 Redis 容器
 ├── pyproject.toml            # 仓库级依赖与检查配置
 ├── openapi.json              # 接口契约
@@ -74,6 +76,8 @@ MathCraft/
 ## 启动方法
 
 Linux amd64 服务器请按[容器部署与 JumpServer 运维](deploy/README.md)使用 GitHub Actions 在版本标签推送后发布的 GHCR 镜像。部署包的 version.env 复制为同目录 .env，提供必填的 MATHCRAFT_VERSION。默认入口为宿主机 `127.0.0.1:18080`，对外需 HTTPS。
+
+生产部署同时启动每日备份服务。已有实例使用新部署包内的 [upgrade.sh](deploy/upgrade.sh) 在迁移前停写备份，首次安装和恢复见[备份说明](deploy/BACKUP.md)。
 
 以下本地命令以 PowerShell 为例。先在终端进入仓库根目录，即包含 `compose.yaml`、`backend/` 和 `frontend/` 的目录；Redis、后端、前端按顺序启动。
 
@@ -156,7 +160,7 @@ uv run python scripts/create_admin.py
 
 按提示输入登录账号、显示名称和两次密码。账号可使用英文字母、数字、下划线、点和连字符；密码为 8–64 字符，UTF-8 不超过 72 字节，输入时隐藏。管理员只需首次创建，已有管理员时跳过最后一条命令；脚本不会覆盖已有账号。
 
-本次升级需迁移至 `personalquestions20261214`，支持无教材会话和个人题目。自定义 SQLite 路径时，先创建对应父目录；备份需包含 WAL 已提交数据，可使用 SQLite backup API，具体见 [后端说明](backend/README.md)。
+本次升级需迁移至 `usage20261217`，新增模型单价和用量快照表。自定义 SQLite 路径时，先创建对应父目录；备份需包含 WAL 已提交数据，可使用 SQLite backup API，具体见 [后端说明](backend/README.md)。
 
 ### 5. 启动后端
 

@@ -8,6 +8,7 @@
 !alembic.ini
 !scripts/
 !scripts/create_admin.py
+!scripts/backup.py
 **/local_secrets.py
 **/__pycache__/
 **/.env*

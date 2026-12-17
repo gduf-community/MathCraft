@@ -31,6 +31,7 @@ from app.api import (
     admin_ops,
     admin_llm,
     admin_rag,
+    admin_usage,
     attempts,
     auth,
     banks,
@@ -114,6 +115,7 @@ app.include_router(admin.router)
 app.include_router(admin_ops.router)
 app.include_router(admin_rag.router)
 app.include_router(admin_llm.router)
+app.include_router(admin_usage.router)
 app.include_router(users.router)
 app.include_router(banks.router)
 app.include_router(documents.router)

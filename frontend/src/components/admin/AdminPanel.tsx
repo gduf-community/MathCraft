@@ -1,332 +1,180 @@
-import { Activity, ChartNoAxesCombined, Database, ShieldCheck, Users } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
-import { changePasswordCurrent, validateNewPassword } from '../../api/auth'
-import {
-  createAdminAccount,
-  listAdminAccounts,
-  resetAdminPassword,
-  setAdminAccountStatus,
-  updateAdminAccount,
-} from '../../api/backend'
-import type { AdminAccount } from '../../api/backend'
-import { clearSession, getSessionGeneration } from '../../api/session'
+import { ProLayout } from '@ant-design/pro-components/layout'
+import { App, Avatar, Breadcrumb, Button, Card, ConfigProvider, Drawer, Dropdown, Menu, Result } from 'antd'
+import zhCN from 'antd/locale/zh_CN'
+import { Activity, Box, Database, LayoutGrid, Menu as MenuIcon, Settings, UserRound, Users } from 'lucide-react'
+import { useState } from 'react'
+import { realOpsClient } from '../../api/adminOps'
 import { useAuth } from '../../store/AuthContext'
 import { useToast } from '../../store/ToastContext'
-import { SecuritySettings } from '../tabs/ProfileTab/SecuritySettings'
-import { RagSettingsPanel } from './RagSettingsPanel'
-import { LegacyOverview } from './LegacyOverview'
-import { realOpsClient } from '../../api/adminOps'
 import type { OpsFilters } from '../../types/ops'
+import { useAdminLayout } from './useAdminLayout'
+import { AccountsPage } from './AccountsPage'
+import { AdminProfile } from './AdminProfile'
+import { Dashboard, HealthPage } from './Dashboard'
+import { ImportPage } from './ImportPage'
+import { RagSettingsPanel } from './RagSettingsPanel'
+import { PricesPage, UsagePage } from './UsagePage'
 import { OpsOverviewPanel, RunsPanel } from './ops/OpsPages'
 import { RunDrawer } from './ops/RunDrawer'
 
-const ROLE_LABELS = { admin: '管理员', teacher: '教师', student: '学生' } as const
-const NAV_ITEMS = [
-  { id: 'overview', label: '平台概览', icon: ChartNoAxesCombined },
-  { id: 'runs', label: '出题运行', icon: Activity },
-  { id: 'accounts', label: '账号管理', icon: Users },
-  { id: 'rag', label: '模型与检索', icon: Database },
-  { id: 'security', label: '账号安全', icon: ShieldCheck },
-] as const
-type AdminSection = typeof NAV_ITEMS[number]['id']
-
-function validPassword(value: string): boolean {
-  return validateNewPassword(value) === undefined
+const titles = {
+  dashboard: '工作台', accounts: '用户列表', admins: '管理员列表', import: '批量导入',
+  ops: '运行概览', runs: '出题运行记录', llm: '大语言模型', embed: '嵌入模型',
+  rerank: '重排模型', prices: '价格配置', usage: '用量与费用', index: '向量索引与重建',
+  health: '服务健康检查', profile: '个人中心',
 }
+type Page = keyof typeof titles
+const groups = [
+  { label: '用户管理', icon: Users, pages: ['accounts', 'admins', 'import'] },
+  { label: '运行监控', icon: Activity, pages: ['ops', 'runs'] },
+  { label: '模型管理', icon: Box, pages: ['llm', 'embed', 'rerank', 'prices', 'usage'] },
+  { label: '索引管理', icon: Database, pages: ['index'] },
+  { label: '系统管理', icon: Settings, pages: ['health'] },
+] satisfies { label: string; icon: typeof Users; pages: Page[] }[]
 
-type RunAction = (
-  action: () => Promise<unknown>, success: string, revokesSelf?: boolean,
-) => Promise<boolean>
+function Console({ layout }: { layout: ReturnType<typeof useAdminLayout> }) {
+  const { compact, spacious, headerHeight, sidebarWidth } = layout
+  const { user, logout } = useAuth()
+  const { showToast } = useToast()
+  const [page, setPage] = useState<Page>('dashboard')
+  const [openKeys, setOpenKeys] = useState<string[]>([])
+  const [drawer, setDrawer] = useState(false)
+  const [help, setHelp] = useState(false)
+  const [query, setQuery] = useState<OpsFilters>()
+  const [selectedRun, setSelectedRun] = useState<string | null>(null)
+  const [dirty, setDirty] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const groupOf = (key: Page) => groups.find(group => group.pages.some(child => child === key))?.label
+  const parent = groupOf(page)
+
+  function canLeave() {
+    if (busy) return false
+    if (!dirty) return true
+    return window.confirm(page === 'import'
+      ? '离开后将丢弃当前导入信息和一次性密码，请确认已妥善保存。确定离开吗？'
+      : '有未保存的模型配置，离开将丢弃修改。确定离开吗？')
+  }
+
+  function navigate(next: Page, filters?: OpsFilters) {
+    setDrawer(false)
+    if (next === page || !canLeave()) return
+    setDirty(false)
+    setSelectedRun(null)
+    setQuery(filters)
+    setPage(next)
+    const group = groupOf(next)
+    setOpenKeys(group ? [group] : [])
+    window.scrollTo(0, 0)
+  }
+
+  const item = (key: Page) => ({ key, label: titles[key], disabled: busy && key !== page, onClick: () => navigate(key) })
+  const navigation = <nav aria-label="管理员后台导航">
+    <Menu mode="inline" style={{ border: 0 }} inlineIndent={18} selectedKeys={[page]}
+      expandIcon={({ isOpen }) => <span aria-hidden="true" style={{ marginLeft: 'auto' }}>{isOpen ? '−' : '+'}</span>}
+      openKeys={openKeys} onOpenChange={keys => setOpenKeys(keys.slice(-1))}
+      items={[
+        { ...item('dashboard'), icon: <LayoutGrid size={18} /> },
+        ...groups.map(({ label, icon: Icon, pages }) => ({
+          key: label, label, icon: <Icon size={18} />, children: pages.map(item),
+        })),
+        { ...item('profile'), icon: <UserRound size={18} /> },
+      ]} />
+  </nav>
+
+  function content() {
+    switch (page) {
+      case 'dashboard': return <Dashboard onNavigate={navigate} onOpenRun={setSelectedRun} />
+      case 'health': return <HealthPage />
+      case 'accounts':
+      case 'admins': return <AccountsPage key={page} admins={page === 'admins'} onImport={() => navigate('import')} />
+      case 'import': return <ImportPage onBack={() => navigate('accounts')} onDirty={setDirty} onBusy={setBusy} />
+      case 'ops': return <OpsOverviewPanel client={realOpsClient} onOpenRuns={filters => navigate('runs', filters)} onOpenRun={setSelectedRun} />
+      case 'runs': return <RunsPanel client={realOpsClient} initialQuery={query} onOpenRun={setSelectedRun} />
+      case 'llm': return <Card styles={{ body: { minHeight: 'max(380px, calc(100dvh - 270px))', display: 'grid', placeItems: 'center' } }}>
+        <Result status="info" icon={<span className="mx-auto grid size-20 place-items-center rounded-full bg-[#e6f4ff]">
+            <span className="grid size-[60px] place-items-center rounded-full bg-[#1677ff] text-[40px] leading-none font-medium text-white">i</span>
+          </span>} title={<strong>功能暂未开放</strong>}
+          subTitle="平台统一大语言模型配置尚未开放。你可以在个人中心配置自己的 API Key。"
+          extra={<Button type="primary" onClick={() => navigate('dashboard')}>返回工作台</Button>} />
+      </Card>
+      case 'embed':
+      case 'rerank':
+      case 'index': return <RagSettingsPanel key={page} page={page} onDirtyChange={setDirty} onBusyChange={setBusy} />
+      case 'prices': return <PricesPage />
+      case 'usage': return <UsagePage />
+      case 'profile': return <AdminProfile />
+    }
+  }
+
+  return <ProLayout layout="mix" title={false} pageTitleRender={false} siderWidth={sidebarWidth}
+    token={{ header: { heightLayoutHeader: headerHeight }, sider: { colorBgMenuItemSelected: '#e6f4ff',
+      colorTextMenu: '#415578', colorTextMenuSelected: '#1677ff', colorMenuBackground: '#fff' } }}
+    contentStyle={{ padding: 0, minWidth: 0, background: '#f5f7fa' }}
+    headerRender={() => <div style={{ height: headerHeight }} className="flex items-center gap-2 border-b border-line bg-white px-3 sm:px-[22px]">
+      <div className="md:hidden"><Button type="text" aria-label="展开导航" icon={<MenuIcon size={20} />} onClick={() => setDrawer(true)} /></div>
+      <div className="flex w-auto items-center gap-3 md:w-[211px]">
+        <span className="grid size-9 place-items-center rounded-lg bg-[#1677ff] text-[23px] leading-none font-bold text-white">Σ</span>
+        <strong className="text-[20px] text-[#14213d]">MathCraft</strong>
+      </div>
+      <span className="hidden text-[#637593] md:inline">管理控制台</span>
+      <div className="ml-auto hidden sm:block"><Button type="text" onClick={() => setHelp(true)}>帮助文档</Button></div>
+      <Dropdown trigger={['click']} menu={{ items: [
+        { key: 'profile', label: '个人中心', disabled: busy, onClick: () => navigate('profile') },
+        { key: 'help', label: '帮助文档', onClick: () => setHelp(true) },
+        { type: 'divider' },
+        { key: 'logout', label: '退出登录', disabled: busy, danger: true, onClick: () => {
+          if (canLeave()) void logout().catch(() => showToast('退出未确认，请重试', 'error'))
+        } },
+      ] }}>
+        <button className="ml-auto flex cursor-pointer items-center gap-2 rounded px-2 py-1 leading-normal sm:ml-0" aria-label="管理员菜单">
+          <Avatar style={{ background: '#e6f4ff', color: '#1677ff' }}>{user?.displayName?.[0] || '管'}</Avatar>
+          <span className="hidden max-w-36 truncate sm:inline">{user?.displayName || '管理员'}</span>
+        </button>
+      </Dropdown>
+    </div>}
+    menuRender={() => <aside className="hidden shrink-0 md:block" style={{ width: sidebarWidth, background: '#fff' }}>
+      <div className="sticky top-0 flex h-dvh flex-col overflow-y-auto border-r border-line px-2"
+        style={{ paddingTop: headerHeight + (spacious ? 24 : 10) }}>
+        {navigation}
+        <span className="mt-auto px-5 text-xs text-[#637593]" style={{ paddingBlock: spacious ? 20 : 10 }}>MathCraft&ensp;/&ensp;管理端</span>
+      </div>
+    </aside>}>
+    <Drawer title="管理控制台" placement="left" size={260} open={drawer} destroyOnHidden onClose={() => setDrawer(false)}>
+      {navigation}
+    </Drawer>
+    <Drawer title="帮助文档" open={help} onClose={() => setHelp(false)}>
+      <div className="grid gap-5 leading-7">
+        <section><strong>批量开户</strong><p>在用户管理中下载模板，按账号、姓名和角色填写。预检通过后再确认创建，初始密码只展示一次，请及时安全分发。</p></section>
+        <section><strong>模型与索引</strong><p>保存嵌入模型后，在索引管理中发起重建。重建成功前仍使用当前索引。重排模型可单独测试和保存。</p></section>
+        <section><strong>用量与费用</strong><p>按每百万 Token 维护人民币单价。调价仅影响后续调用。个人密钥只统计用量，费用以供应商账单为准。</p></section>
+      </div>
+    </Drawer>
+    <div className={`flex min-w-0 flex-col px-4 ${spacious ? 'md:px-8' : 'md:px-6'}`}
+      style={{ minHeight: `calc(100dvh - ${headerHeight}px)`, paddingTop: spacious ? 20 : compact ? 8 : 12 }}>
+      <Breadcrumb items={[{ title: <button disabled={busy} className="cursor-pointer" onClick={() => navigate('dashboard')}>首页</button> },
+        ...(parent ? [{ title: parent }] : []), { title: titles[page] }]} />
+      <h1 className={`font-bold ${spacious ? 'mt-2 mb-6 text-[24px] leading-8' : 'mt-1 mb-3 text-xl leading-7'}`}>{titles[page]}</h1>
+      <div id="admin-content" className="min-w-0 grow">{content()}</div>
+      <footer className="text-xs text-[#637593]" style={{ paddingBlock: spacious ? 28 : 10 }}>MathCraft&ensp;·&ensp;平台管理</footer>
+    </div>
+    {selectedRun && <RunDrawer key={selectedRun} client={realOpsClient} runId={selectedRun} onClose={() => setSelectedRun(null)} />}
+  </ProLayout>
+}
 
 export default function AdminPanel() {
-  const { user, logout, setAuthNotice } = useAuth()
-  const { showToast } = useToast()
-  const [section, setSection] = useState<AdminSection>('overview')
-  const [runQuery, setRunQuery] = useState<OpsFilters>()
-  const [selectedRun, setSelectedRun] = useState<string | null>(null)
-  const [ragDirty, setRagDirty] = useState(false)
-  const [ragBusy, setRagBusy] = useState(false)
-  const [accounts, setAccounts] = useState<AdminAccount[]>([])
-  const [query, setQuery] = useState('')
-  const [roleFilter, setRoleFilter] = useState<AdminAccount['role'] | ''>('')
-  const [statusFilter, setStatusFilter] = useState<AdminAccount['status'] | ''>('')
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  const [createError, setCreateError] = useState('')
-  const [securityError, setSecurityError] = useState('')
-  const [loadError, setLoadError] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [refresh, setRefresh] = useState(0)
-  const [sessionRevoked, setSessionRevoked] = useState(false)
-  const [security, setSecurity] = useState({ current: '', password: '', confirmation: '' })
-  const loadGeneration = useRef(0)
-  const mutationBusy = useRef(false)
-  const revoked = useRef(false)
-  const mounted = useRef(false)
-  const [form, setForm] = useState({
-    account: '',
-    display_name: '',
-    role: 'teacher' as AdminAccount['role'],
-    password: '',
-  })
-
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      loadGeneration.current += 1
-    }
-  }, [])
-
-  useEffect(() => {
-    if (revoked.current || section !== 'accounts') return
-    const generation = ++loadGeneration.current
-    const controller = new AbortController()
-    let active = true
-    const load = async () => {
-      setLoading(true)
-      setLoadError('')
-      try {
-        const nextAccounts = await listAdminAccounts(
-          query, roleFilter || undefined, statusFilter || undefined, controller.signal,
-        )
-        if (!active || generation !== loadGeneration.current || revoked.current) return
-        setAccounts(nextAccounts)
-      } catch (error: unknown) {
-        if (active && generation === loadGeneration.current && !revoked.current) {
-          setLoadError(error instanceof Error ? error.message : '加载失败')
-        }
-      } finally {
-        if (active && generation === loadGeneration.current && !revoked.current) setLoading(false)
-      }
-    }
-    void load()
-    return () => { active = false; controller.abort() }
-  }, [query, roleFilter, statusFilter, refresh, section])
-
-  const run: RunAction = async (action, success, revokesSelf = false) => {
-    if (mutationBusy.current || revoked.current) return false
-    mutationBusy.current = true
-    setBusy(true)
-    setMessage('')
-    try {
-      await action()
-      if (!mounted.current || revoked.current) return false
-      showToast(success, 'success')
-      if (revokesSelf) {
-        setMessage(success)
-        revoked.current = true
-        loadGeneration.current += 1
-        setSessionRevoked(true)
-      } else {
-        setRefresh(value => value + 1)
-      }
-      return true
-    } catch (error) {
-      if (mounted.current) showToast(error instanceof Error ? error.message : '操作失败', 'error')
-      return false
-    } finally {
-      mutationBusy.current = false
-      if (mounted.current) setBusy(false)
-    }
-  }
-
-  const submitCreate = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    setCreateError('')
-    if (!validPassword(form.password)) {
-      setCreateError('密码须为 8–64 字符，且 UTF-8 编码不超过 72 字节')
-      return
-    }
-    if (await run(() => createAdminAccount(form), '账号已创建，请提醒用户登录后修改初始密码、按需绑定邮箱')) {
-      setForm({ account: '', display_name: '', role: 'teacher', password: '' })
-    }
-  }
-
-  const submitOwnPassword = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    setSecurityError('')
-    if (!validPassword(security.password) || security.password !== security.confirmation) {
-      setSecurityError('请检查新密码长度、UTF-8 字节限制及两次输入是否一致')
-      return
-    }
-    if (mutationBusy.current || revoked.current) return
-    mutationBusy.current = true
-    setBusy(true)
-    setMessage('')
-    const session = getSessionGeneration()
-    try {
-      await changePasswordCurrent(security.current, security.password, security.confirmation)
-      if (getSessionGeneration() === session + 1) {
-        setAuthNotice('密码已修改，全部会话已退出，请使用新密码重新登录')
-      }
-      // 认证 API 成功后清除当前会话，由 AuthContext 展示登录页。
-    } catch (error: unknown) {
-      if (mounted.current) showToast(error instanceof Error ? error.message : '修改密码失败', 'error')
-    } finally {
-      mutationBusy.current = false
-      if (mounted.current) setBusy(false)
-    }
-  }
-
-  function canLeaveRag(): boolean {
-    if (section !== 'rag') return true
-    if (ragBusy) {
-      showToast('模型配置操作正在进行，请等待完成后再离开', 'error')
-      return false
-    }
-    return !ragDirty || window.confirm('有未保存的模型配置，离开将丢弃修改。确定离开吗？')
-  }
-
-  function selectSection(next: AdminSection) {
-    if (next !== section && canLeaveRag()) {
-      setSelectedRun(null)
-      if (next === 'runs') setRunQuery(undefined)
-      setSection(next)
-    }
-  }
-
-  function openRuns(nextQuery?: OpsFilters) {
-    if (!canLeaveRag()) return
-    setSelectedRun(null)
-    setRunQuery(nextQuery)
-    setSection('runs')
-  }
-
-  if (sessionRevoked) return (
-    <div className="min-h-screen bg-page p-6 text-ink">
-      <section className="mx-auto max-w-lg rounded-2xl border border-line bg-white p-6">
-        <h1 className="text-xl font-semibold">操作已完成</h1>
-        <p className="mt-3" role="status">{message}。当前账号的全部会话已撤销，请重新登录；已禁用账号需由其他管理员恢复。</p>
-        <button type="button" onClick={() => clearSession(false)} className="mt-4 rounded-lg bg-primary px-4 py-2 text-white">返回登录</button>
-      </section>
-    </div>
-  )
-
-  return (
-    <div className="min-h-screen bg-page px-3 py-4 text-ink sm:px-6 sm:py-6">
-      <div className="mx-auto max-w-7xl space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-white px-5 py-5 shadow-sm">
-          <div>
-            <p className="text-xs uppercase tracking-[0.24em] text-primary">MathCraft 运维</p>
-            <h1 className="mt-1 text-2xl font-bold">运维后台</h1>
-            <p className="mt-1 break-all text-sm text-ink-2">当前账号：{user?.displayName}</p>
-          </div>
-          <div className="flex items-center gap-2">
-          <button type="button" disabled={ragBusy} onClick={() => { if (canLeaveRag()) void logout().catch((error: unknown) => showToast(error instanceof Error ? error.message : '退出未确认，请重试', 'error')) }} className="min-h-11 rounded-lg border border-line px-4 py-2 text-sm text-ink-2 hover:bg-page disabled:opacity-60">
-            退出登录
-          </button>
-          </div>
-        </header>
-
-        <div className="grid min-w-0 gap-5 lg:grid-cols-[208px_minmax(0,1fr)]">
-          <aside className="min-w-0 self-start rounded-2xl border border-line bg-white p-3 shadow-sm lg:sticky lg:top-6">
-            <nav aria-label="管理员后台导航" className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-1">
-              {NAV_ITEMS.map(({ id, label, icon: Icon }) => <button key={id} type="button" disabled={ragBusy && id !== section} aria-current={section === id ? 'page' : undefined} aria-controls="admin-content" onClick={() => selectSection(id)} className={`flex min-h-11 min-w-0 items-center gap-2 rounded-xl px-3 py-3 text-left text-sm font-medium focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-60 ${section === id ? 'bg-primary-light text-primary' : 'text-ink-2 hover:bg-page'}`}><Icon size={18} aria-hidden="true" className="shrink-0" /><span>{label}</span></button>)}
-            </nav>
-          </aside>
-          <main id="admin-content" className="min-w-0 space-y-5" aria-label={NAV_ITEMS.find(item => item.id === section)?.label}>
-
-            {section === 'runs' && <RunsPanel
-              client={realOpsClient} initialQuery={runQuery} onOpenRun={setSelectedRun} />}
-
-            <div hidden={section !== 'security'} className="space-y-5">
-
-            <details className="rounded-xl border border-line bg-white p-5">
-              <summary className="cursor-pointer text-sm font-semibold text-ink">个人账号安全</summary>
-              <p className="my-4 break-all text-sm text-ink-2">当前登录账号：<span className="font-medium text-ink">{user?.username}</span></p>
-              <SecuritySettings key={user?.userId} />
-            </details>
-
-            <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-              <h2 className="text-lg font-semibold">修改我的密码</h2>
-              {user?.passwordChangeRecommended && <p role="status" className="mt-2 text-sm text-primary">你正在使用初始或管理员重置的密码，建议修改。此提醒不影响其他功能。</p>}
-              <p className="mt-2 text-sm text-ink-3">新密码须为 8–64 字符，UTF-8 编码不超过 72 字节。修改成功后全部会话退出，请用新密码重新登录。</p>
-              <form onSubmit={event => void submitOwnPassword(event)} className="mt-4 grid gap-3 md:grid-cols-4">
-                <input aria-label="我的当前密码" type="password" autoComplete="current-password" value={security.current} onChange={event => setSecurity({ ...security, current: event.target.value })} placeholder="当前密码" required className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" />
-                <input aria-label="我的新密码" type="password" autoComplete="new-password" value={security.password} onChange={event => setSecurity({ ...security, password: event.target.value })} placeholder="新密码" required className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" />
-                <input aria-label="确认我的新密码" type="password" autoComplete="new-password" value={security.confirmation} onChange={event => setSecurity({ ...security, confirmation: event.target.value })} placeholder="确认新密码" required className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" />
-                <button type="submit" disabled={busy} className="rounded-lg bg-primary px-4 py-2 text-sm text-white disabled:opacity-60">验证当前密码并修改</button>
-              </form>
-              {securityError && <p role="alert" className="mt-3 text-sm text-danger">{securityError}</p>}
-            </section>
-            </div>
-
-            {section === 'accounts' && <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">账号管理</h2><button type="button" onClick={() => setRefresh(value => value + 1)} className="min-h-11 rounded-lg border border-line bg-white px-4 py-2 text-sm text-ink-2">{loading ? '刷新中…' : '刷新数据'}</button></div>}
-            {section === 'accounts' && loadError && <div role="alert" className="rounded-lg border border-line bg-white p-4 text-sm">数据刷新失败：{loadError} <button type="button" onClick={() => setRefresh(value => value + 1)} className="underline">重试</button></div>}
-
-            {section === 'overview' && <>
-              <OpsOverviewPanel client={realOpsClient} onOpenRuns={openRuns} onOpenRun={setSelectedRun} />
-              <LegacyOverview />
-            </>}
-            <div hidden={section !== 'accounts'} className="min-w-0 space-y-5">
-            <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-              <h2 className="text-lg font-semibold">创建账号</h2>
-              <p className="mt-2 text-sm text-ink-3">无需邮箱，用户使用登录账号进入。初始密码及重置密码须为 8–64 字符，UTF-8 编码不超过 72 字节；请提醒用户登录后修改。</p>
-              <form className="mt-4 grid gap-3 md:grid-cols-5" onSubmit={(event) => void submitCreate(event)}>
-                <input aria-label="登录账号" value={form.account} onChange={(event) => setForm({ ...form, account: event.target.value })} placeholder="登录账号" className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" required />
-                <input aria-label="显示名称" value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} placeholder="显示名称" className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" required />
-                <select aria-label="角色" value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value as AdminAccount['role'] })} className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm">
-                  <option value="teacher">教师</option><option value="student">学生</option><option value="admin">管理员</option>
-                </select>
-                <input aria-label="初始密码" type="password" autoComplete="new-password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder="初始密码" className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" required />
-                <button type="submit" disabled={busy} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">创建</button>
-              </form>
-              {createError && <p role="alert" className="mt-3 text-sm text-danger">{createError}</p>}
-            </section>
-            <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-lg font-semibold">账号管理</h2>
-                <div className="flex flex-wrap gap-2">
-                  <input aria-label="搜索账号" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索账号或显示名称" className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm" />
-                  <select aria-label="按角色筛选" value={roleFilter} onChange={(event) => setRoleFilter(event.target.value as AdminAccount['role'] | '')} className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm">
-                    <option value="">全部角色</option><option value="admin">管理员</option><option value="teacher">教师</option><option value="student">学生</option>
-                  </select>
-                  <select aria-label="按状态筛选" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as AdminAccount['status'] | '')} className="min-h-11 min-w-0 max-w-full rounded-lg border border-line px-3 py-2 text-sm">
-                    <option value="">全部状态</option><option value="active">启用</option><option value="disabled">禁用</option>
-                  </select>
-                </div>
-              </div>
-              <div className="mt-4 overflow-x-auto">
-                <table className="w-full min-w-[720px] text-left text-sm">
-                  <thead className="border-b border-line text-ink-3"><tr><th className="px-3 py-2">账号</th><th className="px-3 py-2">名称</th><th className="px-3 py-2">角色</th><th className="px-3 py-2">状态</th><th className="px-3 py-2">操作</th></tr></thead>
-                  <tbody>{!loading && !loadError && accounts.map((account) => <AccountRow key={account.id} account={account} currentUserId={user?.userId} busy={busy} onRun={run} />)}</tbody>
-                </table>
-                {loading && <p role="status" className="py-8 text-center text-sm text-ink-3">正在加载账号…</p>}
-                {!loading && !loadError && accounts.length === 0 && <p className="py-8 text-center text-sm text-ink-3">没有匹配的账号</p>}
-              </div>
-            </section>
-            </div>
-            {section === 'rag' && <RagSettingsPanel onDirtyChange={setRagDirty} onBusyChange={setRagBusy} />}
-          </main>
-        </div>
-      </div>
-      {selectedRun && <RunDrawer key={selectedRun} client={realOpsClient} runId={selectedRun}
-        onClose={() => setSelectedRun(null)} />}
-    </div>
-  )
-}
-
-function AccountRow({ account, currentUserId, busy, onRun }: { account: AdminAccount; currentUserId: string | undefined; busy: boolean; onRun: RunAction }) {
-  const [name, setName] = useState(account.display_name)
-  const [password, setPassword] = useState('')
-  return (
-    <tr className="border-b border-line/70 last:border-0">
-      <td className="px-3 py-3 font-medium">{account.account}</td>
-      <td className="px-3 py-3"><input aria-label={`${account.account}显示名称`} value={name} onChange={(event) => setName(event.target.value)} className="w-32 rounded border border-line px-2 py-1" /></td>
-      <td className="px-3 py-3">{ROLE_LABELS[account.role]}</td>
-      <td className="px-3 py-3">{account.status === 'active' ? '启用' : '禁用'}</td>
-      <td className="px-3 py-3">
-        <div className="flex flex-wrap gap-2">
-          <button type="button" disabled={busy} onClick={() => void onRun(() => updateAdminAccount(account.id, name), '名称已更新')} className="rounded border border-line px-2 py-1 text-xs">保存名称</button>
-          <input aria-label={`${account.account}新密码`} type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="新密码" className="w-24 rounded border border-line px-2 py-1 text-xs" />
-          <button type="button" disabled={busy || !validPassword(password)} onClick={() => void (async () => {
-            if (await onRun(() => resetAdminPassword(account.id, password), '密码已重置，请使用新密码登录并及时修改', account.id === currentUserId)) setPassword('')
-          })()} className="rounded border border-line px-2 py-1 text-xs">重置密码</button>
-          <button type="button" disabled={busy} onClick={() => void onRun(() => setAdminAccountStatus(account.id, account.status === 'active' ? 'disable' : 'restore'), account.status === 'active' ? '账号已禁用' : '账号已恢复', account.status === 'active' && account.id === currentUserId)} className="rounded border border-line px-2 py-1 text-xs">{account.status === 'active' ? '禁用' : '恢复'}</button>
-        </div>
-      </td>
-    </tr>
-  )
+  const layout = useAdminLayout()
+  const { compact, spacious } = layout
+  return <ConfigProvider locale={zhCN} wave={{ disabled: true }} theme={{
+    token: { colorPrimary: '#1677ff', colorText: '#14213d', colorTextSecondary: '#637593',
+      colorBorderSecondary: '#e7ebf2', colorBgLayout: '#f5f7fa', borderRadius: 6,
+      borderRadiusLG: 8, fontFamily: '"Microsoft YaHei", "PingFang SC", sans-serif' },
+    components: {
+      Menu: { itemHeight: spacious ? 40 : compact ? 36 : 38, itemMarginBlock: spacious ? 4 : 2 },
+      Table: { headerBg: '#f5f7fa', ...(spacious ? {} : { cellPaddingBlock: compact ? 8 : 12 }) },
+      Card: spacious ? {} : { bodyPadding: compact ? 16 : 20, headerHeight: 48 },
+      Form: spacious ? {} : { itemMarginBottom: compact ? 14 : 18, verticalLabelPadding: '0 0 4px' },
+    },
+  }}>
+    <App><Console layout={layout} /></App>
+  </ConfigProvider>
 }

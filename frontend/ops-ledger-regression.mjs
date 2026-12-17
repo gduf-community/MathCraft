@@ -55,8 +55,12 @@ try {
   await page.getByLabel('登录账号', { exact: true }).fill('ops-e2e-admin')
   await page.getByLabel('密码', { exact: true }).fill('Ops-test-only-123')
   await page.getByRole('button', { name: '进入学习空间', exact: true }).click()
-  await page.getByRole('heading', { name: '运维后台', exact: true }).waitFor()
-  await page.getByText('已记录总数：3', { exact: true }).waitFor()
+  await page.getByRole('heading', { name: '工作台', exact: true }).waitFor()
+  await page.getByTitle(/起共 3 次/).waitFor()
+  const nav = page.getByRole('navigation', { name: '管理员后台导航' })
+  await nav.getByText('运行监控', { exact: true }).click()
+  await nav.getByText('运行概览', { exact: true }).click()
+  await page.getByRole('button', { name: '运行总数 3', exact: true }).waitFor()
   const actual = await page.evaluate(async () => {
     const { realOpsClient } = await import('/src/api/adminOps.ts')
     const signal = new AbortController().signal
@@ -80,17 +84,18 @@ try {
     assert.equal(run.document_id, seed.resources.document_id)
     assert.equal(run.task_id, null)
   }
-  await page.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button', { name: '出题运行', exact: true }).click()
+  await nav.getByText('出题运行记录', { exact: true }).click()
   for (const run of actual.list.items) {
-    await page.getByRole('button', { name: `查看运行 ${run.run_id}`, exact: true }).click()
+    await page.getByRole('region', { name: '出题运行列表' }).getByRole('button', { name: `查看运行 ${run.run_id}`, exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '运行详情', exact: true })
     await dialog.getByText(run.batch_id, { exact: true }).waitFor()
     await dialog.getByText(run.owner_user_id, { exact: true }).waitFor()
     for (const [label, expected] of [['请求数量', '2'], ['已保存数量', '2']]) {
-      assert.equal(await dialog.getByText(label, { exact: true }).locator('..').locator('dd').innerText(), expected)
+      assert.equal(await dialog.locator('dt').filter({ hasText: label }).locator('+ dd').innerText(), expected)
     }
     await page.screenshot({ path: join(output, `${run.entrypoint}-${run.run_id}.png`) })
     await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
   }
   const again = await page.evaluate(async ids => {
     const { realOpsClient } = await import('/src/api/adminOps.ts')

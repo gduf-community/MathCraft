@@ -8,7 +8,7 @@ const cwd = fileURLToPath(new URL('.', import.meta.url))
 const scripts = [
   'latex',
   'auth-session', 'logout-session', 'isolation-session', 'document-upload',
-  'document-preview', 'admin-panel', 'merge-frontend', 'ops-panel', 'e2e-auth',
+  'document-preview', 'admin-panel', 'admin-workflows', 'merge-frontend', 'ops-panel', 'e2e-auth',
 ]
 const args = process.argv.slice(2)
 if (args.some(arg => arg !== '--skip-build') || args.length > 1) {
@@ -63,7 +63,7 @@ async function run(label, args, timeout) {
 try {
   if (!args.includes('--skip-build')) {
     await run('typecheck', ['node_modules/typescript/bin/tsc', '--noEmit'], 180_000)
-    await run('build', ['node_modules/vite/bin/vite.js', 'build'], 180_000)
+    await run('build', ['build.mjs'], 180_000)
   }
   for (const name of scripts) {
     await run(name, [name === 'e2e-auth' ? 'e2e-auth.mjs' : `${name}-regression.mjs`],

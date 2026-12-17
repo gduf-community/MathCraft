@@ -36,7 +36,7 @@ def main() -> int:
         "[认证设计](requirements/用户系统功能规格.md)。\n\n",
         "模型凭据使用 `/api/users/me/model-settings`，知识库资料使用 `/api/banks`；",
         "旧 `/api/settings` 与 `/api/knowledge-bases` 不属于当前后端契约。",
-        "平台模型与检索通过管理员专用 `/api/admin/rag-settings` 维护；",
+        "批量开户、平台模型测试和用量统计见[管理后台设计](design/管理后台账号与模型用量设计.md)。嵌入与重排通过管理员专用 `/api/admin/rag-settings` 维护；",
         "嵌入模型或地址变更先保存待应用值，另行提交重建后才切换，",
         "使用方法见 [设置拆分与保存反馈设计](design/设置拆分与保存反馈设计.md)。",
         "配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，",
@@ -91,7 +91,7 @@ def main() -> int:
         "仅用附件生成的个人题目及批次归创建者，题目和单题修订会话的 `bank_id`、"
         "`document_id` 均为 `null`。混合取材保留教材绑定。教材撤权后，受限会话详情仅展示"
         "数据管理及独立附件消息，教材和混合轮次的结果仍需题库权限。"
-        "升级至 `personalquestions20261214` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。",
+        "升级至 `usage20261217` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。",
         "`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。",
         "`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。"
         "上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，"

@@ -34,7 +34,7 @@ from app.services import latex_utils
 from app.services.generation_cancellation import check_cancellation
 from app.services.rag import context_budget, llm
 from app.services.rag.model_logging import private_model_logs
-from app.services.run_events import AgentMetadataClient
+from app.services.run_events import AgentMetadataClient, agent_usage
 
 
 class ContextLimitError(llm.LLMError):
@@ -332,6 +332,9 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
                 if self.cancel_check is not None:
                     await asyncio.to_thread(self.cancel_check)
                 with trace_stage("sdk.llm", tool_count=len(tools)) as details:
+                    usage = None
+                    succeeded = False
+                    usage_token = agent_usage.set(None)
                     try:
                         response = await get_response(
                             system_instructions, request_input, options, tools, output_schema,
@@ -339,12 +342,22 @@ class _ChatCompletionsModel(OpenAIChatCompletionsModel):
                             previous_response_id=previous_response_id, conversation_id=conversation_id,
                             prompt=prompt,
                         )
+                        usage = response.usage
+                        succeeded = True
                     except APIStatusError as exc:
                         if _rejects_images(exc, request_input):
                             raise llm.model_failure(
                                 exc, "sdk", self._runtime, message=llm.IMAGE_UNSUPPORTED,
                             ) from None
                         raise
+                    finally:
+                        reported = agent_usage.get()
+                        agent_usage.reset(usage_token)
+                        await asyncio.to_thread(
+                            llm.report_usage, self._runtime,
+                            reported if reported is not None else usage,
+                            success=succeeded, scene="sdk",
+                        )
                     details["usage_in"] = response.usage.input_tokens
                     details["usage_out"] = response.usage.output_tokens
                     function_calls = [
