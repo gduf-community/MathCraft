@@ -1,31 +1,13 @@
 /* eslint-disable react-refresh/only-export-components -- 运行页面共用的格式化函数与展示组件。 */
+import { Alert, Button, Card, Flex, Input, Select, Skeleton, Tag, Typography } from 'antd'
 import { useId, useState } from 'react'
-import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import { opsEntrypoints, opsStatuses } from '../../../types/ops'
 import type { OpsFilters as Filters, OpsMeta, OpsWindow } from '../../../types/ops'
 
-export const opsInputClass = 'min-h-11 min-w-0 w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink focus-visible:outline-2 focus-visible:outline-primary'
-export const opsButtonClass = 'inline-flex min-h-11 items-center justify-center rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink hover:bg-page focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50'
-export const opsPrimaryClass = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm text-white hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
-
-/** 原生 dialog 负责背景 inert；完整 Tab 周期保持在对话框内。 */
-export function trapOpsDialogFocus(event: KeyboardEvent<HTMLDialogElement>) {
-  if (event.key !== 'Tab') return
-  const element = event.currentTarget
-  const focusable = Array.from(element.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-  )).filter(item => item.getClientRects().length > 0 && item.tabIndex >= 0)
-  const first = focusable[0], last = focusable[focusable.length - 1]
-  if (!first || !last) { event.preventDefault(); element.focus() }
-  else if (event.shiftKey && (document.activeElement === first || document.activeElement === element)) {
-    event.preventDefault(); last.focus()
-  } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === element)) {
-    event.preventDefault(); first.focus()
-  }
-}
 const labels: Record<string, string> = {
-  accepted: '已受理', running: '运行中', completed: '批次已保存', failed: '失败',
-  canceled: '已取消', unknown: '未知', parameterized: '参数化出题', conversation: '对话出题',
+  accepted: '已受理', running: '运行中', completed: '已完成', failed: '失败',
+  canceled: '已取消', unknown: '未知', parameterized: '快速出题', conversation: '对话出题',
   NEED_CONFIRM: '需要确认', MODEL_ERROR: '模型错误', RETRIEVAL_ERROR: '检索错误',
   GENERATION_ERROR: '生成错误', NO_PERSISTABLE_QUESTIONS: '没有可保存题目',
   PERSISTENCE_ERROR: '保存错误', TASK_SUBMISSION_ERROR: '任务提交错误',
@@ -42,45 +24,40 @@ export function opsTime(value: string | null | undefined): string {
   return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '未知'
 }
 export function OpsBadge({ value }: { value: string | null }) {
-  return <span className={`inline-block rounded-md border px-2 py-0.5 text-xs ${value === 'failed'
-    ? 'border-danger/20 bg-danger/5 text-red-700' : 'border-line bg-page text-ink-2'}`}>{opsLabel(value)}</span>
+  const colors: Record<string, string> = { completed: 'success', failed: 'error', running: 'processing', accepted: 'cyan' }
+  return <Tag variant="filled" color={colors[value ?? '']}>{opsLabel(value)}</Tag>
 }
 export function OpsCard({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
-  return <section className="min-w-0 rounded-xl border border-line bg-white p-4 shadow-sm sm:p-5">
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-      <h3 className="min-w-0 break-words font-semibold text-ink [overflow-wrap:anywhere]">{title}</h3>{action}
-    </div>{children}
-  </section>
+  return <Card style={{ minWidth: 0, borderRadius: 8 }} styles={{ body: { padding: '20px 24px' } }}>
+    <Flex wrap align="center" justify="space-between" gap={8} style={{ marginBottom: 20 }}>
+      <h3 style={{ fontSize: 16, fontWeight: 600 }}>{title}</h3>{action}
+    </Flex>{children}
+  </Card>
 }
 export function OpsFacts({ items }: { items: [string, ReactNode][] }) {
-  return <dl className="grid gap-x-5 gap-y-3 text-sm sm:grid-cols-2">
+  return <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
     {items.map(([label, value]) => <div key={label} className="min-w-0">
-      <dt className="text-ink-2">{label}</dt><dd className="mt-1 break-words text-ink [overflow-wrap:anywhere]">{value}</dd>
+      <dt><Typography.Text type="secondary">{label}</Typography.Text></dt>
+      <dd className="mt-1 rounded-md border border-slate-200 px-3 py-2 [overflow-wrap:anywhere]">{value}</dd>
     </div>)}
   </dl>
 }
-export function OpsFeedback({ loading, error, hasData, empty, onRetry }: {
-  loading: boolean; error: string; hasData: boolean; empty?: boolean; onRetry: () => void
+export function OpsFeedback({ loading, error, hasData, onRetry }: {
+  loading: boolean; error: string; hasData: boolean; onRetry: () => void
 }) {
-  return <div aria-live="polite" className="space-y-2 text-sm">
-    {loading && <p role="status" className="rounded-lg bg-primary-light p-3 text-ink-2">
-      {hasData ? '正在刷新，暂时展示上次成功加载的数据…' : '正在加载运行数据…'}
-    </p>}
-    {error && <div role="alert" className="rounded-lg border border-danger/20 bg-danger/5 p-3 text-ink">
-      <p>{hasData ? '刷新失败；以下为上次成功加载的旧数据。' : '无法加载运行数据。'}{error}</p>
-      <button type="button" className={`${opsButtonClass} mt-2`} disabled={loading} onClick={onRetry}>重试查询</button>
-    </div>}
-    {!loading && !error && empty && <p className="rounded-lg border border-line bg-white p-6 text-center text-ink-2">
-      当前筛选下没有匹配记录；仅覆盖已写入台账的运行。
-    </p>}
-  </div>
+  if (loading && !hasData) return <Skeleton active aria-label="正在加载运行数据" />
+  if (!error) return null
+  return <Alert showIcon type="error" title={(hasData ? '刷新失败，以下为上次成功加载的旧数据。' : '无法加载运行数据。') + error}
+    action={<Button onClick={onRetry}>重试查询</Button>} />
 }
 export function OpsMetaNotice({ meta, lastSuccess }: { meta: OpsMeta | null; lastSuccess?: string | null }) {
-  return meta && <p className="text-xs text-ink-2">数据时间：{opsTime(meta.generated_at)}
-    {lastSuccess && <> · 最近加载成功：{opsTime(lastSuccess)}</>} · 时间按本地时区显示</p>
+  return meta && <Typography.Text type="secondary" style={{ fontSize: 12 }}>数据时间：{opsTime(meta.generated_at)}
+    {lastSuccess && <> · 最近加载成功：{opsTime(lastSuccess)}</>} · 本地时间</Typography.Text>
 }
 export function OpsWindowNotice({ window }: { window: OpsWindow }) {
-  return <p className="text-sm text-ink-2">受理时间窗口：{opsTime(window.from)} — {opsTime(window.to)}（包含开始，不包含结束）</p>
+  return <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+    受理时间：{opsTime(window.from)} — {opsTime(window.to)}（不含结束时间）
+  </Typography.Text>
 }
 function localInput(value: string | undefined): string {
   if (!value) return ''
@@ -95,6 +72,7 @@ const idFields = [
 /** 草稿应用后才发查询；自定义时间转成带时区 ISO，不附加旧方案的时间上限。 */
 export function OpsFilters({ query, onApply }: { query: Filters; onApply: (query: Filters) => void }) {
   const formId = useId()
+  const [expanded, setExpanded] = useState(Boolean(query.owner_user_id || query.session_id || query.batch_id || query.from))
   const [draft, setDraft] = useState({
     owner_user_id: query.owner_user_id ?? '', session_id: query.session_id ?? '',
     task_id: query.task_id ?? '', batch_id: query.batch_id ?? '',
@@ -127,47 +105,54 @@ export function OpsFilters({ query, onApply }: { query: Filters; onApply: (query
     }
     setError(''); onApply(next)
   }
-  return <form onSubmit={apply} aria-label="运行筛选" className="space-y-3 rounded-xl border border-line bg-white p-4">
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-      <label className="space-y-1 text-sm"><span>时间窗口</span>
-        <select aria-label="时间窗口" className={opsInputClass} value={range} onChange={event => setRange(event.target.value)}>
-          <option value="1h">近 1 小时</option><option value="24h">近 24 小时</option>
-          <option value="7d">近 7 天</option><option value="custom">自定义</option>
-        </select>
-      </label>
-      {range === 'custom' && <>
-        <label className="space-y-1 text-sm"><span>开始时间（本地，包含）</span>
-          <input type="datetime-local" step="0.001" className={opsInputClass} required value={from} onChange={event => setFrom(event.target.value)} />
-        </label>
-        <label className="space-y-1 text-sm"><span>结束时间（本地，不包含）</span>
-          <input type="datetime-local" step="0.001" className={opsInputClass} required value={to} onChange={event => setTo(event.target.value)} />
-        </label>
-      </>}
-      <label className="space-y-1 text-sm"><span>出题入口</span>
-        <select aria-label="出题入口" className={opsInputClass} value={draft.entrypoint} onChange={event => {
-          const value = event.target.value
-          setDraft(previous => ({ ...previous, entrypoint: opsEntrypoints.find(item => item === value) ?? '' }))
-        }}><option value="">全部</option>{opsEntrypoints.map(value => <option key={value} value={value}>{opsLabel(value)}</option>)}</select>
-      </label>
-      <label className="space-y-1 text-sm"><span>运行状态</span>
-        <select aria-label="运行状态" className={opsInputClass} value={draft.status} onChange={event => {
-          const value = event.target.value
-          setDraft(previous => ({ ...previous, status: opsStatuses.find(item => item === value) ?? '' }))
-        }}><option value="">全部</option>{opsStatuses.map(value => <option key={value} value={value}>{opsLabel(value)}</option>)}</select>
-      </label>
-      {idFields.map(([key, label]) => <label key={key} htmlFor={`${formId}-${key}`} className="space-y-1 text-sm">
-        <span>{label}</span><input id={`${formId}-${key}`} className={opsInputClass} value={draft[key]} maxLength={128}
-          autoComplete="off" placeholder="精确匹配" onChange={event => setDraft(previous => ({ ...previous, [key]: event.target.value }))} />
-      </label>)}
+  function idInput([key, label]: typeof idFields[number]) {
+    return <div key={key} className="min-w-0">
+      <label htmlFor={formId + key}>{key === 'task_id' ? '任务编号' : label}</label>
+      <Input size="large" id={formId + key} aria-label={label} value={draft[key]} maxLength={128}
+        autoComplete="off" placeholder={key === 'task_id' ? '输入任务编号' : '精确匹配'}
+        onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
     </div>
-    {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-    <div className="flex flex-wrap items-center gap-3">
-      <button type="submit" className={opsPrimaryClass}>应用筛选</button>
-      <button type="button" className={opsButtonClass} onClick={() => {
-        setDraft({ owner_user_id: '', session_id: '', task_id: '', batch_id: '', status: '', entrypoint: '' })
-        setRange('24h'); setFrom(''); setTo(''); setError(''); onApply({})
-      }}>重置查询</button>
-      <span className="text-xs text-ink-2">精确匹配并取交集；应用后返回第一页。时间窗口按应用时刻确定。</span>
-    </div>
-  </form>
+  }
+  return <Card style={{ borderRadius: 8 }} styles={{ body: { padding: '20px 24px 24px' } }}>
+    <form onSubmit={apply} aria-label="运行筛选" className="flex flex-col gap-4 text-slate-500 [&_label]:mb-1 [&_label]:block">
+      <div className="grid items-end gap-4 sm:grid-cols-2 xl:grid-cols-[3fr_2fr_2fr_auto]">
+        {idInput(idFields[2])}
+        {([['entrypoint', '出题入口', opsEntrypoints], ['status', '运行状态', opsStatuses]] as const)
+          .map(([key, label, values]) => <div key={key}>
+            <label htmlFor={formId + key}>{label}</label>
+            <Select size="large" id={formId + key} style={{ width: '100%' }} value={draft[key]}
+              options={[{ value: '', label: '全部' }, ...values.map(value => ({ value, label: opsLabel(value) }))]}
+              onChange={value => setDraft({ ...draft, [key]: value })} />
+          </div>)}
+        <Flex wrap gap={8} justify="end">
+          <Button type="link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? '收起筛选' : '更多筛选'}
+          </Button>
+          <Button style={{ minWidth: 86 }} aria-label="重置查询" onClick={() => {
+            setDraft({ owner_user_id: '', session_id: '', task_id: '', batch_id: '', status: '', entrypoint: '' })
+            setRange('24h'); setFrom(''); setTo(''); setError(''); onApply({})
+          }}>重置</Button>
+          <Button style={{ minWidth: 86 }} aria-label="应用筛选" type="primary" htmlType="submit">查询</Button>
+        </Flex>
+      </div>
+      {expanded && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div>
+          <label htmlFor={formId + 'range'}>时间窗口</label>
+          <Select id={formId + 'range'} style={{ width: '100%' }} value={range} onChange={setRange}
+            options={[{ value: '1h', label: '近 1 小时' }, { value: '24h', label: '近 24 小时' },
+              { value: '7d', label: '近 7 天' }, { value: 'custom', label: '自定义' }]} />
+        </div>
+        {idFields.filter(([key]) => key !== 'task_id').map(idInput)}
+        {range === 'custom' && <>
+          <label className="min-w-0 xl:col-span-2">开始时间（本地，包含）
+            <Input type="datetime-local" step="0.001" required value={from} onChange={e => setFrom(e.target.value)} />
+          </label>
+          <label className="min-w-0 xl:col-span-2">结束时间（本地，不包含）
+            <Input type="datetime-local" step="0.001" required value={to} onChange={e => setTo(e.target.value)} />
+          </label>
+        </>}
+      </div>}
+      {error && <Alert type="error" title={error} />}
+    </form>
+  </Card>
 }

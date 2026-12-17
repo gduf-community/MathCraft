@@ -122,6 +122,11 @@ await context.route('**/*', async route => {
   } else if (path === '/api/auth/me') { authenticated(); body = { user } }
   else if (path === '/api/admin/overview') body = { accounts: { admin_active: 1 }, resources: {}, task_status_counts: {}, tasks: [], task_total: 0, recent_task_limit: 50, admin_contact: '测试管理员' }
   else if (path === '/api/admin/accounts') body = []
+  else if (path === '/api/health/ready') body = { database: 'ok', redis: 'ok', chroma: 'ok' }
+  else if (['/api/admin/usage/trends', '/api/admin/usage/models', '/api/admin/usage/users'].includes(path)) body = []
+  else if (path === '/api/admin/usage/overview') body = { calls: 0, success_calls: 0, failed_calls: 0,
+    total_tokens: null, input_tokens: null, output_tokens: null, cached_tokens: null, cost_cny: null,
+    unpriced_calls: 0, unknown_token_calls: 0 }
   else if (path.startsWith('/api/admin/ops/')) { status = 503; body = { detail: { code: 'NOT_INTEGRATED', message: '合成运维服务未接入' } } }
   else if (path.includes('model-settings')) body = { deepseek_key_configured: true, mineru_token_configured: true, mineru_limits: {}, embedding_model: 'test', rerank_model: 'test' }
   else if (path === '/api/generate/batches/latest') body = null
@@ -205,7 +210,7 @@ async function noBusinessSession() {
     const { getApiToken } = await import('/src/api/session.ts'); return getApiToken()
   }), '', '离开临时绑定会话后不得留下业务凭据')
   assert.equal(await page.getByRole('button', { name: '个人中心', exact: true }).count(), 0)
-  assert.equal(await page.getByRole('heading', { name: '运维后台', exact: true }).count(), 0)
+  assert.equal(await page.getByRole('navigation', { name: '管理员后台导航' }).count(), 0)
 }
 async function noHorizontalOverflow(scope = page) {
   await page.waitForFunction(() => {
@@ -266,7 +271,7 @@ async function submitAuthentication() {
   await (await dialog.count() ? dialog.locator('button[type="submit"]') : page.locator('.stage .login-cta[type="submit"]')).click()
 }
 async function workspace(target = page) {
-  if (user.role === 'admin') await target.getByRole('heading', { name: '运维后台', exact: true }).waitFor()
+  if (user.role === 'admin') await target.getByRole('heading', { name: '工作台', exact: true }).waitFor()
   else await target.getByRole('button', { name: '个人中心', exact: true }).waitFor()
 }
 async function loginAccount() {
@@ -286,7 +291,7 @@ async function loginEmail() {
 }
 async function security() {
   if (user.role === 'admin') {
-    await page.getByRole('navigation', { name: '管理员后台导航' }).getByRole('button', { name: '账号安全', exact: true }).click()
+    await page.getByRole('navigation', { name: '管理员后台导航' }).getByText('个人中心', { exact: true }).click()
     const details = page.locator('details').filter({ has: page.locator('summary', { hasText: '个人账号安全' }) })
     assert.equal(await details.getAttribute('open'), null, '管理员个人设置默认折叠')
     await page.locator('summary', { hasText: '个人账号安全' }).click()

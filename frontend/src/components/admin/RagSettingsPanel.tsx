@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { ProCard } from '@ant-design/pro-components'
+import {
+  Alert, Button, Divider, Flex, Form, Grid, Input, Modal, Progress, Skeleton,
+  Table, Tag, Typography, theme,
+} from 'antd'
 import { getAdminRagSettings, rebuildAdminRagSettings, saveAdminRagSettings, testAdminRagSettings } from '../../api/adminRagSettings'
 import type { AdminRagSettings, RagService } from '../../api/adminRagSettings'
 import { ApiError } from '../../api/session'
+import { useAdminLayout } from './useAdminLayout'
 import { useToast } from '../../store/ToastContext'
 
 interface ServiceDraft { model: string; baseUrl: string; apiKey: string }
@@ -14,10 +19,9 @@ const EMPTY_DRAFT: SettingsDraft = {
   rerank: { model: '', baseUrl: '', apiKey: '' },
 }
 const STATUS_LABELS = {
-  idle: '尚未启动', queued: '等待重建', running: '正在重建', succeeded: '重建成功', failed: '重建失败',
+  idle: '尚未启动', queued: '等待重建', running: '运行中', succeeded: '重建成功', failed: '重建失败',
 }
-const INPUT_CLASS = 'mt-1 min-h-11 w-full min-w-0 rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:bg-page'
-const BUTTON_CLASS = 'min-h-11 rounded-lg border border-line px-4 py-2 text-sm text-ink-2 hover:bg-page focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-60'
+const cardStyle = { borderRadius: 8, minWidth: 0, overflowWrap: 'anywhere' } as const
 
 function toDraft(snapshot: AdminRagSettings): SettingsDraft {
   const embedding = snapshot.pending ?? snapshot.active
@@ -58,13 +62,28 @@ function ragErrorMessage(error: unknown): string {
 }
 
 interface RagSettingsPanelProps {
+  page?: 'embed' | 'rerank' | 'index'
   onDirtyChange?: (dirty: boolean) => void
   onBusyChange?: (busy: boolean) => void
 }
 
 /** 管理员系统配置；草稿只保存在组件内存，刷新状态不会覆盖编辑内容。 */
-export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPanelProps) {
+export function RagSettingsPanel(props: RagSettingsPanelProps) {
+  return <RagContent key={props.page ?? 'embed'} {...props} />
+}
+
+function RagContent({ page = 'embed', onDirtyChange, onBusyChange }: RagSettingsPanelProps) {
+  const service = page === 'rerank' ? 'rerank' : 'embedding'
+  const [testResult, setTestResult] = useState<{ model: string; ms: number; ok: boolean } | null>(null)
   const { showToast } = useToast()
+  const { token } = theme.useToken()
+  const desktop = Grid.useBreakpoint().lg
+  const { compact, spacious } = useAdminLayout()
+  const inputHeight = spacious ? 38 : compact ? 32 : 36
+  const gap = spacious ? 16 : 12
+  const noticeStyle = { background: token.colorPrimaryBg, border: 0, padding: spacious ? '14px 20px' : '8px 16px' }
+  const noticeIcon = <span style={{ width: 12, height: 12, borderRadius: '50%', flexShrink: 0,
+    background: token.colorPrimary, marginInlineEnd: 14 }} />
   const [snapshot, setSnapshot] = useState<AdminRagSettings | null>(null)
   const [draft, setDraft] = useState<SettingsDraft>(EMPTY_DRAFT)
   const [errors, setErrors] = useState<FieldErrors>({})
@@ -129,6 +148,7 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
   }, [refreshVersion, running, showToast])
 
   function edit(service: RagService, next: ServiceDraft) {
+    setTestResult(null)
     setDraft(current => ({ ...current, [service]: next }))
     setErrors(current => ({ ...current, [service]: undefined }))
     setConfirmRebuild(false)
@@ -151,11 +171,14 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
     }
   }
 
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function save() {
     const nextErrors = { embedding: validateService(draft.embedding), rerank: validateService(draft.rerank) }
     setErrors(nextErrors)
-    if (nextErrors.embedding || nextErrors.rerank || !snapshot || mutationBusy.current || running) return
+    if (!snapshot || mutationBusy.current || running || page === 'index' || !dirty || nextErrors[service]) return
+    if (nextErrors[service === 'embedding' ? 'rerank' : 'embedding']) {
+      showToast('另一项服务配置不完整，请检查嵌入模型与重排模型的服务地址和名称', 'error')
+      return
+    }
     if (draftRevision !== snapshot.revision) {
       showToast('配置版本已变化，请先载入已保存配置，再重新编辑', 'error')
       return
@@ -172,6 +195,7 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
         revision: snapshot.revision,
       })
       if (!mounted.current) return
+      setTestResult(null)
       acceptSnapshot(next, true)
       setConfirmRebuild(false)
       showToast(next.pending
@@ -189,16 +213,25 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
     const values = draft[service]
     const error = validateService(values)
     setErrors(current => ({ ...current, [service]: error }))
-    if (error || mutationBusy.current) return
+    if (error || mutationBusy.current || running) return
     mutationBusy.current = true
     setBusy(service)
+    setTestResult(null)
+    const start = performance.now()
+    function finish(ok: boolean) {
+      if (mounted.current) setTestResult({
+        model: values.model.trim(), ms: Math.round(performance.now() - start), ok,
+      })
+    }
     try {
       const result = await testAdminRagSettings({
         service, model: values.model.trim(), base_url: values.baseUrl.trim(),
         ...(values.apiKey.trim() ? { api_key: values.apiKey.trim() } : {}),
       })
+      finish(true)
       if (mounted.current) showToast(result.message || '连接测试成功', 'success')
     } catch (error: unknown) {
+      finish(false)
       reportError(error)
     } finally {
       mutationBusy.current = false
@@ -207,7 +240,7 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
   }
 
   async function rebuild() {
-    if (!snapshot || mutationBusy.current || running || !confirmRebuild) return
+    if (!snapshot || mutationBusy.current || !canRebuild || !confirmRebuild) return
     mutationBusy.current = true
     requestGeneration.current += 1
     setBusy('rebuild')
@@ -228,10 +261,11 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
   }
 
   const savedDraft = snapshot ? toDraft(snapshot) : EMPTY_DRAFT
-  const dirty = (['embedding', 'rerank'] as const).some(service =>
-    draft[service].model !== savedDraft[service].model || draft[service].baseUrl !== savedDraft[service].baseUrl
-    || Boolean(draft[service].apiKey))
-  const progress = Math.min(100, Math.max(0, snapshot?.rebuild.progress ?? 0))
+  const values = draft[service]
+  const dirty = page !== 'index' && (values.model !== savedDraft[service].model
+    || values.baseUrl !== savedDraft[service].baseUrl || Boolean(values.apiKey))
+  const locked = Boolean(busy) || running
+  const canRebuild = !locked && !dirty && Boolean(snapshot?.pending || snapshot?.rebuild.status === 'failed')
 
   useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
@@ -242,100 +276,208 @@ export function RagSettingsPanel({ onDirtyChange, onBusyChange }: RagSettingsPan
     return () => window.removeEventListener('beforeunload', preventLoss)
   }, [dirty, busy])
 
-  return (
-    <div className="min-w-0 space-y-5">
-      <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><h2 className="text-lg font-semibold">模型与检索</h2><p className="mt-2 text-sm text-ink-2">管理全平台嵌入与重排服务。保存嵌入模型或地址变更后，需另行确认重建才能应用。</p></div>
-          <button type="button" className={BUTTON_CLASS} onClick={() => setRefreshVersion(value => value + 1)} aria-busy={refreshing}>{refreshing ? '刷新中…' : '刷新状态'}</button>
-        </div>
-        {loadError && <p role="alert" className="mt-4 break-words text-sm text-danger">状态刷新失败：{loadError}。处理后可刷新状态，现有编辑内容会保留。</p>}
-        {!snapshot && <p role="status" className="mt-5 text-sm text-ink-2">{loadError ? '尚未载入配置，暂不可编辑。' : '正在读取系统配置…'}</p>}
-      </section>
-
-      {snapshot && <>
-        <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-          <h3 className="font-semibold">当前生效配置</h3>
-          <div className="mt-4 grid min-w-0 gap-5 md:grid-cols-2">
-            <ConfigSummary title="嵌入服务" model={snapshot.active.embedding_model} url={snapshot.active.embedding_base_url} configured={snapshot.active.embedding_key_configured} />
-            <ConfigSummary title="重排服务" model={snapshot.active.rerank_model} url={snapshot.active.rerank_base_url} configured={snapshot.active.rerank_key_configured} />
-          </div>
-          {snapshot.pending && <div className="mt-5 rounded-xl border border-primary/20 bg-primary-weak p-4">
-            <p className="font-medium text-primary">已保存，待重建应用</p>
-            <div className="mt-3"><ConfigSummary title="待应用嵌入服务" model={snapshot.pending.embedding_model} url={snapshot.pending.embedding_base_url} configured={snapshot.pending.embedding_key_configured} /></div>
-            <p className="mt-3 text-sm text-ink-2">当前查询与出题继续使用上方生效配置。保存不会自动重建或切换。</p>
-            <p className="mt-2 text-sm text-ink-2">如需取消待应用变更，将嵌入模型和地址改回当前生效值后保存。</p>
-          </div>}
-        </section>
-
-        <form onSubmit={event => void save(event)} className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="font-semibold">编辑配置{dirty ? ' · 有未保存修改' : ''}</h3>
-            <button type="button" disabled={Boolean(busy) || running} className={BUTTON_CLASS} onClick={() => {
-              setDraft(toDraft(snapshot)); setDraftRevision(snapshot.revision); setErrors({}); setConfirmRebuild(false)
-            }}>载入已保存配置</button>
-          </div>
-          {draftRevision !== snapshot.revision && <p role="status" className="mt-3 text-sm text-primary">配置版本已变化，草稿保留。请先载入已保存配置，再重新编辑。</p>}
-          <fieldset disabled={Boolean(busy) || running} className="mt-5 min-w-0">
-            <legend className="sr-only">嵌入与重排服务配置</legend>
-            <div className="grid min-w-0 gap-6 xl:grid-cols-2">
-              {(['embedding', 'rerank'] as const).map(service => <ServiceFields key={service} service={service} value={draft[service]}
-                error={errors[service]} testing={busy === service} onChange={value => edit(service, value)} onTest={() => void test(service)} />)}
-            </div>
-          </fieldset>
-          <p className="mt-5 text-sm text-ink-2">密钥留空保留已有值，不提供清除功能。输入的密钥仅在内存中保留；连接测试只使用本次草稿，不保存配置。</p>
-          <p className="mt-2 text-sm text-ink-2">仅更新密钥及重排配置用于后续请求；嵌入模型或地址变更需重建后切换。</p>
-          <button type="submit" disabled={Boolean(busy) || running || !dirty || draftRevision !== snapshot.revision} className="mt-5 min-h-11 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-60">{busy === 'save' ? '保存中…' : '保存配置'}</button>
-        </form>
-
-        <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-          <h3 className="font-semibold">索引重建与应用</h3>
-          <p className="mt-2 text-sm text-ink-2">复用已解析片段，无需重新 OCR。重建期间暂停资料变更，旧库继续支持查询和出题；成功后切换，失败时旧配置继续可用。</p>
-          <div className="mt-4 rounded-xl bg-page p-4" role="status" aria-live="polite">
-            <p className="text-sm font-medium">{STATUS_LABELS[snapshot.rebuild.status]}{running ? ' · 每 2 秒更新状态' : ''}</p>
-            <p className="mt-2 break-words text-sm text-ink-2">{snapshot.rebuild.stage || '暂无重建任务'}</p>
-            <div className="mt-3 flex items-center gap-3"><progress aria-label="索引重建进度" max={100} value={progress} className="h-2 w-full min-w-0 accent-primary" /><span className="shrink-0 text-sm">{Math.round(progress)}%</span></div>
-          </div>
-          {snapshot.rebuild.error && <p role="alert" className="mt-3 break-words text-sm text-danger">{snapshot.rebuild.error}</p>}
-          {dirty && <p className="mt-3 text-sm text-ink-2">请先保存或载入已保存配置；重建仅应用服务器已保存的配置。</p>}
-          {confirmRebuild ? <div className="mt-4 rounded-xl border border-primary/20 bg-primary-weak p-4">
-            <p className="text-sm font-medium">确认使用已保存配置重建索引？</p>
-            <p className="mt-2 text-sm text-ink-2">重建期间所有用户暂时无法变更资料。任务提交后可离开页面，回来刷新查看进度。</p>
-            <div className="mt-4 flex flex-wrap gap-3"><button type="button" disabled={Boolean(busy) || running || dirty} onClick={() => void rebuild()} className="min-h-11 rounded-lg bg-primary px-4 py-2 text-sm text-white disabled:opacity-60">{busy === 'rebuild' ? '提交中…' : '确认重建并应用'}</button><button type="button" disabled={Boolean(busy)} onClick={() => setConfirmRebuild(false)} className={BUTTON_CLASS}>取消</button></div>
-          </div> : <button type="button" disabled={Boolean(busy) || running || dirty || (!snapshot.pending && snapshot.rebuild.status !== 'failed')} onClick={() => setConfirmRebuild(true)} className={`mt-4 ${BUTTON_CLASS}`}>{snapshot.rebuild.status === 'failed' ? '重试重建' : '重建索引并应用'}</button>}
-        </section>
-
-        <section className="min-w-0 rounded-2xl border border-line bg-white p-5 shadow-sm">
-          <h3 className="font-semibold">向量存储</h3>
-          <dl className="mt-4 space-y-3 text-sm"><div><dt className="text-ink-2">类型</dt><dd className="mt-1">Chroma · 只读</dd></div><div><dt className="text-ink-2">存储路径</dt><dd className="mt-1 break-all font-mono">{snapshot.vector_store.path || '未提供'}</dd></div><div><dt className="text-ink-2">可用状态</dt><dd className="mt-1">{snapshot.vector_store.available ? '可用' : '不可用'}</dd></div></dl>
-          {snapshot.vector_store.message && <p className="mt-3 break-words text-sm text-ink-2">{snapshot.vector_store.message}</p>}
-        </section>
-      </>}
-    </div>
+  const refresh = (
+    <Button type="link" loading={refreshing} disabled={Boolean(busy)}
+      onClick={() => setRefreshVersion(value => value + 1)}>刷新状态</Button>
   )
-}
+  const error = loadError && (
+    <Alert type="error" showIcon title={`状态刷新失败：${loadError}`}
+      description="请刷新状态后重试，当前编辑内容会保留。" />
+  )
+  if (!snapshot) return (
+    <ProCard style={cardStyle} extra={refresh} title="读取系统配置">
+      {error || <Skeleton active />}
+    </ProCard>
+  )
 
-interface ServiceFieldsProps {
-  service: RagService
-  value: ServiceDraft
-  error?: string
-  testing: boolean
-  onChange: (value: ServiceDraft) => void
-  onTest: () => void
-}
+  const { active, pending, rebuild: task, vector_store: store } = snapshot
+  const embedding = service === 'embedding'
+  const model = embedding ? active.embedding_model : active.rerank_model
+  const url = embedding ? active.embedding_base_url : active.rerank_base_url
+  const configured = embedding ? active.embedding_key_configured : active.rerank_key_configured
+  const stale = draftRevision !== snapshot.revision
+  const fieldError = errors[service]
+  const modelError = fieldError && !values.model.trim() ? fieldError : undefined
+  const urlError = modelError ? undefined : fieldError
 
-function ServiceFields({ service, value, error, testing, onChange, onTest }: ServiceFieldsProps) {
-  const title = service === 'embedding' ? '嵌入服务' : '重排服务'
-  return <section className="min-w-0 space-y-4">
-    <h4 className="font-medium">{title}</h4>
-    <label className="block text-sm text-ink-2" htmlFor={`${service}-model`}>模型名称<input id={`${service}-model`} className={INPUT_CLASS} value={value.model} onChange={event => onChange({ ...value, model: event.target.value })} required /></label>
-    <label className="block text-sm text-ink-2" htmlFor={`${service}-url`}>服务地址<input id={`${service}-url`} type="url" className={INPUT_CLASS} placeholder="https://api.example.com/v1" value={value.baseUrl} onChange={event => onChange({ ...value, baseUrl: event.target.value })} aria-invalid={Boolean(error)} aria-describedby={error ? `${service}-error` : undefined} required /></label>
-    <label className="block text-sm text-ink-2" htmlFor={`${service}-key`}>API 密钥<input id={`${service}-key`} type="password" autoComplete="new-password" spellCheck={false} className={INPUT_CLASS} placeholder="留空保留已保存密钥" value={value.apiKey} onChange={event => onChange({ ...value, apiKey: event.target.value })} /></label>
-    {error && <p id={`${service}-error`} role="alert" className="text-sm text-danger">{error}</p>}
-    <button type="button" onClick={onTest} className={BUTTON_CLASS}>{testing ? '测试中…' : `测试${title}`}</button>
-  </section>
-}
+  if (page === 'index') {
+    const progress = Math.round(Math.min(100, Math.max(0, task.progress)))
+    const failed = task.status === 'failed'
+    const target = pending ?? active
+    const showProgress = task.status !== 'idle' || !pending
+    const statusColor = failed ? 'error' : running ? 'processing' : task.status === 'succeeded' ? 'success' : 'default'
+    const storage = (
+      <details>
+        <summary style={{ cursor: 'pointer', color: store.available ? token.colorSuccessText : token.colorError }}>
+          Chroma · 存储{store.available ? '可用' : '不可用'}
+        </summary>
+        <Typography.Text type="secondary">存储路径（只读） · {store.path || '未提供'}</Typography.Text>
+      </details>
+    )
+    const rows = [
+      { key: 'active', name: '当前生效', config: active },
+      ...(pending ? [{ key: 'pending', name: '目标配置', config: pending }] : []),
+    ]
+    return (
+      <Flex vertical gap={gap} style={{ minWidth: 0 }}>
+        {error}
+        {showProgress && <>
+          <Alert showIcon icon={noticeIcon} style={noticeStyle} type="info"
+            title="当前查询继续使用生效索引。新索引重建成功后自动切换，失败时保留原索引。" />
+          <ProCard variant="outlined" style={{ ...cardStyle, minHeight: desktop && spacious ? 244 : undefined }}
+            title="重建进度" extra={<Tag variant="filled" color={statusColor}>{STATUS_LABELS[task.status]}</Tag>}>
+            <Flex vertical gap={20} role="status" aria-live="polite">
+              <Flex justify="space-between" align="center" wrap gap={8}>
+                <Typography.Text style={{ fontSize: 16 }}>{task.stage || '暂无重建任务'}</Typography.Text>
+                <Typography.Text strong style={{ color: failed ? token.colorError : token.colorPrimary, fontSize: 18 }}>
+                  {progress}%
+                </Typography.Text>
+              </Flex>
+              <Progress aria-label="索引重建进度" percent={progress} showInfo={false} size={{ height: 10 }}
+                status={failed ? 'exception' : running ? 'active' : task.status === 'succeeded' ? 'success' : 'normal'} />
+              <Flex wrap align="center" gap={16}>
+                {storage}
+                {running && <Typography.Text type="secondary">每 2 秒更新状态</Typography.Text>}
+              </Flex>
+              {task.error && <Alert type="error" showIcon title={task.error} />}
+            </Flex>
+          </ProCard>
+        </>}
+        <ProCard variant="outlined" style={{ ...cardStyle, minHeight: desktop && spacious ? (showProgress ? 320 : 580) : undefined }}
+          title="索引配置" extra={
+            <Flex wrap gap={8}>
+              {refresh}
+              {!running && <Button type="primary" style={{ minWidth: 124 }} disabled={!canRebuild}
+                onClick={() => setConfirmRebuild(true)} aria-label={failed ? '重试重建' : '重建索引并应用'}>
+                {failed ? '重试重建' : '重建索引'}
+              </Button>}
+            </Flex>
+          }>
+          <Flex vertical gap={16}>
+            <Table pagination={false} dataSource={rows} tableLayout="fixed" columns={[
+              { title: '配置', render: (_, row) => (
+                <span style={{ color: row.key === 'pending' ? token.colorPrimary : undefined }}>{row.name}</span>
+              ) },
+              { title: '嵌入模型', render: (_, { config }) => (
+                <details style={{ overflowWrap: 'anywhere' }}>
+                  <summary style={{ cursor: 'pointer' }}>{config.embedding_model || '未配置模型'}</summary>
+                  <Flex vertical gap={4}>
+                    <Typography.Text type="secondary">{config.embedding_base_url || '未配置服务地址'}</Typography.Text>
+                    <Typography.Text type="secondary">{config.embedding_key_configured ? '密钥已配置' : '密钥未配置'}</Typography.Text>
+                  </Flex>
+                </details>
+              ) },
+              { title: '状态', width: desktop ? '33%' : 94, render: (_, row) => row.key === 'active'
+                ? <Tag variant="filled" color="success">已生效</Tag>
+                : <Tag variant="filled" color={running ? 'processing' : 'warning'}>{running ? '重建中' : '待重建'}</Tag> },
+            ]} />
+            {!showProgress && storage}
+            {store.message && <Typography.Text type="secondary">{store.message}</Typography.Text>}
+          </Flex>
+        </ProCard>
+        <Modal title="确认重建全部向量索引？" open={confirmRebuild} centered width={528}
+          closable={false} mask={{ closable: false }} keyboard={!busy}
+          okText="确认重建" cancelText="取消" confirmLoading={busy === 'rebuild'}
+          okButtonProps={{ 'aria-label': '确认重建并应用', disabled: !canRebuild, style: { minWidth: 110 } }}
+          cancelButtonProps={{ disabled: Boolean(busy), 'aria-label': '取消', style: { minWidth: 96 } }}
+          onOk={() => void rebuild()} onCancel={() => { if (!busy) setConfirmRebuild(false) }}>
+          <Flex vertical gap={16} style={{ paddingBlock: 16, overflowWrap: 'anywhere' }}>
+            <Flex wrap gap={16} style={{ fontSize: 16 }}>
+              <span>目标模型</span><span>{target.embedding_model}</span>
+            </Flex>
+            {target.embedding_base_url !== active.embedding_base_url && (
+              <Typography.Text>目标地址 · {target.embedding_base_url}</Typography.Text>
+            )}
+            <Typography.Text type="secondary">
+              重建完成前继续使用原索引。若重建失败，原索引将保留。重建复用已解析片段，无需重新 OCR。期间所有用户暂时无法变更资料，提交后可离开页面。
+            </Typography.Text>
+          </Flex>
+        </Modal>
+      </Flex>
+    )
+  }
 
-function ConfigSummary({ title, model, url, configured }: { title: string; model: string; url: string; configured: boolean }) {
-  return <div className="min-w-0"><p className="text-sm font-medium">{title}</p><p className="mt-2 break-all text-sm">{model || '未配置模型'}</p><p className="mt-1 break-all text-sm text-ink-2">{url || '未配置服务地址'}</p><p className="mt-2 text-sm text-ink-2">密钥：{configured ? '已配置 · 内容隐藏' : '未配置'}</p></div>
+  return (
+    <Flex vertical gap={gap} style={{ minWidth: 0 }}>
+      {error}
+      <Alert type="info" showIcon icon={noticeIcon} style={noticeStyle} title={embedding
+        ? '修改模型或地址后，需要手动重建索引才能生效。'
+        : '重排配置保存后用于后续检索。'} />
+      {running && <Alert showIcon type="warning" title="正在重建索引，完成后可继续编辑和测试。" />}
+      {stale && <Alert showIcon type="warning" title="配置版本已变化，草稿保留。请先载入已保存配置，再重新编辑。" />}
+      <div style={{ display: 'grid', gap, gridTemplateColumns: desktop
+        ? 'minmax(0, 1.9fr) minmax(0, 1fr)' : 'minmax(0, 1fr)' }}>
+        <div style={{ minWidth: 0 }}>
+          <ProCard variant="outlined" style={{ ...cardStyle, height: '100%' }} title="连接配置"
+            styles={{ body: { padding: desktop && spacious ? '20px 52px 52px 32px' : compact ? '12px 20px' : '16px 24px' } }}
+            extra={dirty && <Tag color="warning">有未保存修改</Tag>}>
+            <Form layout="vertical" disabled={locked} onFinish={() => void save()} requiredMark={false}
+              style={{ display: 'flex', flexDirection: 'column', minHeight: desktop && spacious ? 'min(490px, 100dvh - 424px)' : undefined }}>
+              <Form.Item label={<Typography.Text type="secondary">服务地址</Typography.Text>} htmlFor={service + '-url'} validateStatus={urlError ? 'error' : undefined}
+                help={urlError && <span role="alert" id={service + '-error'}>{urlError}</span>}>
+                <Input style={{ height: inputHeight }} id={service + '-url'} type="url" required placeholder="https://api.example.com/v1"
+                  value={values.baseUrl} aria-invalid={Boolean(urlError)} aria-describedby={urlError ? service + '-error' : undefined}
+                  onChange={event => edit(service, { ...values, baseUrl: event.target.value })} />
+              </Form.Item>
+              <Form.Item label={<Typography.Text type="secondary">模型标识</Typography.Text>} htmlFor={service + '-model'} validateStatus={modelError ? 'error' : undefined}
+                help={modelError && <span role="alert">{modelError}</span>}>
+                <Input style={{ height: inputHeight }} id={service + '-model'} aria-label="模型名称" required value={values.model}
+                  onChange={event => edit(service, { ...values, model: event.target.value })} />
+              </Form.Item>
+              <Form.Item label={<Typography.Text type="secondary">API Key</Typography.Text>} htmlFor={service + '-key'}
+                extra={values.apiKey && '密钥仅在本页内存中暂存，留空保留原值。仅更新密钥对后续请求生效。'}>
+                <Input style={{ height: inputHeight }} id={service + '-key'} aria-label="API 密钥" type="password"
+                  autoComplete="new-password" spellCheck={false} placeholder={(embedding && pending ? pending.embedding_key_configured : configured)
+                    ? '•  •  •  •  •  •  •  •  •  •  •  •  •  •  •  •' : '请输入 API Key'}
+                  title="留空保留已保存密钥，不支持清除"
+                  value={values.apiKey} onChange={event => edit(service, { ...values, apiKey: event.target.value })} />
+              </Form.Item>
+              <Flex vertical gap={spacious ? 20 : 10} style={{ marginTop: 'auto' }}>
+                <Flex wrap align="center" gap={12}>
+                  <Button style={{ minWidth: 96 }} loading={busy === service} onClick={() => void test(service)}>测试连接</Button>
+                  {testResult && <Tag variant="filled" color={testResult.ok ? 'success' : 'error'}>{testResult.ok ? '已连接' : '连接失败'}</Tag>}
+                  <Button style={{ marginInlineStart: 'auto', minWidth: 120 }} aria-label="保存配置"
+                    type="primary" htmlType="submit" loading={busy === 'save'} disabled={locked || !dirty || stale}>保存修改</Button>
+                </Flex>
+                <Typography.Text type="secondary" role="status">
+                  {testResult ? `${testResult.model} · ${testResult.ms} ms · ${dirty ? '草稿尚未保存' : '已保存配置'}` : '测试连接仅使用本次草稿，不会保存配置。'}
+                </Typography.Text>
+              </Flex>
+            </Form>
+          </ProCard>
+        </div>
+        <div style={{ minWidth: 0 }}>
+          <ProCard variant="outlined" style={{ ...cardStyle, height: '100%' }} title="当前生效配置" extra={refresh}>
+            <Flex vertical gap={spacious ? 24 : 16} style={{ fontSize: spacious ? 16 : 14 }}>
+              <Typography.Text type="success">已生效</Typography.Text>
+              <Divider style={{ margin: 0 }} />
+              <details>
+                <summary style={{ cursor: 'pointer' }}>{model || '未配置模型'}</summary>
+                <Typography.Text type="secondary">{url || '未配置服务地址'}</Typography.Text>
+              </details>
+              <Divider style={{ margin: 0 }} />
+              <span>{configured ? '密钥已配置' : '密钥未配置'}</span>
+              <Divider style={{ margin: 0 }} />
+              <span>全平台共享</span>
+              <Divider style={{ margin: 0 }} />
+              {embedding && pending && <Alert type="warning" title="已保存，待重建应用" description={
+                <Flex vertical gap={8}>
+                  <span>{pending.embedding_model}</span>
+                  <span>{pending.embedding_base_url}</span>
+                  <span>{pending.embedding_key_configured ? '密钥已配置' : '密钥未配置'}</span>
+                  <span>如需取消变更，请改回当前生效的模型和地址后保存。</span>
+                </Flex>
+              } />}
+              {(dirty || stale) && <Button disabled={locked} onClick={() => {
+                setDraft(toDraft(snapshot))
+                setDraftRevision(snapshot.revision)
+                setErrors({})
+                setTestResult(null)
+              }}>载入已保存配置</Button>}
+            </Flex>
+          </ProCard>
+        </div>
+      </div>
+    </Flex>
+  )
 }
