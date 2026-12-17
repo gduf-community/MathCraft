@@ -1,4 +1,5 @@
 """请求级依赖：当前用户、平台身份、题库权限（v2 文档 2.7）。"""
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 import sqlite3
 from time import sleep
@@ -14,6 +15,7 @@ from app.errors import AppError
 from app.models import Bank, BankMember, Paper, SpaceMember, StudySpace, User
 from app.models.deletion import DeletionOperation
 from app.services import auth as auth_service
+from app.services.model_usage import usage_user
 
 
 def get_token(authorization: str | None = Header(default=None, alias="Authorization")) -> str:
@@ -22,8 +24,17 @@ def get_token(authorization: str | None = Header(default=None, alias="Authorizat
     return authorization[len("Bearer ") :].strip()
 
 
-def get_current_user(token: str = Depends(get_token), db: Session = Depends(get_db)) -> User:
+def _authenticated_user(token: str = Depends(get_token), db: Session = Depends(get_db)) -> User:
     return auth_service.authenticate(db, token)
+
+
+async def get_current_user(user: User = Depends(_authenticated_user)) -> AsyncIterator[User]:
+    """Propagate authenticated attribution to async tasks and copied worker contexts."""
+    token = usage_user.set(user.id)
+    try:
+        yield user
+    finally:
+        usage_user.reset(token)
 
 
 def require_teacher(user: User = Depends(get_current_user)) -> User:

@@ -97,7 +97,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
                     preserved[table] = connection.execute(select(table)).all()
                     assert len(preserved[table]) == 1
         command.upgrade(config, "head")
-        assert ScriptDirectory.from_config(config).get_heads() == ["personalquestions20261214"]
+        assert ScriptDirectory.from_config(config).get_heads() == ["usage20261217"]
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
         assert any(index["column_names"] == ["session_id", "execution_finished_at", "request_id"]
@@ -105,7 +105,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         assert {
             "platform_llm_settings", "generation_batches", "ops_runs", "questions",
             "chat_requests", "chat_attachments", "chat_approvals", "data_results",
-            "data_result_positions",
+            "data_result_positions", "model_prices", "model_usage",
         } <= tables
         assert "deepseek_base_url" in {
             column["name"] for column in inspector.get_columns("user_model_settings")
@@ -124,7 +124,7 @@ def test_upgrade_from_each_branch_preserves_history(tmp_path, monkeypatch, previ
         with engine.connect() as connection:
             assert connection.execute(text(
                 "SELECT version_num FROM alembic_version"
-            )).scalars().all() == ["personalquestions20261214"]
+            )).scalars().all() == ["usage20261217"]
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             assert connection.scalar(text(
                 "SELECT COUNT(*) FROM ops_runs WHERE model_diagnostic IS NOT NULL"

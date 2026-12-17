@@ -109,14 +109,16 @@ def get_effective_mineru_token(db: Session, user_id: str) -> str:
 def probe_deepseek(runtime: LlmRuntime) -> str:
     """对指定快照发送探测请求，鉴权失败时保留该结果。"""
     with private_model_logs():
-        reply = llm.run_with_model_slot(
-            lambda: llm.get_client(runtime=runtime).chat.completions.create(
-                model=runtime.model,
-                messages=[{"role": "user", "content": "ping"}],
-                temperature=0.0,
-                max_tokens=8,
-            ),
-        )
+        create = llm.get_client(runtime=runtime).chat.completions.create
+        with llm.model_call_slot():
+            reply = llm.tracked_completion(
+                runtime, lambda: create(
+                    model=runtime.model,
+                    messages=[{"role": "user", "content": "ping"}],
+                    temperature=0.0,
+                    max_tokens=8,
+                ), scene="user_test",
+            )
     return (reply.choices[0].message.content or "")[:32]
 
 

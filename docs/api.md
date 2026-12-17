@@ -6,7 +6,7 @@
 
 认证、资料字段、错误响应以 OpenAPI schema 为准，不再使用历史单用户设置接口。完整认证与迁移约定见 [用户系统实施规格](implementation/用户系统实施规格.md) 和[认证设计](requirements/用户系统功能规格.md)。
 
-模型凭据使用 `/api/users/me/model-settings`，知识库资料使用 `/api/banks`；旧 `/api/settings` 与 `/api/knowledge-bases` 不属于当前后端契约。平台模型与检索通过管理员专用 `/api/admin/rag-settings` 维护；嵌入模型或地址变更先保存待应用值，另行提交重建后才切换，使用方法见 [设置拆分与保存反馈设计](design/设置拆分与保存反馈设计.md)。配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，权限、完成情况及验收边界见 [知识库模块说明](design/知识库模块说明.md) 和[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。
+模型凭据使用 `/api/users/me/model-settings`，知识库资料使用 `/api/banks`；旧 `/api/settings` 与 `/api/knowledge-bases` 不属于当前后端契约。批量开户、平台模型测试和用量统计见[管理后台设计](design/管理后台账号与模型用量设计.md)。嵌入与重排通过管理员专用 `/api/admin/rag-settings` 维护；嵌入模型或地址变更先保存待应用值，另行提交重建后才切换，使用方法见 [设置拆分与保存反馈设计](design/设置拆分与保存反馈设计.md)。配置优先级、保存与测试规则见 [模型配置与入库流程](design/模型配置来源与普通知识库流程.md)，权限、完成情况及验收边界见 [知识库模块说明](design/知识库模块说明.md) 和[扫描 PDF 策略](design/扫描PDF云端OCR策略.md)。
 
 `PUT /api/users/me/model-settings` 和 `POST /api/users/me/model-settings/test-deepseek` 省略 `deepseek_base_url` 或传入 `null` 时沿用已保存的个人地址。空字符串或全空白表示使用平台默认地址。测试仅对本次请求生效，保存时才清除个人地址。
 
@@ -18,7 +18,7 @@
 
 单 worker 启动恢复将运行中的会话标为 `interrupted`，同一事务将对应仍为 `accepted`/`running` 的台账标为 `unknown`，错误码为 `EXECUTION_INTERRUPTED`；无持久任务或会话关联的历史台账不被扫描。
 
-聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，历史 `creative` 会话可在同一出题模式续聊。消息响应、请求状态的 `result` 和会话详情可返回只读 `question_plan`，包含 `total_count`、`reason` 和 `allocations`；分组含 `target_chapter`、`type`、`difficulty`、`count`。内部要求、候选母题和审核进度不通过 `slot_state` 暴露。相同请求 ID 重放已保存的原轮次摘要，规划规则见[出题需求规划与配额设计](design/出题需求规划与配额设计.md)。确认原题缺额时提交 `original_shortage_confirmation`，包含当前卡片的 `message_id` 和 `choice`。旧页面仅发送确认文字时返回 `409 CHAT_ORIGINAL_SHORTAGE_REQUIRED`，提示刷新后重新确认。过期卡片返回 `409 CHAT_ORIGINAL_SHORTAGE_STALE`，相同 `request_id` 重放返回已接受的回执。本轮文字中的取材要求互相冲突时返回 `done=false` 和空题目列表，保留题型、数量和难度。当前工作台用文字回复；旧客户端兼容仅发送包含新 `request_id`、`source_clarification_id` 和 `source_mode` 的 JSON。`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。新建无教材会话时，向 `POST /api/chat/sessions` 发送 `{"mode":"generate","source":"attachment"}` 或 `{"mode":"qa","source":"attachment"}`。兼容模式 `creative` 也可使用该入口。数据管理单独发送 `{"mode":"data"}`。教材会话成对提交 `bank_id` 和 `document_id`，省略 `source`。只传一个 ID、将 `source=attachment` 与教材或数据模式并用均返回 422。出题和答疑按轮选材。本轮上传默认优先用附件，可明确要求“只用教材”或“结合教材和附件”。同一会话可用 JSON 点名历史文件或沿用附件追问。无教材且无附件时发送普通出题或答疑请求返回 `422 DOCUMENT_REQUIRED`。仅用附件生成的个人题目及批次归创建者，题目和单题修订会话的 `bank_id`、`document_id` 均为 `null`。混合取材保留教材绑定。教材撤权后，受限会话详情仅展示数据管理及独立附件消息，教材和混合轮次的结果仍需题库权限。升级至 `personalquestions20261214` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，按发送顺序重复 `files` 字段。支持 PDF、DOCX、Markdown、PNG、JPEG 和 WebP。每条消息最多 4 个附件，单张图片最多 5 MiB，单个文档最多 20 MiB，合计最多 25 MiB。旧版 JSON 图片按 Base64 解码后的字节计量。发送响应和请求状态中的 `user_message` 表示消息已收录。收录后执行失败或中断时，可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。改名预览的 `new_name` 取自冻结快照。确认接口返回 `reply`、`done` 和实际提交的 `accepted`，重放返回已提交的首次决定回执。会话详情的 `pending_mode_switch` 和 `mode_suggestion_id` 提供当前建议的模式和标识。消息响应和请求状态的 `result` 通过 `suggested_template` 和 `mode_suggestion_id` 返回该轮建议。接受建议时提交新 `request_id`、`switch_only=true`、建议标识 `mode_suggestion_id` 和目标 `mode`，服务端按原消息正文和附件继续处理。已处理、已替换或目标模式不符时返回 `409 CHAT_MODE_SUGGESTION_STALE`。收到以上 409 后可重新读取会话详情获取当前状态。会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、提取截断状态和认证下载路径。旧消息返回空数组。历史会话未保存模式时返回 `generate`。对话消息携带 request_id 时可按轮次暂停与查询结果；对话出题使用 request_id 幂等受理并支持取消；取消中仍占用生成门禁，一键清空的完整语义见[快速出题取消与清空](implementation/快速出题取消与清空.md)。单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。文档附件通过普通对话上传。单题修订保留现有 JSON 图片接口。会话详情返回当前 revision，各轮结果保留当时的预览。保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的 `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。`PUT /api/questions/{question_id}` 的 `options` 每项须含字符串 `label` 和 `text`，格式错误返回 422，传空数组清空选项。参见[单题对话修订设计](design/单题对话修订设计.md)。数据查询结果保留稳定序号和原任务 ID，可在有效期内续读。写预览包含逐项目标、预期值和版本；确认后可重读原任务回执。参见[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。
+聊天工作台提供出题、知识答疑和数据管理三个入口。新出题会话使用 `generate`，历史 `creative` 会话可在同一出题模式续聊。消息响应、请求状态的 `result` 和会话详情可返回只读 `question_plan`，包含 `total_count`、`reason` 和 `allocations`；分组含 `target_chapter`、`type`、`difficulty`、`count`。内部要求、候选母题和审核进度不通过 `slot_state` 暴露。相同请求 ID 重放已保存的原轮次摘要，规划规则见[出题需求规划与配额设计](design/出题需求规划与配额设计.md)。确认原题缺额时提交 `original_shortage_confirmation`，包含当前卡片的 `message_id` 和 `choice`。旧页面仅发送确认文字时返回 `409 CHAT_ORIGINAL_SHORTAGE_REQUIRED`，提示刷新后重新确认。过期卡片返回 `409 CHAT_ORIGINAL_SHORTAGE_STALE`，相同 `request_id` 重放返回已接受的回执。本轮文字中的取材要求互相冲突时返回 `done=false` 和空题目列表，保留题型、数量和难度。当前工作台用文字回复；旧客户端兼容仅发送包含新 `request_id`、`source_clarification_id` 和 `source_mode` 的 JSON。`pending_source_clarification` 提供追问 `id` 和可选来源 `choices`，会话详情提供当前追问，消息响应和请求状态的 `result` 提供该轮回复。已处理或替换的追问返回 `409 CHAT_SOURCE_CLARIFICATION_STALE`。新建无教材会话时，向 `POST /api/chat/sessions` 发送 `{"mode":"generate","source":"attachment"}` 或 `{"mode":"qa","source":"attachment"}`。兼容模式 `creative` 也可使用该入口。数据管理单独发送 `{"mode":"data"}`。教材会话成对提交 `bank_id` 和 `document_id`，省略 `source`。只传一个 ID、将 `source=attachment` 与教材或数据模式并用均返回 422。出题和答疑按轮选材。本轮上传默认优先用附件，可明确要求“只用教材”或“结合教材和附件”。同一会话可用 JSON 点名历史文件或沿用附件追问。无教材且无附件时发送普通出题或答疑请求返回 `422 DOCUMENT_REQUIRED`。仅用附件生成的个人题目及批次归创建者，题目和单题修订会话的 `bank_id`、`document_id` 均为 `null`。混合取材保留教材绑定。教材撤权后，受限会话详情仅展示数据管理及独立附件消息，教材和混合轮次的结果仍需题库权限。升级至 `usage20261217` 的步骤见[后端迁移说明](../backend/README.md#迁移与验证)。`GET /api/chat/sessions` 的 `items[].mode` 返回最近保存的会话模式，取值与会话详情一致。`POST /api/chat/sessions/{session_id}/messages` 接受 JSON 和 `multipart/form-data`。上传附件时，`payload` 是包含 `request_id` 的 JSON 字符串，按发送顺序重复 `files` 字段。支持 PDF、DOCX、Markdown、PNG、JPEG 和 WebP。每条消息最多 4 个附件，单张图片最多 5 MiB，单个文档最多 20 MiB，合计最多 25 MiB。旧版 JSON 图片按 Base64 解码后的字节计量。发送响应和请求状态中的 `user_message` 表示消息已收录。收录后执行失败或中断时，可用新 `request_id` 与原请求 ID `retry_of` 提交 JSON 重试。会话详情的 `retryable_requests` 可恢复重试入口。会话详情的 `pending_confirmation` 返回当前会话仍有效的待确认操作。改名预览的 `new_name` 取自冻结快照。确认接口返回 `reply`、`done` 和实际提交的 `accepted`，重放返回已提交的首次决定回执。会话详情的 `pending_mode_switch` 和 `mode_suggestion_id` 提供当前建议的模式和标识。消息响应和请求状态的 `result` 通过 `suggested_template` 和 `mode_suggestion_id` 返回该轮建议。接受建议时提交新 `request_id`、`switch_only=true`、建议标识 `mode_suggestion_id` 和目标 `mode`，服务端按原消息正文和附件继续处理。已处理、已替换或目标模式不符时返回 `409 CHAT_MODE_SUGGESTION_STALE`。收到以上 409 后可重新读取会话详情获取当前状态。会话详情的 `messages[].attachments` 记录文件名、媒体类型、字节数、提取截断状态和认证下载路径。旧消息返回空数组。历史会话未保存模式时返回 `generate`。对话消息携带 request_id 时可按轮次暂停与查询结果；对话出题使用 request_id 幂等受理并支持取消；取消中仍占用生成门禁，一键清空的完整语义见[快速出题取消与清空](implementation/快速出题取消与清空.md)。单题修订会话使用题目 ID 建立绑定，消息需携带 request_id 和 revision_version。文档附件通过普通对话上传。单题修订保留现有 JSON 图片接口。会话详情返回当前 revision，各轮结果保留当时的预览。保存原题与放弃草稿需提交当前 version，版本或原题冲突返回 409。已保存的题目返回 `updated_at`。手动编辑提交完整题卡时要求读取时的 `expected_updated_at`，缺少该值返回 `428 QUESTION_UPDATE_VERSION_REQUIRED`。题目已更新时返回 `409 QUESTION_UPDATE_CONFLICT`，局部更新可单独提交要修改的字段。`PUT /api/questions/{question_id}` 的 `options` 每项须含字符串 `label` 和 `text`，格式错误返回 422，传空数组清空选项。参见[单题对话修订设计](design/单题对话修订设计.md)。数据查询结果保留稳定序号和原任务 ID，可在有效期内续读。写预览包含逐项目标、预期值和版本；确认后可重读原任务回执。参见[通用 Agent 工作流设计](design/通用Agent工作流设计.md)。
 
 扫描件的简化稿和原文段落分别发布。文档接口返回 `simplified_status` 和 `original_status`，文档重新处理请求可提交 `source`，`original` 重解析原文，`simplified` 仅用已发布的扫描件原文生成简化稿。省略请求体沿用完整入库。接口返回 `202` 后可轮询文档详情。检索请求通过 `source` 选择来源，下载可通过同名参数选择文件。聊天出题支持 `original`、`variant_data`、`variant_context`、`new`，在聊天正文里表达取材要求。结果提供 `classification` 和 `provenance`。原题和变式需有完整的教材或附件母题。全新命题优先参考母题，用户明确允许时可按材料中的知识点创新。缺母题时，用户可以调整范围或在聊天中确认仅按知识点创新。原题不足时，消息回执返回 `original_shortage`，会话详情通过消息 ID 恢复确认卡。出题回执返回已持久化的题目 ID。`GET /api/generate/batches/latest` 按当前资源权限恢复最近已提交批次，返回 `batch_id` 和 `questions`。无可恢复批次时分别返回 `null` 和空数组。
 
@@ -36,12 +36,18 @@
 | --- | --- | --- |
 | `GET` | `/api/admin/accounts` | List Accounts |
 | `POST` | `/api/admin/accounts` | Create Account |
+| `POST` | `/api/admin/accounts/batch-create` | Batch Create |
+| `POST` | `/api/admin/accounts/batch-status` | Batch Status |
+| `POST` | `/api/admin/accounts/import/preview` | Preview Accounts |
+| `GET` | `/api/admin/accounts/page` | Page Accounts |
+| `GET` | `/api/admin/accounts/template` | Account Template |
 | `PATCH` | `/api/admin/accounts/{user_id}` | Update Account |
 | `POST` | `/api/admin/accounts/{user_id}/disable` | Disable Account |
 | `POST` | `/api/admin/accounts/{user_id}/reset-password` | Reset Password |
 | `POST` | `/api/admin/accounts/{user_id}/restore` | Restore Account |
 | `GET` | `/api/admin/llm-settings` | Read Llm Settings |
 | `PUT` | `/api/admin/llm-settings` | Save Llm Settings |
+| `POST` | `/api/admin/llm-settings/test` | Test Llm Settings |
 | `GET` | `/api/admin/overview` | Overview |
 | `GET` | `/api/admin/rag-settings` | Read Settings |
 | `PUT` | `/api/admin/rag-settings` | Save Settings |
@@ -55,6 +61,18 @@
 | `GET` | `/api/admin/ops/overview` | 查询运行概览 |
 | `GET` | `/api/admin/ops/runs` | 查询运行列表 |
 | `GET` | `/api/admin/ops/runs/{run_id}` | 查询运行详情与模型诊断 |
+
+## admin-usage
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/admin/usage/models` | Models |
+| `GET` | `/api/admin/usage/overview` | Overview |
+| `GET` | `/api/admin/usage/prices` | Prices |
+| `PUT` | `/api/admin/usage/prices` | Save Price |
+| `GET` | `/api/admin/usage/records` | Records |
+| `GET` | `/api/admin/usage/trends` | Trends |
+| `GET` | `/api/admin/usage/users` | Users |
 
 ## attempts
 
@@ -246,4 +264,4 @@
 | `POST` | `/api/users/me/model-settings/test-mineru` | 测试 MinerU 连接与鉴权（不验证文件解析） |
 | `PUT` | `/api/users/me/user-no` | Change User No |
 
-共 126 个 HTTP 操作。WebSocket 契约与启动配置见根目录 README。
+共 139 个 HTTP 操作。WebSocket 契约与启动配置见根目录 README。

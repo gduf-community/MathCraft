@@ -16,6 +16,7 @@ backend/
 │   ├── main.py          # 应用入口
 │   ├── config.py        # 配置定义与 backend/.env 加载
 │   ├── api/             # HTTP 与 WebSocket 路由
+│   │   ├── admin_usage.py # 模型用量和单价管理
 │   │   ├── admin_ops.py # V2 管理员只读运行查询
 │   │   └── export.py    # POST /api/export/docx 与导出请求契约
 │   ├── evaluation/      # 答疑、出题、Agent 轨迹与多轮对话的独立采集和评分
@@ -210,7 +211,7 @@ $snapshot | Select-Object trace_id, run_id, status
 
 迁移链保留正文证据版本 `j5e6f7a89012` 和出题运行版本 `k6f7a8b90123`，通过 `m8f9a0b12345` 与 ACID 分支汇合，再应用台账迁移 `n9a0b1c23456`。旧 V2 曾用与 ACID 相同的 `j5e6f7a8b901` 创建台账；已使用旧迁移或来源不明的数据库不得直接升级或仅覆盖版本标记，须先按[台账兼容性说明](../docs/design/运维后台运行台账基础.md#旧-v2-同号迁移的部署兼容性)核对结构与数据并制定修复方案。
 
-当前唯一迁移头 `personalquestions20261214` 接续 `chatmaterial20261214`。题目、批次和运行允许成对空来源，旧记录保留原绑定，历史消息的 `attachment_only` 默认为 false。题目、批次或运行中只要有一条未绑定教材，就拒绝回退本次迁移。存在无教材会话时，前一版本也拒绝降级。
+当前唯一迁移头 `usage20261217` 新增 `model_prices`、`model_usage` 两张空表，原有记录不回填。批量账号、连接测试和计价说明见[管理后台设计](../docs/design/管理后台账号与模型用量设计.md)。前一版 `personalquestions20261214` 接续 `chatmaterial20261214`。题目、批次和运行允许成对空来源，旧记录保留原绑定，历史消息的 `attachment_only` 默认为 false。题目、批次或运行中只要有一条未绑定教材，就拒绝回退本次迁移。存在无教材会话时，前一版本也拒绝降级。
 
 `chatmaterial20261214` 接在 `modeldiag20261211` 之后，将会话的题库与文档改为成对可空。此前的 `datareceipts20261208` 接在查询快照迁移 `dataresults20261208` 之后，仅向 `chat_messages` 添加可空 `mode`、`data_receipt_json`；旧消息原样保留，不推断旧回执的消息关联。其前继 `chatcontext20261207`、`chaptergen20261207`、`retiregen20261204` 沿用唯一迁移主线。`s4f5a6b78901` 汇合聊天请求状态迁移 `q2d3e4f56789` 与个人 DeepSeek Base URL 迁移 `r3e4f5a67890`。后者为 `user_model_settings` 增加可选字段 `deepseek_base_url`，已有设置行的该字段初始为 `NULL`。两条迁移均从 `p1c2d3e45678` 分出，该版本汇合 main 的生成取消迁移 `o0b1c2d34567` 与 agent 的平台模型迁移 `j5f6g7h8i900`。空库及来自上述任一分支的数据库均使用 `uv run alembic upgrade head` 升级。
 

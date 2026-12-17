@@ -560,6 +560,29 @@ class MetadataClient(DefaultHttpxClient):
         return response
 
 
+agent_usage: ContextVar[dict[str, int] | None] = ContextVar("agent_usage", default=None)
+
+
+def _provider_counts(response: httpx.Response) -> dict[str, int]:
+    """Keep absent counts distinct from SDK-generated zeros, including cache hits."""
+    if not response.is_stream_consumed:
+        return {}
+    try:
+        data = response.json()
+    except (ValueError, RecursionError, httpx.ResponseNotRead):
+        return {}
+    usage = data.get("usage") if isinstance(data, dict) else None
+    counts = _usage_counts(usage)
+    if isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+        cached = usage.get("prompt_cache_hit_tokens")
+        if cached is None and isinstance(details, dict):
+            cached = details.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            counts["prompt_cache_hit_tokens"] = cached
+    return counts
+
+
 class AgentMetadataClient(DefaultAsyncHttpxClient):
     """Record timings of the agent runner's non-streaming chat completions."""
 
@@ -579,8 +602,13 @@ class AgentMetadataClient(DefaultAsyncHttpxClient):
         except BaseException as exc:
             _end(span, "TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "REQUEST_ERROR")
             raise
+        counts = _provider_counts(response)
+        agent_usage.set(counts)
         if span:
             span.fields["http_status"] = response.status_code
-            _buffered_usage(span, response)
+            if response.is_success:
+                for key in ("input_tokens", "output_tokens", "total_tokens"):
+                    if key in counts:
+                        span.fields[key] = counts[key]
             _end(span, "HTTP_ERROR" if response.is_error else None)
         return response

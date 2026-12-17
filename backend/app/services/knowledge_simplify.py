@@ -11,7 +11,7 @@ import logging
 import re
 import time
 from bisect import bisect_left, bisect_right
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Callable, NamedTuple
@@ -19,6 +19,7 @@ from typing import Callable, NamedTuple
 import openai
 from app.services.rag import llm
 from app.services.rag.model_logging import private_model_logs
+from app.services.run_events import TracingThreadPoolExecutor
 
 logger = logging.getLogger("app.simplify")
 
@@ -97,11 +98,18 @@ def _chat_text(messages: list[dict], max_tokens: int | None = None, max_retries:
                 kwargs["response_format"] = {"type": "json_object"}
             create = llm.get_client(api_key=resolved_key).chat.completions.create
             try:
-                resp = llm.run_with_model_slot(lambda: create(**kwargs, extra_body={"effort": "low"}))
+                with llm.model_call_slot():
+                    resp = llm.tracked_completion(
+                        runtime, lambda: create(**kwargs, extra_body={"effort": "low"}),
+                        scene="knowledge_simplify",
+                    )
             except openai.BadRequestError as exc:
                 if "effort" not in str(exc):
                     raise
-                resp = llm.run_with_model_slot(lambda: create(**kwargs))
+                with llm.model_call_slot():
+                    resp = llm.tracked_completion(
+                        runtime, lambda: create(**kwargs), scene="knowledge_simplify",
+                    )
             if resp is None or not getattr(resp, "choices", None):
                 last = RuntimeError("DeepSeek 返回空响应")
                 time.sleep(8 * (attempt + 1))
@@ -827,7 +835,7 @@ def build_simplified_markdown(ocr_markdown: str, source_name: str = "教材",
     batch_results: dict[tuple[int, int], dict[str, str]] = {}
     chapter_done = [0] * len(chapters)
     done_chapters = 0
-    with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
+    with TracingThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
         futures = {pool.submit(_summarize_batch, ch, batch, corpus, api_key=api_key): (ci, bi, batch)
                    for ci, bi, ch, batch in tasks}
         for fut in as_completed(futures):
