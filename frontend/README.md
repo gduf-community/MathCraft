@@ -136,6 +136,8 @@ CI 使用 Ubuntu 24.04 runner 预装的 Chromium 系统库。精简 Linux 环境
 
 Windows 下 `build.mjs` 仅在构建进程内将临时目录设为 `node_modules/.cache/mathcraft-build/`，避免 esbuild 清理大文件时遇到系统临时目录权限错误。
 
+前端 Docker 镜像在 Linux 中执行 `npm run typecheck && npm exec -- vite build --base=/`，以站点根路径加载资源。GitHub Pages 构建继续使用相对路径。
+
 CI 无需额外执行 `npm run typecheck` 或 `npm run build`。若同一 job 已成功构建当前代码，可执行 `npm run test:regression -- --skip-build`，复用该次 `dist/`。单个回归可用 `node <脚本名>.mjs` 定向运行。单独执行 ops-panel 或 admin-workflows 前需先运行 `npm run build`。完整认证也可用 `npm run test:auth` 单独执行。
 
 截图和运维检查结果默认保存在已忽略的 `frontend/.test-results/`，可作为 CI artifact 收集；`OPS_TEST_OUTPUT` 可显式覆盖运维结果路径。

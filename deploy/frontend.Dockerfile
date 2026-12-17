@@ -5,7 +5,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY index.html tsconfig.json vite.config.ts ./
 COPY src/ ./src/
-RUN npm run build -- --base=/
+RUN npm run typecheck && npm exec -- vite build --base=/
 
 FROM nginx:alpine
 COPY --from=config /nginx.conf /etc/nginx/conf.d/default.conf
