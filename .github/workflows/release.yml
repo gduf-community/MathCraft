@@ -122,11 +122,12 @@ jobs:
           export MATHCRAFT_VERSION="${RELEASE_VERSION/+/_}"
           test "${#MATHCRAFT_VERSION}" -le 128
           mkdir deploy-dist
-          cp deploy/{compose.yml,mathcraft-ops,mathcraft.sudoers,README.md} deploy-dist/
+          cp deploy/{compose.yml,mathcraft-ops,mathcraft.sudoers,upgrade.sh,README.md,BACKUP.md} deploy-dist/
           cp backend/.env.example deploy-dist/backend.env.example
           echo "MATHCRAFT_VERSION=$MATHCRAFT_VERSION" > deploy-dist/version.env
           docker compose -f deploy-dist/compose.yml config --quiet
           sh -n deploy-dist/mathcraft-ops
+          sh -n deploy-dist/upgrade.sh
           sudo visudo -cf deploy-dist/mathcraft.sudoers
       - name: Build both images before publishing
         run: |

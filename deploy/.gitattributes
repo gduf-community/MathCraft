@@ -1,2 +1,3 @@
 mathcraft-ops text eol=lf
+upgrade.sh text eol=lf
 mathcraft.sudoers text eol=lf

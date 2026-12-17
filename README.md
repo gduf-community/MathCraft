@@ -63,7 +63,7 @@ MathCraft/
 │   └── ops_g0/               # 已退役的 G0 工具和独立测试
 ├── apps/desktop/             # 桌面客户端预留目录
 ├── packages/contracts/       # 共享契约预留目录
-├── deploy/                   # 生产 Compose、镜像、Nginx 和受限运维入口
+├── deploy/                   # 生产 Compose、镜像、Nginx、备份和升级入口
 ├── compose.yaml              # 本地 Redis 容器
 ├── pyproject.toml            # 仓库级依赖与检查配置
 ├── openapi.json              # 接口契约
@@ -74,6 +74,8 @@ MathCraft/
 ## 启动方法
 
 Linux amd64 服务器请按[容器部署与 JumpServer 运维](deploy/README.md)使用 GitHub Actions 在版本标签推送后发布的 GHCR 镜像。部署包的 version.env 复制为同目录 .env，提供必填的 MATHCRAFT_VERSION。默认入口为宿主机 `127.0.0.1:18080`，对外需 HTTPS。
+
+生产部署同时启动每日备份服务。已有实例使用新部署包内的 [upgrade.sh](deploy/upgrade.sh) 在迁移前停写备份，首次安装和恢复见[备份说明](deploy/BACKUP.md)。
 
 以下本地命令以 PowerShell 为例。先在终端进入仓库根目录，即包含 `compose.yaml`、`backend/` 和 `frontend/` 的目录；Redis、后端、前端按顺序启动。
 

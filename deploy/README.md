@@ -1,5 +1,7 @@
 # MathCraft 单机生产部署
 
+含 backup 服务的新版部署包请先看[备份与升级](BACKUP.md)。已有实例用 `sh upgrade.sh` 代替下方的手动迁移流程，首次安装提前创建备份目录。下文旧版示例不包含备份服务。
+
 适用于 GitHub Actions 已发布 `linux/amd64` 前后端 GHCR 镜像和配套部署包的版本。若工作流只生成源码 ZIP、Compose 仍要求本地构建，或脚本与 sudoers 未同时支持 `pull`、`deploy`，请停止并核对发布版本。
 
 服务器使用 Linux amd64、Docker Engine、Compose v2.17+ 和 sudo。管理员通过 SSH 登录，以下服务器安装命令在 root 会话中执行。`/opt/mathcraft` 及父目录由 root 控制。日常运维账号不能写入部署文件、配置、脚本或 Docker socket，也不能加入 docker 组或拥有其他提权权限。

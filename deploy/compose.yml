@@ -35,6 +35,25 @@ services:
       timeout: 10s
       retries: 8
       start_period: 30s
+  backup:
+    image: ghcr.io/gduf-community/mathcraft-backend:${MATHCRAFT_VERSION:?Set MATHCRAFT_VERSION in .env}
+    command: ["python", "-u", "scripts/backup.py", "schedule"]
+    restart: unless-stopped
+    network_mode: none
+    depends_on:
+      backend:
+        condition: service_healthy
+    volumes_from:
+      # WAL readers may need to recreate SQLite shared-memory files.
+      - backend
+    volumes:
+      - ../backups:/backups
+    healthcheck:
+      test: ["CMD", "python", "scripts/backup.py", "check"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30m
   frontend:
     image: ghcr.io/gduf-community/mathcraft-frontend:${MATHCRAFT_VERSION:?Set MATHCRAFT_VERSION in .env}
     restart: unless-stopped

@@ -9,10 +9,13 @@ case "$1" in
   pull) set -- pull backend frontend ;;
   deploy)
     compose pull backend frontend
-    compose stop frontend backend
+    /usr/bin/install -d -m 700 -o 10001 -g 10001 /opt/mathcraft/backups
+    compose stop backup frontend backend
+    compose run --rm --no-deps -T -v /opt/mathcraft/backups:/backups backend python scripts/backup.py deploy
     compose up -d --wait redis
     compose run --rm --no-deps backend alembic upgrade head
     compose up -d --wait --force-recreate --no-deps backend frontend
+    compose up -d --wait --force-recreate --no-deps backup
     exit 0 ;;
   status) set -- ps -a ;;
   logs-backend|logs-frontend|logs-redis) set -- logs --no-color --tail 100 "${1#logs-}" ;;

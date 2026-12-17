@@ -80,3 +80,4 @@ __pycache__/
 
 # Chroma 与 SQLite 使用的本地临时目录
 /data/tmp/
+/backups/
